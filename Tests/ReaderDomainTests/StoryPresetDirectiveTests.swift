@@ -27,7 +27,7 @@ struct StoryPresetDirectiveTests {
     """#
 
     private func preset() throws -> StoryPresetVersion {
-        try StoryPresetParser.parse(Data(fixture.utf8), fallbackName: "Test")
+        try StoryPresetParser.parse(Data(fixture.utf8), fallbackName: "Test").authorizingPresetRegex(true)
     }
 
     private func draft(_ preset: StoryPresetVersion, type: StoryGenerationType = .normal, browser: Bool = false,
@@ -47,6 +47,23 @@ struct StoryPresetDirectiveTests {
         let turn = StoryTurn(id: UUID(), sequence: 1, action: "previous", narration: "reply")
         return try StoryGenerationBuilder.prepare(session: session, turns: [turn], preset: preset,
                                                    action: action, configuration: configuration, tavern: tavern)
+    }
+
+    @Test func permissionControlsTheActualWireWithoutChangingInputOrRuleSwitches() throws {
+        let imported = try StoryPresetParser.parse(Data(fixture.utf8), fallbackName: "Test")
+        let allowed = imported.authorizingPresetRegex(true)
+        let revoked = allowed.authorizingPresetRegex(false)
+        #expect(imported.presetRegexAuthorization == nil && imported.regexRules.first?.enabled == true)
+        for version in [imported, imported.authorizingPresetRegex(false), allowed, revoked] {
+            let restored = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(version))
+            let prepared = try draft(restored)
+            struct Wire: Decodable { let messages: [StoryModelMessage] }
+            let wire = try JSONDecoder().decode(Wire.self, from: prepared.body)
+            let expected = version == allowed ? "sent" : "pending"
+            #expect(wire.messages.filter { $0.content == expected }.count == 1)
+            #expect(prepared.messages.filter { $0.sources.contains(.currentInput) }.map(\.content) == [expected])
+            #expect(prepared.action == "pending" && restored.regexRules == imported.regexRules)
+        }
     }
 
     @Test func nativeLastMessageMovesOneFilteredInputWithItsOriginAndKeepsTheSavedAction() throws {

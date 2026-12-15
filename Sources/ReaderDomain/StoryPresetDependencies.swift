@@ -25,6 +25,7 @@ public struct StoryPresetDependencyReport: Sendable, Equatable {
 
     public enum Gate: String, Sendable, CaseIterable {
         case disabled, manualOnly, autoOff, masterOff, noModel, noApproval, noTiming, noHandler
+        case presetRegexNotAllowed
         case invalidTool, toolModeOff, directTransport, renderingOff, interactionOff, processorOff, missingScript
     }
 
@@ -129,7 +130,10 @@ public struct StoryPresetDependencyReport: Sendable, Equatable {
         }
         for (index, rule) in preset.regexRules.enumerated() where rule.stages.contains(.display) {
             try Task.checkCancellation()
-            if let item = display(rule, index: index, settings: settings) { items.append(item) }
+            if var item = display(rule, index: index, settings: settings) {
+                if preset.presetRegexAuthorization != true { item.gates.insert(.presetRegexNotAllowed) }
+                items.append(item)
+            }
         }
         try Task.checkCancellation()
         return .init(settings: settings, helperVariableCount: StoryTavernHostData.object(preset.helperVariablesJSON).count,

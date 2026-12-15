@@ -174,6 +174,61 @@ struct StoryTavernBrowserTests {
         #expect(try await service.store.storyTurns(sessionID: session.id).isEmpty)
     }
 
+    // Inherit from a real preset in the WebKit page. Suppressing an inactive
+    // sampler must not mutate the page or erase a one-shot explicit override.
+    @Test func webKitGeminiDefaultsAndOneShotOverridesReachTheNativeAdapter() async throws {
+        typealias Coordinator = StoryTaskJSWebViewRepresentable.Coordinator
+        let source = #"""
+        {"name":"Brook","temperature":0,"top_p":1,"top_k":0,"seed":-1,"min_p":0,"top_a":0,"repetition_penalty":1,
+         "prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "Brook")
+        let runtime = StoryModelRuntimeSettings(streamEnabled: false, protocolSettings: .init(kind: .gemini))
+        let endpoint = try #require(StoryModelVault.normalizedEndpoint("https://fixture.invalid", kind: .gemini,
+                                                                      model: "brook", streamEnabled: false))
+        let model = StoryModelConfiguration(endpoint: try #require(URL(string: endpoint)), model: "brook", runtime: runtime)
+        let page = Coordinator.serializeOAISettingsForJS(preset, modelName: model.model, runtime: runtime,
+            modelBinding: StoryHostGenerationRequest.modelBinding(for: model))
+        let config = StoryTavernBrowserRuntime.configuration(preset: preset, sessionID: UUID(), automatic: false, scriptState: [:])
+        let scenario = "const settings=\(page), config=\(config);\n" + #"""
+        step='independent Gemini requests';
+        window.__stOpenAIModule={oai_settings:settings};
+        context.chatCompletionSettings=settings;
+        window.TavernHelper.getLoadedPresetName=()=> 'Brook';
+        const sent=window.sentGemini=[];
+        window.__yjInstall(config,[],[],item=>receipts.push(item),async payload=>{
+          check(payload.type==='generateRaw','only independent generation');
+          sent.push(payload);
+          return 'ok';
+        });
+        const api=window.SillyTavern.getContext(), messages=[{role:'user',content:'ferry'}];
+        await window.__stOpenAIModule.sendOpenAIRequest('quiet',messages);
+        await api.ChatCompletionService.processRequest({messages,seed:0,top_k:15},{presetName:'Brook'});
+        await api.generateRawData({prompt:'ferry',api:'openai'});
+        check(sent.length===3 && settings.seed===-1 && settings.top_k_openai===0,'preset retained without a retry');
+        """#
+        let paths = try await exercise(scenario) { web in
+            let raw = try await web.evaluateJavaScript("JSON.stringify(window.sentGemini)")
+            let text = try #require(raw as? String)
+            let requests = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
+            try #require(requests.count == 3)
+            for (index, message) in requests.enumerated() {
+                let request = try StoryHostGenerationRequest(message)
+                let wire = try request.body(for: model, allowCustomEndpoint: false)
+                let json = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
+                let fields = try #require(json["generationConfig"] as? [String: Any])
+                #expect(fields["temperature"] as? Double == 0 && fields["topP"] as? Double == 1)
+                if index == 1 {
+                    #expect(fields["seed"] as? Int == 0 && fields["topK"] as? Int == 15)
+                } else {
+                    #expect(fields["seed"] == nil && fields["topK"] == nil)
+                }
+            }
+        }
+        #expect(paths.isEmpty)
+    }
+
     private static let samplerPreset = #"""
     {"name":"Willow","temperature":0.4,"min_p":0.13,"top_a":0,"top_k":17,"repetition_penalty":1.06,"seed":0,
      "presence_penalty":0.25,"custom_exclude_body":"presence_penalty","openai_max_tokens":96,
@@ -207,6 +262,113 @@ struct StoryTavernBrowserTests {
     await service.sendRequest(binding.id,messages,undefined,{includePreset:false});
     check(sent.length===4 && page.min_p===0.13 && page.openai_max_tokens===96,'one per call, no preset mutation');
     """#
+
+    // A real resident page, its message handler and the same SQLite store as
+    // the theater. No imported helper or model endpoint participates.
+    @Test func webKitSwitchesPromptPacksThroughBothAliasesAndReloadsTheActualRequest() async throws {
+        let defaults = UserDefaults.standard
+        let keys = [StoryCustomScheduledTaskStore.masterEnabledKey, StoryPluginBridgeSettings.allowExternalNetworkKey,
+                    "story.globalPresetID", "story.globalPresetDisabled"]
+        let prior = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer { for (key, value) in prior { defaults.set(value, forKey: key) } }
+        for key in keys { defaults.removeObject(forKey: key) }
+        defaults.set(true, forKey: StoryCustomScheduledTaskStore.masterEnabledKey)
+        StoryPluginBridgeSettings.setAllowExternalNetwork(false)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = LibraryService(store: try LibraryStore(root: root))
+        let file = root.appendingPathComponent("alternate.json")
+        let bytes = Data(#"""
+        {"name":"Season","prompts":[{"identifier":"one","role":"system","content":"MORNING"},
+          {"identifier":"two","role":"system","content":"OLD_HIDDEN"},
+          {"identifier":"three","role":"system","content":"EARLY"},
+          {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"one","enabled":true},
+          {"identifier":"two","enabled":false},{"identifier":"three","enabled":true},{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"weather":{"choice":"east","bundles":{"east":{"one":"MORNING","two":"OLD_HIDDEN","three":"EARLY"},
+          "west":{"one":"NEW_HIDDEN","two":"NIGHT","three":"LATE"}},"password":"OMIT_PASSWORD"},
+          "other":{"unrelated":"OMIT_OTHER"},
+          "regex_scripts":[{"scriptName":"Suffix","findRegex":"/dawn/g","replaceString":"dawn!","placement":[2],"markdownOnly":true}],
+          "SPreset":{"FinalRequestProcessing":{"enabled":true,"script":"return request;"}}}}
+        """#.utf8)
+        try bytes.write(to: file)
+        let imported = try await service.importStoryPreset(from: file)
+        let preset = try await service.editStoryPreset(imported.authorizingPresetRegex(true), replacing: imported)
+        let room = try await service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "渡口",
+                                                presetID: preset.summary.id)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let configuration = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+                                                    model: "fixture")
+        for west in [true, false] {
+            let host = StoryPersistentWebHost(sessionID: room.id)
+            defer { host.teardown() }
+            host.attach(to: controller.view, interactive: true)
+            await host.prewarmIfNeeded(session: room, presetID: preset.summary.id, service: service)
+            let result = try await runPromptSwitch(host.webView, west: west)
+            #expect(result == (west ? "west" : "east"))
+
+            let reopened = try LibraryStore(root: root)
+            let current = try await reopened.storyPreset(id: preset.summary.id)
+            let settings = try #require(current.promptExtensionsForHost["weather"] as? [String: Any])
+            #expect(settings["choice"] as? String == result)
+            #expect(current.entries.map(\.enabled) == [!west, west, true, true])
+            let draft = try StoryGenerationBuilder.prepare(session: room, turns: [], preset: current,
+                                                          action: "wait", configuration: configuration)
+            struct Wire: Decodable { let messages: [StoryModelMessage] }
+            let text = try JSONDecoder().decode(Wire.self, from: draft.body).messages.map(\.content).joined(separator: "\n")
+            let first = try #require(text.range(of: west ? "NIGHT" : "MORNING"))
+            let second = try #require(text.range(of: west ? "LATE" : "EARLY"))
+            #expect(first.lowerBound < second.lowerBound)
+            #expect(!text.contains("HIDDEN") && !text.contains(west ? "MORNING" : "NIGHT"))
+            #expect(!text.contains("OMIT_") && !text.contains("bundles"))
+            if west {
+                let revoked = try await service.editStoryPreset(current.authorizingPresetRegex(false), replacing: current)
+                #expect(revoked.activePresetRegexRules.isEmpty && revoked.regexRules == preset.regexRules)
+                await host.prewarmIfNeeded(session: room, presetID: preset.summary.id, service: service)
+                try await requireInlineJS(host.webView, """
+                    !SillyTavern.getContext().extensionSettings.preset_allowed_regex.openai.length &&
+                    getRegexedString('dawn',2,{isMarkdown:true})==='dawn'
+                    """)
+            }
+        }
+        #expect(try Data(contentsOf: file) == bytes)
+    }
+
+    private func runPromptSwitch(_ web: WKWebView, west: Bool) async throws -> String {
+        let script = #"""
+        const ctx=SillyTavern.getContext(),pm=ctx.getPresetManager('openai'),name=pm.getSelectedPresetName();
+        const next=TavernHelper.getPreset('in_use'),weather=next.extensions.weather;
+        if(JSON.stringify(next).includes('OMIT_') || next.extensions.SPreset ||
+           weather.choice!==(west?'east':'west') || pm.readPresetExtensionField({path:'weather.choice'})!==weather.choice ||
+           ctx.extensionSettings.preset_allowed_regex.openai.includes(name)!==west ||
+           getRegexedString('dawn',2,{isMarkdown:true})!==(west?'dawn!':'dawn'))return 'bad projection';
+        weather.choice=west?'west':'east';
+        for(const row of next.prompts) {
+          const body=weather.bundles[weather.choice][row.identifier];
+          if(typeof body==='string')row.content=body;
+          if(row.identifier==='one')row.enabled=!west;
+          if(row.identifier==='two')row.enabled=west;
+        }
+        for(const key of ['in_use',name]) {
+          const ack=await TavernHelper.replacePreset(key,JSON.parse(JSON.stringify(next)),{render:'debounced'});
+          if(!ack.saved || ack.pending)return 'missing commit';
+        }
+        await ctx.saveSettingsDebounced();
+        return pm.getCompletionPresetByName(name).extensions.weather.choice;
+        """#
+        return try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+            web.__callAsyncJavaScript(script, arguments: ["west": west], inFrame: nil, in: .page) { value, error in
+                if let error { reply.resume(throwing: error) }
+                else { reply.resume(returning: value as? String ?? "") }
+            }
+        }
+    }
 
     @Test func promptSaveSurvivesReopeningAndRejectsAStaleReceipt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1429,11 +1591,32 @@ struct StoryTavernBrowserTests {
     }
 
     @Test func webKitActivatesAnInstalledModuleThroughTheProductionSchemeAndStartsItsRelativeWorker() async throws {
+        // Read the attachment from an imported, reopened conversation.
+        // Count each floor once even when both file formats are present.
+        let source = try StoryChatJSONL.inspect(Data(#"""
+        {"name":"Guide","is_user":false,"mes":"story","extra":{"files":[{"text":"memo","api_key":"OMIT_INLINE"}]}}
+        {"name":"Player","is_user":true,"mes":"plain","extra":{"files":[]}}
+        {"name":"Guide","is_user":false,"mes":"both","extra":{"file":{"text":"same"},"files":[{"text":"same"}]}}
+        """#.utf8))
+        #expect(source.linkedMediaCount == 2)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let session = try await store.importStoryChat(source, title: "Files")
+        let reopened = try LibraryStore(root: root)
+        let turns = try await reopened.storyTurns(sessionID: session.id)
+        let projection = StoryTavernChatProjection.json(turns: turns, name1: source.playerName, name2: source.characterName)
+        #expect(!projection.contains("OMIT_INLINE"))
         let fixture = [
             "/sample/manifest.json": #"{"name":"Synthetic","js":"dist/host/start.js","hooks":{"activate":"start"}}"#,
             "/sample/dist/host/start.js": #"export {start} from "../shared/lazy.js";"#,
             "/sample/dist/shared/lazy.js": #"""
+                import{appendFileContent as addText}from"../../../../../chats.js";
+                import{setFloatingPrompt as setNote}from"../../../../../authors-note.js";
             export function start() {
+                    setNote();
+              const floor=JSON.parse(JSON.stringify(SillyTavern.getContext().chat[0]));
+              window.floorPreview=addText(floor,floor.mes);
               window.started++;
               window.entryURL=import.meta.url;
               const url=new URL("../assets/compute.js",import.meta.url);
@@ -1468,6 +1651,7 @@ struct StoryTavernBrowserTests {
         ]
         let scenario = """
         window.started=0;
+        context.chat=\(projection);
         const source=\(StoryTavernBrowserRuntime.payload(item));
         const host=install({automatic:false},[],[source]);
         step='load mounted entry and relative re-export';
@@ -1476,6 +1660,8 @@ struct StoryTavernBrowserTests {
           check(window.started===1 && receipts.filter(m=>m.event==='extension_activate').length===1,
             'single named activation from mounted package');
           check(window.entryURL===source.bundleRoot+'dist/shared/lazy.js','re-export target keeps its own package URL');
+          check(await window.floorPreview==='memo\\n\\nstory','mounted imports compose actual attachment content');
+          check(context.chat[0].mes==='story' && !('fileLength' in context.chat[0].extra),'original floor is unchanged');
           step='mounted module Worker reply';
           check(await window.result===15 && !receipts.some(m=>m.type==='runtimeIssue'),'mounted worker completed');
         } finally { window.worker?.terminate(); }

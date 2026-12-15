@@ -93,9 +93,9 @@ def child(mode):
               and Path(inventory.__file__).resolve() == ROOT / "scripts/task3_test_inventory.py",
               "inventory_resolves_from_repository", checks)
         report = inventory.validate_source(ROOT)  # declarations only; no test execution
-        check(inventory.TOTAL == report["selected"] == 1353 and report["all_declared"] == 1354
-              and report["selected_executions"] == 1361 and report["native_executions"] == 0,
-              "reviewed_1353_selected_declarations", checks)
+        check(inventory.TOTAL == report["selected"] == 1366 and report["all_declared"] == 1367
+              and report["selected_executions"] == 1374 and report["native_executions"] == 0,
+              "reviewed_1366_selected_declarations", checks)
         if mode == "blocked_commands":
             for label, operation in (("subprocess", lambda: subprocess.run(["offline-command-must-not-launch"])),
                                      ("os_system", lambda: os.system("offline-command-must-not-launch"))):

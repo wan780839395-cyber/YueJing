@@ -399,7 +399,8 @@ await assert.rejects(isolated.STscript('/xbgenraw top64='+top64));
   const dollars="$& / $$ / $' / $\x60";
   const capture={scope:'preset',enabled:true,stages:['display'],placement:[2],min_depth:1,max_depth:2,
     find_regex:'/(?<name>xword)(-x)?/g',trimStrings:['x'],replace_string:dollars+' / x$0 / $1 / $2 / $123 / $<name> / $<missing> / {{MaTch}}'};
-  await regex.__yjInstall({catalog:{presetRegexes:[capture,{...capture,find_regex:'/^$/g',replace_string:'no'}]}},[],[],()=>{},async()=>{}).boot();
+  regex.TavernHelper.getLoadedPresetName=()=>'Named';
+  await regex.__yjInstall({preset:'approved',catalog:{presetRegexOwner:'approved',presetRegexes:[capture,{...capture,find_regex:'/^$/g',replace_string:'no'}]}},[],[],()=>{},async()=>{}).boot();
   const sample='left xword right';
   const rendered='left '+dollars+' / xword / word /  /  / word /  / word right';
   verify(regex.formatAsTavernRegexedString(sample)===rendered,'Tavern replacement keeps JS dollar literals and strips only matching captures');
@@ -442,15 +443,15 @@ const pageProgram=(name,manual,replacements={})=>{
     if(id==='scriptBase64')return Buffer.from('await STscript("/setvar key=manual yes");').toString('base64');
     if(id==='initialButtonsBase64')return Buffer.from('[]').toString('base64');
     if(id==='Self.jsonLiteral(parent.task.id)')return '"track"';
-    if(id.startsWith('StoryTavernBrowserRuntime.configuration('))return JSON.stringify(replacements.runtimeConfig??{session:'s'});
-    if(id==='runtimeConfig')return JSON.stringify({session:'s',bindings:{active:binding}});
+    if(id.startsWith('StoryTavernBrowserRuntime.configuration('))return JSON.stringify(replacements.runtimeConfig??{session:'s',preset:'approved'});
+    if(id==='runtimeConfig')return JSON.stringify({session:'s',preset:'approved',bindings:{active:binding}});
     if(id==='metadataPayload')return JSON.stringify({revision:'rev-1',json:'{}'});
     if(id==='catalogPayload')return JSON.stringify({names:['Env','Scene','Cast'],global:['Env'],chat:['Scene'],character:['Cast'],persona:['Scene'],personaDescription:'first persona',
       cast:[{name:'Other',avatar:'visitor.png'},{name:'Test',avatar:'speaker.png',speaker:true}],
       card:{description:'Guide',scenario:'Forest'},regexRevision:'before',nativeRegexes:[
         {scope:'session',id:'row',native:true,enabled:true,find_regex:'(?i)first',replace_string:'second',stages:['display']},
         {scope:'global',id:'base',native:true,enabled:false,find_regex:'.',replace_string:'none',stages:['display']}
-      ],presetRegexes:[
+      ],presetRegexOwner:'approved',presetRegexes:[
         {scope:'preset',id:'p',enabled:true,find_regex:'/second:(\\w+)/g',replace_string:'$1-{{char}}',trimStrings:['x'],stages:['display'],placement:[2],min_depth:1,max_depth:2},
         {scope:'preset',id:'p1',enabled:true,find_regex:'/note/g',replace_string:'{{match}}!',stages:['promptHistory'],placement:[5],run_on_edit:true}
       ],cardRegexes:[{scope:'character',id:'c',enabled:true,find_regex:'/input/i',replace_string:'action',stages:['source'],placement:[1]}]});
@@ -468,6 +469,8 @@ const pageProgram=(name,manual,replacements={})=>{
 };
 for(const manual of [false,true]){
   await verifyHostSaveScopes(manual);
+  await verifyPromptController(manual);
+  await verifyPresetRegexConsent(manual);
   const messages=[];
   let serviceApproval = 'disabled';
   let modelApproval = false;
@@ -548,7 +551,10 @@ for(const manual of [false,true]){
   page.window=page;
   vm.createContext(page);
   const greeting={turn_id:'session',sequence:0,role:'assistant',mes:'greeting',message:'greeting'};
+  const inactiveGeminiSamplers={min_p:0,top_a:0,repetition_penalty:1,top_k:0,seed:-1};
   for(const program of pageProgram(manual?'StoryGameplayEnhancementSheets':'StoryPersistentWebHost',manual,{chatPayload:[greeting],metadataPayload:metadata,
+    runtimeConfig:{session:'s',preset:'approved',bindings:{active:binding},
+      inactivePresetSamplers:{chat:{top_k:0,seed:-1},gemini:inactiveGeminiSamplers}},
     oaiSettingsPayload:{openai_max_context:8192,openai_max_tokens:512,model:'fixture',openai_model:'fixture',
       chat_completion_source:'openai',temp_openai:0,top_p_openai:0.8,
       min_p:0.06,top_a_openai:0,repetition_penalty_openai:1.03,seed:-1}})){
@@ -1526,6 +1532,39 @@ for(const manual of [false,true]){
   verify(inherited.length===2 && inherited.every(({parameters:s},i)=>s.min_p===0.06 && s.top_a===(i?0.19:0) &&
     s.repetition_penalty===1.03 && s.seed===-1 && s.temperature===0 && s.max_tokens===512),
     'both host pages post inherited samplers once per explicit call, including zeros, aliases and overrides');
+  {
+    const state=openai.oai_settings, previous=structuredClone(state);
+    const initial=messages.filter(row=>row.type==='generateRaw').length;
+    Object.assign(state,{yj_model_binding:{kind:'gemini',model:'fixture'},min_p:0,top_k_openai:0,
+      repetition_penalty_openai:1,top_p_openai:1});
+    await openai.sendOpenAIRequest('quiet',ask);
+    await service.processRequest({messages:ask,seed:0,top_k:9},{presetName:'Test'});
+    Object.assign(state,{seed:0,top_k_openai:12,min_p:0.13});
+    await openai.sendOpenAIRequest('quiet',ask);
+    const samples=messages.filter(row=>row.type==='generateRaw').slice(initial).map(row=>row.parameters);
+    verify(samples.length===3 && samples.every(row=>row.temperature===0 && row.top_p===1 &&
+      row.max_tokens===512 && !('repetition_penalty' in row) && !('top_a' in row)),
+      'GenerateContent retains valid zero temperature, top_p and length without guessing from the model name');
+    verify(Object.keys(inactiveGeminiSamplers).every(k=>!(k in samples[0])) &&
+      samples[1].seed===0 && samples[1].top_k===9 && !('min_p' in samples[1]) &&
+      samples[2].seed===0 && samples[2].top_k===12 && samples[2].min_p===0.13,
+      'only inherited off values are omitted; preserve overrides and active fields for native validation');
+    Object.assign(state,{yj_model_binding:{kind:'chat',model:'fixture'},seed:-1,top_k_openai:0,temp_openai:0.9});
+    await openai.sendOpenAIRequest('quiet',ask);
+    await service.processRequest({messages:ask,seed:-1,top_k:0},{presetName:'Test'});
+    await service.processRequest({messages:ask,seed:0,top_k:7},{presetName:'Test'});
+    await openai.sendOpenAIRequest('quiet',ask);
+    const chat=messages.filter(row=>row.type==='generateRaw').slice(initial+samples.length).map(row=>row.parameters);
+    verify(chat.length===4 && chat.every(row=>row.temperature===0.9 && row.top_p===1 && row.top_a===0 &&
+      row.min_p===0.13 && row.repetition_penalty===1),
+      'a chat-compatible proxy receives the original active sampling and supported neutral controls');
+    verify([chat[0],chat[3]].every(row=>!('top_k' in row) && !('seed' in row)) &&
+      chat[1].seed===-1 && chat[1].top_k===0 && chat[2].seed===0 && chat[2].top_k===7 &&
+      state.seed===-1 && state.top_k_openai===0,
+      'the chat preset leaves disabled controls unset, explicit plugin values apply only to their own request');
+    for(const k of Object.keys(state))if(!Object.hasOwn(previous,k))delete state[k];
+    Object.assign(state,previous);
+  }
   const attempts=messages.filter(message=>message.type==='generateRaw').length;
   for(const args of [{proxy_password:'blocked'},{headers:{}},{custom_include_headers:'{}'},{custom_api:{secret:'x'}},
     {custom_url:'https://different.invalid'},{response_format:{type:'json_schema'}},{tools:[{}]},{reverse_proxy:'https://a@fixture.invalid'}])
@@ -1543,6 +1582,206 @@ for(const manual of [false,true]){
     verify(after.length===attempts+1 && after.at(-1).parameters.model==='updated' &&
       ['min_p','top_a','repetition_penalty','seed','temperature','max_tokens'].every(k=>!(k in after.at(-1).parameters)),
       'next preset never falls back to any previous sampler on the actual generation bridge');
+  }
+}
+async function verifyPresetRegexConsent(manual) {
+  // Same display name in all documents, distinct native versions. A stale
+  // preference, a JS write or a different version must never be a grant.
+  for(const owner of [undefined,'other-version','mine']) {
+    const messages=[];
+    const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
+      URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,MutationObserver:class{observe(){}},
+      document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
+      webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){messages.push(structuredClone(message));}}}}};
+    page.window=page;
+    vm.createContext(page);
+    const row={scope:'preset',id:'r',script_name:'suffix',enabled:true,find_regex:'/dawn/g',replace_string:'dawn!',
+      stages:['display'],placement:[2]};
+    const harness={runtimeConfig:{session:'s',preset:'mine'},presetNameJSON:'Twin',
+      catalogPayload:{names:[],presetRegexOwner:owner,presetRegexes:[row,{...row,id:'other',enabled:false}]},
+      oaiSettingsPayload:{extensions:{},prompts:[{identifier:'p',enabled:true}],prompt_order:[{order:[{identifier:'p',enabled:true}]}]},
+      persistedExtSettingsPayload:{preset_allowed_regex:{openai:['Twin','Hidden']}},
+      scriptBase64:Buffer.from('void 0;').toString('base64')};
+    for(const program of pageProgram(manual?'StoryGameplayEnhancementSheets':'StoryPersistentWebHost',manual,harness))
+      await new vm.Script(program,{filename:'permission-page.js'}).runInContext(page);
+    const ctx=page.SillyTavern.getContext(),pm=ctx.getPresetManager('openai'),engine=page.__stRegexModule;
+    const allowed=owner==='mine', settings=ctx.extensionSettings;
+    const names=()=>settings.preset_allowed_regex[pm.apiId];
+    verify(pm.apiId==='openai' && names().includes(pm.getSelectedPresetName())===allowed &&
+      !names().includes('Hidden') && engine.isPresetScriptsAllowed('openai','Twin')===allowed &&
+      !engine.isPresetScriptsAllowed('other','Twin') && !engine.isPresetScriptsAllowed('openai','Hidden'),
+      'only the current native version can grant access by name within this page');
+    const rows=pm.readPresetExtensionField({path:'regex_scripts'});
+    verify(allowed?(rows?.length===2 && !rows[0].disabled && rows[1].disabled):rows===null,
+      'manager returns approved scripts with their own switches, never an unauthorized copy');
+    settings.preset_allowed_regex={openai:['Twin','Hidden']};
+    settings.preset_allowed_regex.openai.push('Hidden');
+    await ctx.saveSettingsDebounced();
+    verify(!names().includes('Hidden') && !('preset_allowed_regex' in page.__yjExtensionPreferences()) &&
+      !messages.some(m=>m.type==='syncExtensionSettings' && 'preset_allowed_regex' in m.data),
+      'script writes cannot publish or persist a forged grant');
+    verify(page.getTavernRegexes({scope:'preset'}).length===(allowed?2:0) &&
+      engine.getScriptsByType(engine.SCRIPT_TYPES.PRESET,{allowedOnly:true}).length===(allowed?2:0) &&
+      page.getRegexedString('dawn',2,{isMarkdown:true})===(allowed?'dawn!':'dawn'),
+      'only once, only enabled, and only when the matching version grants permission');
+    if(!manual && allowed) {
+      page.__stApplyActivePresetPayload('Other',{extensions:{},prompts:[]});
+      verify(!names().length && !pm.readPresetExtensionField({path:'regex_scripts'}) &&
+        page.getRegexedString('dawn',2,{isMarkdown:true})==='dawn',
+        'changing the active preset drops the previous grant and projected rules');
+    }
+  }
+}
+// A helper reads a prompt pack, switches the text and the checkboxes, writes
+// both aliases, then asks ST to flush preferences. Use both production shells.
+async function verifyPromptController(manual) {
+  const initial={prompts:[{identifier:'lead',content:'dawn',enabled:true},{identifier:'tail',content:'rain',enabled:false},
+      {identifier:'chatHistory',enabled:true,marker:true,content:''}],
+    prompt_order:[{character_id:100001,order:[{identifier:'lead',enabled:true},{identifier:'tail',enabled:false},
+      {identifier:'chatHistory',enabled:true}]}],
+    extensions:{weather:{mode:'day',packs:{day:{lead:'dawn',tail:'rain'},night:{lead:'dark',tail:'stars'}},custom:{}}}};
+  const opened=async settings=>{
+    const messages=[];
+    let accept=true;
+    const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
+      URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,MutationObserver:class{observe(){}},
+      document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
+      webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){
+        messages.push(structuredClone(message));
+        if(message.type==='savePreset')queueMicrotask(()=>page.__stResolveHostCall(message.callId,
+          {saved:accept,pending:false},accept?null:'Preset changed'));
+      }}}}};
+    page.window=page;
+    vm.createContext(page);
+    const harness={oaiSettingsPayload:settings,scriptBase64:Buffer.from('void 0;').toString('base64')};
+    for(const program of pageProgram(manual?'StoryGameplayEnhancementSheets':'StoryPersistentWebHost',manual,harness))
+      await new vm.Script(program,{filename:'preset-page.js'}).runInContext(page);
+    const ctx=page.SillyTavern.getContext();
+    return {page,ctx,helper:page.TavernHelper,pm:ctx.getPresetManager('openai'),messages,
+      reject(){accept=false;},allow(){accept=true;}};
+  };
+  const {page,ctx,helper,pm,messages,reject}=await opened(initial);
+  const next=helper.getPreset('in_use');
+  const weather=next.extensions.weather;
+  verify(pm.readPresetExtensionField({path:'weather.packs.night.tail'})==='stars' &&
+    pm.readPresetExtensionField({name:'Other',path:'weather'})===null &&
+    pm.getCompletionPresetByName('Test').extensions.weather.mode==='day' &&
+    pm.getPresetList().settings.extensions.weather.packs.day.lead==='dawn',
+    'the active helper, settings and manager share the same projected prompt controller');
+  weather.mode='night';
+  for(const p of next.prompts)if(Object.hasOwn(weather.packs.night,p.identifier)) {
+    p.content=weather.packs.night[p.identifier];p.enabled=p.identifier==='tail';
+  }
+  verify(ctx.chatCompletionSettings.extensions.weather.mode==='day','editing the helper draft does not change the active preset');
+  const first=helper.replacePreset('in_use',structuredClone(next),{render:'debounced'});
+  await ctx.saveSettingsDebounced();
+  await first;
+  await helper.replacePreset('Test',structuredClone(next));
+  await ctx.saveSettingsDebounced();
+  const writes=messages.filter(m=>m.type==='savePreset');
+  const sync=messages.filter(m=>m.type==='syncPresetEntries');
+  verify(writes.length===2 && writes[0].extensionChanges.weather.mode==='night' &&
+    !('extensionChanges' in writes[1]) && !JSON.stringify(writes).includes('"packs"') &&
+    [...sync,...writes].every(m=>!m.order[0].enabled && m.order[1].enabled &&
+      !m.prompts[0].enabled && m.prompts[1].enabled && m.prompts[1].content==='stars') &&
+    sync.length>0 && !sync.some(m=>m.extensionChanges),
+    'both names and a simultaneous settings flush keep new switches and send only changed controller fields');
+  verify(helper.getPreset('Test').extensions.weather.mode==='night' &&
+    page.__stOpenAIModule.openai_settings[0].extensions.weather.mode==='night',
+    'helper and indexed module reads reflect the acknowledged saved state');
+  // Recreate a page from the accepted wire fields, not the helper draft.
+  const reload=structuredClone(initial);
+  reload.prompts=writes[1].prompts;
+  reload.prompt_order[0].order=writes[1].order;
+  Object.assign(reload.extensions.weather,writes[0].extensionChanges.weather);
+  const again=await opened(reload);
+  const back=again.helper.getPreset('in_use');
+  verify(back.prompts[1].enabled && back.extensions.weather.mode==='night' && back.prompts[1].content==='stars',
+    'a fresh page reads the same selected pack, bodies and switches');
+  back.extensions.weather.mode='day';
+  back.prompts[0].content=back.extensions.weather.packs.day.lead;
+  back.prompt_order[0].order.reverse();
+  back.prompt_order[0].order[2].enabled=true;
+  back.prompt_order[0].order[1].enabled=false;
+  await again.pm.savePreset('Test',back,{skipUpdate:true});
+  const written=again.messages.find(m=>m.type==='savePreset');
+  verify(written.order.map(r=>r.identifier).join()==='chatHistory,tail,lead' && written.prompts[0].enabled &&
+    !written.prompts[1].enabled && written.prompts[0].content==='dawn' && written.extensionChanges.weather.mode==='day',
+    'an ST manager edit on the order rows is equally authoritative when changing back');
+  await again.pm.savePreset('Test',{extensions:{weather:{custom:{label:'dry'}}}});
+  verify(again.helper.getPreset('in_use').extensions.weather.custom.label==='dry' &&
+    again.helper.getPreset('in_use').extensions.weather.packs.night.tail==='stars',
+    'a settings-only save does not erase the factory packs');
+  again.reject();
+  again.ctx.chatCompletionSettings.extensions.weather.mode='manual';
+  await again.ctx.saveSettingsDebounced();
+  await again.page.__yjRuntime.drainWrites();
+  const attempts=()=>again.messages.filter(m=>m.type==='savePreset' && m.extensionChanges?.weather.mode==='manual');
+  verify(attempts().length===1 && again.page.__stOpenAIModule.openai_settings[0].extensions.weather.mode==='day',
+    'direct settings changes need a receipt and must not promote a rejected draft');
+  again.allow();
+  await again.ctx.saveSettingsDebounced();
+  await again.page.__yjRuntime.drainWrites();
+  verify(attempts().length===2 && again.page.__stOpenAIModule.openai_settings[0].extensions.weather.mode==='manual',
+    'the next explicit settings save still includes the unacknowledged preference');
+  // A second tap can return to the original pack before the first receipt.
+  // Record the native deltas as well as the live page after its settings flush.
+  const quick=await opened(initial);
+  const restore=quick.helper.getPreset('in_use');
+  const night=quick.helper.replacePreset('in_use',structuredClone(next));
+  const day=quick.helper.replacePreset('in_use',restore);
+  restore.extensions.weather.mode='laterDraft';
+  await quick.ctx.saveSettingsDebounced();
+  await Promise.all([night,day,quick.page.__yjRuntime.drainWrites()]);
+  const taps=quick.messages.filter(m=>m.type==='savePreset');
+  const flush=quick.messages.filter(m=>m.type==='syncPresetEntries').at(-1);
+  verify(taps.length===2 && taps[0].extensionChanges.weather.mode==='night' &&
+    taps[1].extensionChanges?.weather.mode==='day' && taps[1].order[0].enabled && !taps[1].order[1].enabled &&
+    taps[1].prompts[0].content==='dawn' && flush?.prompts[0].content==='dawn' &&
+    quick.helper.getPreset('in_use').extensions.weather.mode==='day',
+    'two fast switches restore the previous pack on the page and in storage even when a settings flush overlaps');
+  const editing=await opened(initial);
+  const switching=editing.helper.replacePreset('in_use',structuredClone(next));
+  editing.ctx.chatCompletionSettings.extensions.weather.custom={note:'newer'};
+  editing.ctx.chatCompletionSettings.prompts[2].name='History label';
+  editing.ctx.chatCompletionSettings.prompt_order[0].order.reverse();
+  await editing.ctx.saveSettingsDebounced();
+  await switching;
+  await editing.page.__yjRuntime.drainWrites();
+  const final=editing.messages.filter(m=>m.type==='savePreset').at(-1);
+  const current=editing.helper.getPreset('Test');
+  verify(current.extensions.weather.mode==='night' && current.extensions.weather.custom.note==='newer' &&
+    final?.prompts[1].content==='stars' && final.order.map(r=>r.identifier).join()==='chatHistory,tail,lead' &&
+    final.order[1].enabled && !final.order[2].enabled && final.prompts[2].name==='History label' &&
+    final.extensionChanges?.weather.custom.note==='newer' && !Object.hasOwn(final.extensionChanges.weather,'mode'),
+    'an independent edit made during the save remains dirty without restoring the previous bodies or switches');
+  const failed=helper.getPreset('in_use');
+  failed.extensions.weather.mode='failed';
+  failed.prompts[1].content='not accepted';
+  reject();
+  await assert.rejects(helper.replacePreset('in_use',failed),/Preset changed/);
+  verify(helper.getPreset('in_use').extensions.weather.mode==='night' && helper.getPreset('in_use').prompts[1].content==='stars',
+    'rejection does not mix the new setting with old prompts or replace the last saved state');
+  if(!manual) {
+    const loading=await opened(initial);
+    const active=loading.helper.replacePreset('in_use',structuredClone(next));
+    const queued=loading.helper.replacePreset('in_use',loading.helper.getPreset('in_use'));
+    // The resident host flushes this synchronously on exit. Queue it
+    // before the new preset arrives, not on the next page's microtask.
+    loading.page.syncPresetEntriesToHost();
+    loading.page.__stApplyActivePresetPayload('Other',{...structuredClone(initial),extensions:{}});
+    await Promise.all([active,assert.rejects(queued,/Preset changed/),loading.page.__yjRuntime.drainWrites()]);
+    verify(loading.messages.filter(m=>m.type==='savePreset').length===1 &&
+      !loading.messages.some(m=>m.type==='syncPresetEntries') &&
+      !loading.helper.getPreset('Other').extensions.weather && loading.helper.getPreset('Other').prompts[0].content==='dawn',
+      'a late receipt and a queued edit cannot land on the newly loaded preset');
+    await loading.ctx.saveSettingsDebounced();
+    const refreshed=loading.messages.filter(m=>m.type==='syncPresetEntries');
+    verify(refreshed.length===1 && !refreshed[0].extensionChanges && refreshed[0].prompts[0].content==='dawn',
+      'a subsequent settings save uses only the freshly loaded state');
+    page.__stApplyActivePresetPayload('Other',{...initial,extensions:{}});
+    verify(!helper.getPreset('Other').extensions.weather && !pm.readPresetExtensionField({path:'weather'}),
+      'a refreshed preset cannot inherit the prior controller');
   }
 }
 async function verifyHostSaveScopes(manual) {
@@ -3001,6 +3240,32 @@ if(typeof vm.SourceTextModule==='function') {
   // Exercise the exact WK test sequence, with one in-memory classic resource
   // and one synthetic Blob module. The VM cannot verify WebKit scheme policy.
   const file=readFileSync(new URL('../Tests/YueJingHostTests/StoryTavernBrowserTests.swift',import.meta.url),'utf8');
+  // Keep the WebKit wrapper and the scenario in the same lexical scope.
+  // The page projection is synthetic here. The native test imports it.
+  {
+    const wrap=file.split('private func exercise(_ scenario:')[1].split(/<script>\s*(?=\(async function)/)[1]
+      .split('</script>')[0];
+    const scene=file.split('func webKitGeminiDefaultsAndOneShotOverridesReachTheNativeAdapter')[1]
+      .split('let scenario = ')[1].split('#"""')[1].split('"""#')[0];
+    const inactive={seed:-1,top_k:0,min_p:0,top_a:0,repetition_penalty:1};
+    let result;
+    const view={URL,TextDecoder,TextEncoder,atob,btoa,Response,Headers,Event,AbortController,DOMException,
+      setTimeout,clearTimeout,document:{body:null,getElementById:()=>null,querySelectorAll:()=>[]},
+      webkit:{messageHandlers:{testReceipt:{postMessage(value){result=value;}}}},
+      pageSettings:{...inactive,model:'brook',chat_completion_source:'openai',openai_model:'brook',
+        top_k_openai:0,temperature:0,top_p:1,yj_model_binding:{kind:'gemini',model:'brook'}},
+      pageConfig:{session:'synthetic',manual:true,inactivePresetSamplers:{gemini:inactive}}};
+    view.window=view;
+    vm.createContext(view);
+    install.runInContext(view);
+    await new vm.Script(wrap.replace('\\(scenario)','const settings=pageSettings,config=pageConfig;\n'+scene),
+      {filename:'host-test-gemini.js'}).runInContext(view);
+    assert.equal(result,'ok');
+    const sent=view.sentGemini.map(row=>row.parameters);
+    verify(sent.length===3 && sent.every(row=>row.temperature===0 && row.top_p===1) &&
+      sent[1].seed===0 && sent[1].top_k===15 && [sent[0],sent[2]].every(row=>Object.keys(inactive).every(k=>!(k in row))),
+      'the WebKit scenario itself produces three independent adapter inputs with one explicit override');
+  }
   const scenario=file.split('private static let libraries = #"""')[1].split('"""#')[0];
   const scripts=[], requests=[], blobs=new Map(), addresses=[];
   class FixtureURL extends URL {

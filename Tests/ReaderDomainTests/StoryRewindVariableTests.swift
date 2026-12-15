@@ -24,7 +24,7 @@ struct StoryRewindVariableTests {
         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}],
         "extensions":{"regex_scripts":[{"findRegex":"/PLACE/g","replaceString":"地点{{getglobalvar::\(existing)}}","placement":[1]}]}}
         """
-        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "fixture")
+        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "fixture").authorizingPresetRegex(true)
         let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://example.invalid/v1/chat/completions")),
                                               model: "fixture")
         var options = StoryTavernConfiguration()

@@ -230,6 +230,10 @@ struct StoryPresetDependencyTests {
     }
 
     @Test func lexicalEvidenceExcludesCommentsAndStringsAndUsesHostModuleResolution() {
+        let attachments = StoryPresetScriptScan.analyze(
+            "import { appendFileContent } from '/scripts/chats.js';", rewriteTaskImports: true)
+        #expect(attachments.dependencies.contains(.hostModule))
+        #expect(!attachments.dependencies.contains(.unknownModule))
         let input = #"""
         // TavernHelper.ignored()
         /* import('https://fixture.invalid/ignored'); XBTasks.never(); */
@@ -351,7 +355,10 @@ struct StoryPresetDependencyTests {
     }
 
     @Test func displayDependenciesAreIsolatedFromBareReplacementProse() async throws {
-        let off = try await Report.analyze(preset(), settings: allOff)
+        let imported = try preset()
+        let pending = try await Report.analyze(imported, settings: allOn)
+        #expect(pending.items.filter { $0.kind == .display && $0.gates.contains(.presetRegexNotAllowed) }.count == 2)
+        let off = try await Report.analyze(imported.authorizingPresetRegex(true), settings: allOff)
         let cards = off.items.filter { $0.kind == .display }
         try #require(cards.count == 2)
         #expect(cards[0].scan.dependencies.isSuperset(of: [.parentFrame, .dom, .slash]))

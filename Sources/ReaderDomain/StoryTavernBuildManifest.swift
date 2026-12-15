@@ -7,12 +7,13 @@ struct StoryTavernBuildManifest {
     typealias Fetch = StoryTavernRemoteInstaller.Fetch
 
     enum Failure: LocalizedError, Equatable {
-        case invalid, outside, missing(String)
+        case invalid, outside, missing(String), unavailableHost(String)
 
         var errorDescription: String? {
             switch self {
             case .invalid: return "插件构建清单格式不完整，无法确定需要哪些资源。"
-            case .outside: return "插件构建清单引用了扩展目录以外、服务端或不支持的文件。"
+            case .outside: return "扩展引用了目录外、服务端或当前不支持的资源。请核对客户端构建包和宿主依赖，已有版本未替换。"
+            case .unavailableHost(let name): return "插件依赖酒馆宿主模块「\(name)」，当前版本未提供。请使用兼容的客户端构建包，已有版本未替换。"
             case .missing(let path): return "无法取得插件构建文件「\(path)」，未替换已有版本。"
             }
         }
@@ -89,6 +90,24 @@ struct StoryTavernBuildManifest {
     }
 
     func isWorker(_ source: URL) -> Bool { workers.contains(source.path) }
+
+    /// Diagnostic only, after resolution has failed. Never display arbitrary
+    /// module paths. Match the public scripts imported by Tavern 1.19.1 at
+    /// /scripts or relative to /scripts/extensions/third-party/<extension>/.
+    func rejectedImport(_ reference: String, from source: URL, fallback: any Error) -> any Error {
+        guard !isWorker(source), source.path.hasPrefix(prefix) else { return fallback }
+        let depth = source.path.dropFirst(prefix.count).split(separator: "/").dropLast().count
+        let parent = String(repeating: "../", count: depth + 3)
+        let path = reference.prefix { $0 != "?" && $0 != "#" }
+        guard let name = [
+            "action-loader-slashcommands.js", "backgrounds.js", "browser-fixes.js", "char-data.js",
+            "chat-templates.js", "filters.js", "instruct-mode.js", "kai-settings.js", "keyboard.js",
+            "logit-bias.js", "logprobs.js", "nai-settings.js", "request-compression.js", "scrapers.js",
+            "secrets.js", "sysprompt.js", "textgen-models.js", "textgen-settings.js"
+        ].first(where: { path == "/scripts/" + $0 || path == parent + $0 || path == parent + "../scripts/" + $0 })
+        else { return fallback }
+        return Failure.unavailableHost(name)
+    }
 
     /// A script declared inside a page can import other local modules,
     /// including across asset folders within this extension.

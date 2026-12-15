@@ -89,7 +89,16 @@ struct StoryTavernCoreTests {
         #expect(draft.messages.prefix(2).map(\.content) == ["保留 {{future::x}}", "增强"])
         let body = try #require(try JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
         #expect(body["top_a"] as? Double == 1 && body["min_p"] as? Double == 0.05 && body["repetition_penalty"] as? Double == 1.2)
-        #expect(body["top_k"] as? Int == 64 && body["seed"] as? Int == -1 && body["model"] as? String == "fixture")
+        #expect(body["top_k"] as? Int == 64 && body["model"] as? String == "fixture")
+        // -1 is Tavern's unseeded setting. It stays in the preset, never
+        // becomes a literal fixed seed on a chat-compatible provider.
+        #expect(body["seed"] == nil && draft.parameters["seed"] == nil && preset.parameters["seed"] == "-1")
+        let fixed = try StoryPresetParser.parse(Data(source.replacingOccurrences(of: #""seed":-1"#, with: #""seed":0"#).utf8),
+                                               fallbackName: "NY")
+        let seeded = try StoryGenerationBuilder.prepare(session: session(presetID: fixed.summary.id), turns: [], preset: fixed,
+                                                        action: "过桥", configuration: config)
+        let request = try #require(try JSONSerialization.jsonObject(with: seeded.body) as? [String: Any])
+        #expect(request["seed"] as? Int == 0 && seeded.parameters["seed"] == "0")
         #expect(body["custom_include_body"] == nil && body["api_key"] == nil && !String(decoding: draft.body, as: UTF8.self).contains("CANARY_"))
     }
 
@@ -418,7 +427,7 @@ struct StoryTavernCoreTests {
            {"findRegex":"桥","replaceString":"路","disabled":true,"promptOnly":true},
            {"findRegex":"旧","replaceString":"新"}]}}
         """#
-        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "桥")
+        let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "桥").authorizingPresetRegex(true)
         let s = session(presetID: preset.summary.id)
         let turn = StoryTurn(id: UUID(), sequence: 1, action: "推旧门", narration: "旧门旁还有旧门")
         func preview(_ tavern: StoryTavernConfiguration = .init()) throws -> StoryGenerationDraft {

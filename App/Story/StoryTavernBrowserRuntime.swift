@@ -2,7 +2,8 @@ import CoreFoundation
 import Foundation
 import ReaderDomain
 
-/// An extension can edit only the active preset's visible prompt group.
+/// An extension can edit only the active preset's visible prompt group
+/// and its associated prompt controller settings.
 /// Saving a different preset or creating a new one requires the native editor.
 struct StoryTavernPresetWrite {
     static let committed = #"{"saved":true,"pending":false}"#
@@ -10,6 +11,7 @@ struct StoryTavernPresetWrite {
     static let failure = "当前预设已变化或无法保存。请重新打开后核对条目。"
     let order: [[String: Any]]
     let prompts: [[String: Any]]
+    let extensionChanges: [String: Any]?
 
     init?(_ input: [String: Any], version: StoryPresetVersion) {
         guard let name = input["name"] as? String,
@@ -24,8 +26,24 @@ struct StoryTavernPresetWrite {
         let sequence = identifiers(order)
         guard keys.count == prompts.count, sequence.count == order.count,
               sequence.isSubset(of: keys.union(version.entries.map(\.identifier))) else { return nil }
+        guard input["extensionChanges"] == nil || input["extensionChanges"] is [String: Any] else { return nil }
+        self.extensionChanges = input["extensionChanges"] as? [String: Any]
         self.order = order
         self.prompts = prompts
+    }
+
+    @MainActor
+    static func applying(to original: StoryPresetVersion, order: [[String: Any]], prompts: [[String: Any]],
+                         extensionChanges: Any? = nil) throws -> StoryPresetVersion {
+        var next = original
+        if let extensionChanges {
+            guard let changes = extensionChanges as? [String: Any] else { throw StoryPresetStorageError.protectedExtensionEdit }
+            try next.applyPromptExtensionChanges(changes)
+        }
+        next.entries = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
+            existing: original.entries, order: order, prompts: prompts
+        ).entries
+        return next
     }
 
     static func persist(_ snapshot: StoryPresetVersion, replacing original: StoryPresetVersion,
@@ -274,6 +292,7 @@ enum StoryTavernBrowserRuntime {
         let shared = quickReplies.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
         return payload([
             "quickReplies": shared,
+            "inactivePresetSamplers": StoryPresetVersion.inactivePresetSamplers,
             "builtinScripts": StoryTavernFrameLibrary.scriptAddresses,
             "chatAlias": state[StoryTavernCharacterReview.titleKey]?["name"] as? String ?? "",
             "session": sessionID.uuidString, "preset": preset.summary.id, "automatic": enabled, "manual": !automatic,
@@ -386,7 +405,8 @@ enum StoryTavernBrowserRuntime {
             }
         }
         if let preset {
-            output["presetRegexes"] = StoryTavernRegexBridge.imported(preset.regexRules, scope: "preset")
+            if preset.presetRegexAuthorization == true { output["presetRegexOwner"] = preset.summary.id }
+            output["presetRegexes"] = StoryTavernRegexBridge.imported(preset.activePresetRegexRules, scope: "preset")
             if let native {
                 let regex = StoryTavernRegexBridge(records: native, sessionID: sessionID)
                 output["nativeRegexes"] = regex.rows
@@ -938,8 +958,9 @@ enum StoryTavernBrowserRuntime {
             } catch (_) { report('messageState','message'); }
           }
         }
-        while (queuedChatSave || metadataWrite || pendingMessages.size) {
+        while (queuedChatSave || metadataWrite || pendingMessages.size || presetWrite) {
           const writes=[...pendingMessages.values()].map(write=>write.done);
+          if(presetWrite)writes.push(presetWrite);
           if (metadataWrite) writes.push(metadataWrite);
           if (queuedChatSave) writes.push(queuedChatSave.done);
           await Promise.all(writes);
@@ -2861,6 +2882,7 @@ enum StoryTavernBrowserRuntime {
           '__stOpenAIModule',
           '__stWorldInfoModule',
           '__stUserModule',
+          '__stChatsModule',
           '__stGroupModule',
           '__stPersonaModule',
           '__stTimeModule',
@@ -3741,11 +3763,20 @@ enum StoryTavernBrowserRuntime {
       // World-book contributions are scoped to this scan. Keep the underlying
       // note for the next scan and never save the expanded version as metadata.
       let composedNote;
-      function composeWorldNote(target,world) {
+      function authorNoteText(note) {
+        const value=metadata.note_prompt ?? note.default ?? '';
+        const entry=selectedID!==undefined && Array.isArray(note.chara) &&
+          note.chara.find(row=>row?.name===getCharaFilename());
+        if(!entry?.useChara || typeof entry.prompt!=='string')return value;
+        if(entry.position===1)return entry.prompt+'\n'+value;
+        if(entry.position===2)return value+'\n'+entry.prompt;
+        return entry.prompt;
+      }
+      function composeWorldNote(target,world,refresh=false) {
         const current=target[authorNoteKey];
-        const source=composedNote && current===composedNote.result ? composedNote.source : current;
+        const source=refresh?undefined:composedNote && current===composedNote.result ? composedNote.source : current;
         const note=settings.note || {};
-        const text=source?.value ?? metadata.note_prompt ?? note.default ?? '';
+        const text=source?.value ?? authorNoteText(note);
         const chunks=[...(world.anBefore || []),text,...(world.anAfter || [])];
         const value=shouldIncludeAuthorNote()?chunks.filter(part=>part!=='').join('\n'):'';
         const result=value ? {...source,value,position:source?.position ?? metadata.note_position ?? note.defaultPosition ?? 1,
@@ -4078,40 +4109,171 @@ enum StoryTavernBrowserRuntime {
       const getRequestHeaders=()=>({'Content-Type':'application/json'});
       const manager=()=>getContext().getPresetManager?.() || {};
       const getLoadedPresetName=()=>original.getLoadedPresetName?.() || manager().getSelectedPresetName?.() || '';
-      const getPresetManager=()=>({...manager(),getCurrentPresetName:getLoadedPresetName,savePreset});
+      function readPresetExtensionField({name,path}={}) {
+        if(name && name!==getLoadedPresetName())return null;
+        let value=original.getPreset?.()?.extensions ?? {};
+        for(const key of path?(Array.isArray(path)?path:String(path).split('.')):[]) {
+          if(!value || typeof value!=='object' || !own(value,key))return null;
+          value=value[key];
+        }
+        return copy(value);
+      }
+      const getPresetManager=()=>({...manager(),apiId:'openai',getCurrentPresetName:getLoadedPresetName,
+        readPresetExtensionField,savePreset});
       const getPresetNames=()=>original.getPresetNames?.() || [getLoadedPresetName()];
-      const getPreset=name=>{
+      function checkPresetName(name) {
         if (name && name!=='current' && name!=='in_use' && name!==getLoadedPresetName()) throw new Error('Only the active preset is available');
+      }
+      const getPreset=name=>{
+        checkPresetName(name);
         return copy(original.getPreset?.(name) || {});
+      };
+      let presetWrite,presetBase,queuedPresetSync,pairedOrder,updatePresetIndex,presetEpoch=0;
+      const enabledById=order=>new Map(order.map(row=>[row.identifier,row.enabled]));
+      function rememberPreset(live) {
+        const extensions=Object.create(null);
+        for(const [key,fields] of Object.entries(live?.extensions || {})) {
+          if(key!=='regex_scripts' && dictionary(fields))extensions[key]=copy(fields);
+        }
+        presetBase={extensions,enabled:enabledById(live?.prompt_order?.[0]?.order || [])};
+        pairedOrder=null;
+      }
+      function extensionEdits(src) {
+        const changes=Object.create(null);
+        for(const [name,old] of Object.entries(presetBase?.extensions || {})) {
+          const fields=src?.[name];
+          if(!dictionary(fields))continue;
+          const edited=Object.entries(fields).filter(([key,value])=>!sameJSON(old[key],value));
+          if(edited.length)changes[name]=Object.fromEntries(edited);
+        }
+        return Object.keys(changes).length?{extensionChanges:copy(changes)}:{};
+      }
+      // TavernHelper edits prompts[].enabled. ST's order editor edits the
+      // matching order row. Reconcile whichever changed from the shared base.
+      function reconcileSwitches(prompts,order) {
+        const byId=new Map(prompts.map(row=>[row?.identifier,row]));
+        for(const item of order) {
+          const row=byId.get(item?.identifier);
+          if(!row || !item)continue;
+          const previous=presetBase?.enabled.get(item.identifier);
+          if(typeof row.enabled==='boolean' && (item.enabled===undefined || item.enabled===previous))
+            item.enabled=row.enabled;
+          else if(typeof item.enabled==='boolean')row.enabled=item.enabled;
+        }
+      }
+      function acceptedRows(current,before,written) {
+        if(sameJSON(current,before))return written;
+        if(![current,before,written].every(Array.isArray))return current;
+        // A label edit must not resurrect old bodies. Preserve later edits
+        // by identifier even when either editor moved the rows.
+        const byId=rows=>new Map(rows.map(row=>[row?.identifier,row]));
+        const base=byId(before),draft=byId(current),saved=byId(written);
+        const moved=current.length!==before.length || current.some((row,i)=>row?.identifier!==before[i]?.identifier);
+        return (moved?current:written).map(row=>{
+          const id=row?.identifier,old=base.get(id),live=draft.get(id),next=saved.get(id);
+          if(!old || !live || !next)return row;
+          const updates=Object.entries(next).filter(([key])=>sameJSON(live[key],old[key]));
+          return {...live,...Object.fromEntries(updates)};
+        });
+      }
+      window.__yjSyncActivePreset=(oai,send)=>{
+        if(presetWrite) {
+          queuedPresetSync=()=>window.__yjSyncActivePreset(oai,send);
+          return;
+        }
+        const prompts=Array.isArray(oai.prompts)?oai.prompts:[];
+        const rows=oai.prompt_order?.[0]?.order,order=Array.isArray(rows)?rows:[];
+        reconcileSwitches(prompts,order);
+        // Settings can be edited in place, without calling replacePreset.
+        // Keep an unacknowledged controller draft dirty on save failure.
+        if(extensionEdits(oai.extensions).extensionChanges) {
+          savePreset('current',oai);
+          return;
+        }
+        send({type:'syncPresetEntries',order,prompts});
+        if(presetBase)for(const item of order)if(item)presetBase.enabled.set(item.identifier,item.enabled);
       };
       const replacePreset=(name,data)=>{
         if (readOnlyHistory) rejectRewindEdit();
-        getPreset(name);
+        checkPresetName(name);
         if (!data || typeof data!=='object' || Array.isArray(data)) throw new Error('Invalid preset');
+        // Prompt controllers need a native receipt before switching their UI.
+        // Keep the synchronous prompt-only interface used by older helpers.
+        if(dictionary(data.extensions) && Object.keys(presetBase?.extensions || {}).length)
+          return savePreset(name,data);
         const draft={};
         for (const key of ['prompts','prompt_order']) if(Array.isArray(data[key])) draft[key]=copy(data[key]);
         if (!Object.keys(draft).length || !original.setPreset) throw new Error('Only prompt edits are supported');
         return original.setPreset(name,draft);
       };
-      async function savePreset(name='current',data) {
+      function savePreset(name='current',data) {
+        const write=writePreset(name,data,presetWrite);
+        const finish=()=>{
+          if(presetWrite!==done)return;
+          presetWrite=null;
+          if(queuedPresetSync) {
+            const sync=queuedPresetSync;
+            queuedPresetSync=null;
+            sync();
+          }
+        };
+        const done=write.then(finish,finish);
+        presetWrite=done;
+        return write;
+      }
+      async function writePreset(name,data,previous) {
         if (readOnlyHistory) rejectRewindEdit();
         if (dictionary(name) && data===undefined) {data=name;name='current';}
+        if(previous) {
+          // Freeze this tap now. Compute deltas only after the prior save
+          // settles, and never replay them against a newly loaded preset.
+          checkPresetName(name);
+          const epoch=presetEpoch;
+          data=data===undefined?getPreset(name):copy(data);
+          const order=data?.prompt_order?.[0]?.order;
+          if(Array.isArray(data?.prompts) && Array.isArray(order))reconcileSwitches(data.prompts,order);
+          await previous;
+          if(presetEpoch!==epoch)throw new Error('Preset changed');
+        }
         const before=getPreset(name);
         const src=data===undefined?before:data;
-        if (!dictionary(src) || (!Array.isArray(src.prompts) && !Array.isArray(src.prompt_order)))
+        const changes=extensionEdits(src?.extensions ?? before.extensions);
+        if (!dictionary(src) || (!Array.isArray(src.prompts) && !Array.isArray(src.prompt_order) && !changes.extensionChanges))
           throw new Error('Only prompt edits are supported');
         const prompts=copy(src.prompts ?? before.prompts ?? []);
         const groups=copy(src.prompt_order ?? before.prompt_order ?? []);
+        // Some helpers save the same clone first as in_use, then by name.
+        // The second stale order must not undo the prompt switches just saved.
+        if(name===getLoadedPresetName() && pairedOrder && sameJSON(groups,pairedOrder) &&
+           sameJSON(prompts,before.prompts) && !changes.extensionChanges && groups[0])
+          groups[0].order=copy(before.prompt_order[0].order);
         const order=groups?.[0]?.order ?? [];
         const valid=rows=>Array.isArray(rows) && rows.every(row=>typeof row?.identifier==='string' && row.identifier.trim());
         if (!Array.isArray(groups) || groups.length>1 || !valid(order) || !valid(prompts) || !(prompts.length || order.length))
           throw new Error('Invalid prompt group');
-        const result=await call({type:'savePreset',name:name||'current',prompts,order});
+        const rawOrder=name==='in_use'?copy(groups):null;
+        reconcileSwitches(prompts,order);
+        const base=presetBase;
+        const result=await call({type:'savePreset',name:name||'current',prompts,order,...changes});
         if (result?.saved!==true && result?.pending!==true) throw new Error('Preset changed');
         const live=original.getPreset?.(name);
-        if (live && sameJSON(live.prompts,before.prompts) && sameJSON(live.prompt_order,before.prompt_order)) {
-          live.prompts=prompts;
-          live.prompt_order=groups;
+        if (live && presetBase===base) {
+          live.prompts=acceptedRows(live.prompts,before.prompts,prompts);
+          if(sameJSON(live.prompt_order,before.prompt_order))live.prompt_order=groups;
+          else if(live.prompt_order?.[0] && live.prompt_order[0].character_id===before.prompt_order?.[0]?.character_id)
+            live.prompt_order[0].order=acceptedRows(live.prompt_order[0].order,before.prompt_order?.[0]?.order,order);
+          // Only the acknowledged fields are clean. Later context edits
+          // still belong to the queued settings flush.
+          for(const [key,fields] of Object.entries(changes.extensionChanges || {})) {
+            const current=live.extensions?.[key];
+            for(const [field,value] of Object.entries(fields)) {
+              if(current && sameJSON(current[field],before.extensions?.[key]?.[field]))current[field]=copy(value);
+              base.extensions[key][field]=value;
+            }
+          }
+          if(base)base.enabled=enabledById(order);
+          updatePresetIndex?.();
+          pairedOrder=rawOrder;
         }
         return result;
       }
@@ -4178,7 +4340,19 @@ enum StoryTavernBrowserRuntime {
       const regexPlacement={USER_INPUT:1,AI_OUTPUT:2,SLASH_COMMAND:3,WORLD_INFO:5,REASONING:6};
       let nativeRegexes=config.catalog?.nativeRegexes || [],revision=config.catalog?.regexRevision;
       let characterRegexes=copy(config.catalog?.cardRegexes || []);
-      const regexRows=()=>[...nativeRegexes,...(config.catalog?.presetRegexes || []),
+      const boundRegexName=getLoadedPresetName();
+      let presetCatalog=config.catalog;
+      function isPresetScriptsAllowed(apiId,name) {
+        return apiId==='openai' && !!name && name===boundRegexName && name===getLoadedPresetName() &&
+          !!config.preset && config.preset===presetCatalog?.presetRegexOwner;
+      }
+      const hasPresetRegex=()=>isPresetScriptsAllowed('openai',boundRegexName);
+      // Only the name of the bound, explicitly authorized version is visible
+      // to ST. This derived view is neither a preference nor a write capability.
+      Object.defineProperty(settings,'preset_allowed_regex',{
+        get:()=>({openai:hasPresetRegex()?[boundRegexName]:[]}),set(){},enumerable:false,configurable:true
+      });
+      const regexRows=()=>[...nativeRegexes,...(hasPresetRegex()?presetCatalog.presetRegexes || []:[]),
         ...(hasBoundCharacterSelection()?characterRegexes:[])];
       function presentRegex(row) {
         const where=row.placement?.length ? row.placement : [1,2];
@@ -4855,6 +5029,7 @@ enum StoryTavernBrowserRuntime {
         window.power_user ??= powerUser;
         window.__yjExtensionPreferences=()=>{
           const data={...settings,variables:{...settings.variables}};
+          delete data.preset_allowed_regex;
           delete data.apiUrl;
           delete data.apiKey;
           delete data.variables.global;
@@ -5465,6 +5640,18 @@ enum StoryTavernBrowserRuntime {
       function publishScopedCopy() {
         if (isScopedScriptsAllowed(cardOwner)) cardOwner.data.extensions.regex_scripts=getScriptsByType(scriptTypes.SCOPED);
       }
+      function publishPresetRegex(live) {
+        if(!dictionary(live))return;
+        if(hasPresetRegex()) {
+          live.extensions ??= {};
+          // Use the same JSON representation as getPreset, including when
+          // optional fields are absent, so receipts compare like with like.
+          live.extensions.regex_scripts=copy(getScriptsByType(scriptTypes.PRESET));
+        } else if(dictionary(live.extensions))delete live.extensions.regex_scripts;
+      }
+      function nativeRegexPermission() {
+        throw new Error('请在阅境的预设详情中管理正则授权。');
+      }
       publishScopedCopy();
       async function saveScriptsByType(scripts,kind) {
         if (readOnlyHistory) rejectRewindEdit();
@@ -5507,7 +5694,8 @@ enum StoryTavernBrowserRuntime {
       Object.assign(helper,contextualRegex);
       Object.assign(window,contextualRegex);
       Object.assign(window.__stRegexModule,{SCRIPT_TYPES:scriptTypes,SCRIPT_TYPE_UNKNOWN:-1,getRegexScripts,
-        getScriptsByType,isScopedScriptsAllowed,allowScopedScripts,saveScriptsByType,runRegexScript});
+        getScriptsByType,isScopedScriptsAllowed,allowScopedScripts,saveScriptsByType,runRegexScript,
+        isPresetScriptsAllowed,allowPresetScripts:nativeRegexPermission,disallowPresetScripts:nativeRegexPermission});
       const parseMesExamples=examples=>!examples || examples==='<START>'?[]:
         String(examples).replace(/^\s*<START>/i,'').split(/<START>/i).map(part=>'<START>\n'+part.trim()+'\n');
       function syncMesToSwipe(id) {
@@ -6140,15 +6328,17 @@ enum StoryTavernBrowserRuntime {
         presence_penalty:'pres_pen_openai',frequency_penalty:'freq_pen_openai'};
       const parameterKeys=['model','max_completion_tokens','reasoning_effort','stop',...Object.keys(samplerAliases)];
       const abortError=()=>new DOMException('Aborted','AbortError');
-      function createGenerationParameters(settings,model,type,messages,options={}) {
+      const presetProtocol=Symbol('preset protocol');
+      function createGenerationParameters(settings,model,type,messages,options={},kind) {
         const state=settings || chatSettings();
+        const inactive=config.inactivePresetSamplers?.[kind ?? state.yj_model_binding?.kind];
         if(!Array.isArray(messages))throw new TypeError('Expected chat messages');
         const data={messages:copy(messages),model:model || getChatCompletionModel(state),
           chat_completion_source:state.chat_completion_source || 'openai',stream:!!state.stream_openai && type!=='quiet'};
         if(state.n>1 && !['quiet','impersonate','continue'].includes(type))data.n=state.n;
         for(const [key,alias] of Object.entries(samplerAliases)){
           const value=state[alias] ?? state[key];
-          if(typeof value==='number' && Number.isFinite(value))data[key]=value;
+          if(typeof value==='number' && Number.isFinite(value) && inactive?.[key]!==value)data[key]=value;
         }
         const stops=getCustomStoppingStrings();
         if(stops.length)data.stop=stops;
@@ -6159,8 +6349,8 @@ enum StoryTavernBrowserRuntime {
       }
       // Only callers asking for the active preset inherit defaults. Keep explicit
       // protocol aliases authoritative without changing the live page or the caller.
-      function withPreset(input={}) {
-        const {generate_data:data}=createGenerationParameters(chatSettings(),null,'quiet',[]);
+      function withPreset(input={},kind) {
+        const {generate_data:data}=createGenerationParameters(chatSettings(),null,'quiet',[],{},kind);
         const defaults=Object.fromEntries(parameterKeys.filter(k=>k!=='model' && data[k]!=null).map(k=>[k,data[k]]));
         if(input.max_completion_tokens!=null || input.max_new_tokens!=null)delete defaults.max_tokens;
         if(input.stopping_strings!=null)delete defaults.stop;
@@ -6177,7 +6367,8 @@ enum StoryTavernBrowserRuntime {
         return async function sendOpenAIRequest(type,messages,signal,options={}) {
           if(signal?.aborted)throw abortError();
           const state=chatSettings(), binding=selectBinding?.();
-          const {generate_data:data}=createGenerationParameters(state,binding?.model || getChatCompletionModel(state),type,messages,options);
+          const {generate_data:data}=createGenerationParameters(state,binding?.model || getChatCompletionModel(state),
+            type,messages,options,binding?.kind ?? service[presetProtocol]);
           const source=data.chat_completion_source;
           if(binding && options.parameters) {
             if(options.parameters.max_completion_tokens!=null && options.parameters.max_tokens==null)delete data.max_tokens;
@@ -6325,13 +6516,16 @@ enum StoryTavernBrowserRuntime {
         const active=()=>!owner?.frameActive || owner.frameActive();
         return class ChatCompletionService {
           static TYPE='openai';
+          static get [presetProtocol]() {
+            return owner?.commands && !config.manual ? owner.modelBinding?.kind : chatSettings().yj_model_binding?.kind;
+          }
           static createRequestData(input={}) {
             return Object.fromEntries(Object.entries({stream:false,use_sysprompt:true,...input})
               .filter(([,v])=>v!==undefined));
           }
           static async processRequest(data,options={},extract=true,signal=null) {
             if(options?.presetName && options.presetName!==getLoadedPresetName())throw new Error('Preset not active');
-            return this.sendRequest(this.createRequestData(options?.presetName?withPreset(data):data),extract,signal);
+            return this.sendRequest(this.createRequestData(options?.presetName?withPreset(data,this[presetProtocol]):data),extract,signal);
           }
           static async sendRequest(input,extract=true,signal=null) {
             if(signal?.aborted || !active())throw abortError();
@@ -6557,7 +6751,7 @@ enum StoryTavernBrowserRuntime {
           }
           static async processRequest(data,options={},extract=true,signal=null) {
             if(options.presetName && options.presetName!==getLoadedPresetName())throw new Error('Preset not active');
-            const prepared=this.createRequestData(options.presetName?withPreset(data):data);
+            const prepared=this.createRequestData(options.presetName?withPreset(data,'text'):data);
             prepared.prompt=this.constructPrompt(prepared.prompt,options.instructName,options.instructSettings);
             return this.sendRequest(prepared,extract,signal);
           }
@@ -6686,7 +6880,7 @@ enum StoryTavernBrowserRuntime {
             if(extra.model!=null && extra.model!==profile.model)throw new Error('Cannot override the bound model');
             const fields={model:profile.model,stream:!!options.stream,
               ...(maxTokens==null || extra.max_completion_tokens!=null?{}:{max_tokens:maxTokens}),...extra};
-            const values=options.includePreset?withPreset(fields):fields;
+            const values=options.includePreset?withPreset(fields,binding.kind):fields;
             if(binding.kind==='text') {
               const text=textPrompt(prompt,null,options.includeInstruct?options.instructSettings:null);
               return sendText({...values,prompt:text},options.extractData,options.signal,binding);
@@ -6766,7 +6960,7 @@ enum StoryTavernBrowserRuntime {
               }
               const combined={prompt:value,dryRun:false};
               if(types.GENERATE_AFTER_COMBINE_PROMPTS)await events.emit(types.GENERATE_AFTER_COMBINE_PROMPTS,combined);
-              return await sendText(withPreset({...controls,prompt:combined.prompt}),false,controller.signal,binding);
+              return await sendText(withPreset({...controls,prompt:combined.prompt},binding.kind),false,controller.signal,binding);
             }
             if(system)messages.unshift({role:'system',content:system});
             if(bias)messages.push({role:'assistant',content:bias});
@@ -6845,15 +7039,22 @@ enum StoryTavernBrowserRuntime {
       if (window.__stOpenAIModule) {
         const openai_settings=[],openai_setting_names=Object.create(null);
         function refreshActivePreset(){
-          const name=getLoadedPresetName();
+          presetEpoch++;
+          queuedPresetSync=null;
           // Older projections may omit this optional string. Keep the
           // read default out of saved presets, and let a later real value
           // participate normally in refreshModelSettings' key replacement.
           const live=window.__stOpenAIModule.oai_settings;
+          publishPresetRegex(live);
+          rememberPreset(live);
           if(live && !own(live,'send_if_empty') && Object.isExtensible(live))
             Object.defineProperty(live,'send_if_empty',{configurable:true,get(){return '';},set(value){
               Object.defineProperty(this,'send_if_empty',{configurable:true,enumerable:true,writable:true,value});
             }});
+          updatePresetIndex();
+        }
+        updatePresetIndex=()=>{
+          const name=getLoadedPresetName();
           for(const key of Object.keys(openai_setting_names))delete openai_setting_names[key];
           openai_settings.length=0;
           // Other presets' private prompts never enter this page implicitly.
@@ -6861,7 +7062,7 @@ enum StoryTavernBrowserRuntime {
             openai_setting_names[name]=0;
             openai_settings.push(copy(chatSettings()));
           }
-        }
+        };
         Object.assign(window.__stOpenAIModule,{getChatCompletionModel,chat_completion_sources:chatSources,
           openai_max_stop_strings:4,
           openai_setting_names,openai_settings,refreshActivePreset,createGenerationParameters,
@@ -7678,12 +7879,36 @@ enum StoryTavernBrowserRuntime {
       contextExtras.importFromExternalUrl=window.__stUtilsModule.importFromExternalUrl=importFromExternalUrl;
       window.__stAuthorsNoteModule={NOTE_MODULE_NAME:authorNoteKey,
         metadata_keys:{prompt:'note_prompt',interval:'note_interval',depth:'note_depth',position:'note_position',role:'note_role'},
+        // A floor preview rebuilds the current note before a dry lore scan.
+        // Keep this transient projection out of persistent plugin injections.
+        setFloatingPrompt(){composeWorldNote(localPrompts,{},true);},
         get shouldWIAddPrompt(){return shouldIncludeAuthorNote();}};
       window.__stConstantsModule={IGNORE_SYMBOL:Symbol.for('ignore'),inject_ids:{
         STORY_STRING:'__STORY_STRING__',QUIET_PROMPT:'QUIET_PROMPT',DEPTH_PROMPT:'DEPTH_PROMPT',
         DEPTH_PROMPT_INDEX:index=>'DEPTH_PROMPT_'+index,CUSTOM_WI_DEPTH:'customDepthWI',
         CUSTOM_WI_DEPTH_ROLE:(depth,role)=>'customDepthWI_'+depth+'_'+role,CUSTOM_WI_OUTLET:key=>'customWIOutlet_'+key
       }};
+      // Tavern callers pass a *copy* of the floor and its already processed
+      // text. A URL in message metadata does not grant access to a file.
+      async function appendFileContent(message,text) {
+        const extra=message?.extra;
+        if(!extra || typeof extra!=='object')return text;
+        const files=Array.isArray(extra.files)?extra.files:(extra.file?[extra.file]:[]);
+        if(!files.length) {
+          if(extra.fileLength>=0)delete extra.fileLength;
+          return text;
+        }
+        const parts=[];
+        for(const file of files) {
+          if(typeof file?.text!=='string' || (!file.text && file.url))
+            throw new Error('消息附件没有可用的文本，无法从地址读取。请先将附件内容加入本局消息。');
+          if(file.text)parts.push(file.text);
+        }
+        const prefix=parts.join('\n\n')+'\n\n';
+        extra.fileLength=prefix.length;
+        return prefix+text;
+      }
+      window.__stChatsModule={appendFileContent};
       // Work on the caller's message. Rendering a file or changing the
       // gallery selection does not edit the native transcript or upload it.
       function getMediaDisplay(message) {
@@ -9190,6 +9415,7 @@ enum StoryTavernBrowserRuntime {
         'scripts/openai.js':window.__stOpenAIModule,
         'scripts/world-info.js':window.__stWorldInfoModule,
         'scripts/user.js':window.__stUserModule,
+        'scripts/chats.js':window.__stChatsModule,
         'scripts/group-chats.js':window.__stGroupModule,
         'scripts/personas.js':window.__stPersonaModule,
         'scripts/RossAscends-mods.js':window.__stTimeModule,
@@ -10228,6 +10454,10 @@ enum StoryTavernBrowserRuntime {
           refreshHostBindings('online_status','shouldWIAddPrompt');
           window.__yjReceiveMetadata(snapshot);
           powerUser.persona_description=persona ?? catalogSnapshot?.personaDescription ?? powerUser.persona_description;
+          if (catalogSnapshot && presetCatalog?.presetRegexOwner!==catalogSnapshot.presetRegexOwner) {
+            presetCatalog=catalogSnapshot;
+            window.__stOpenAIModule?.refreshActivePreset?.();
+          }
           if (!catalogSnapshot || !Array.isArray(catalogSnapshot.names)) return;
           applyCatalog(catalogSnapshot);
           if (Array.isArray(catalogSnapshot.nativeRegexes)) {

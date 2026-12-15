@@ -97,6 +97,10 @@ public struct StoryTavernLocalPackage: Identifiable, Sendable {
             throw CancellationError()
         } catch let error as StoryTavernPackageError {
             throw error
+        } catch StoryTavernBuildManifest.Failure.outside {
+            throw StoryTavernPackageError.outside
+        } catch StoryTavernBuildManifest.Failure.unavailableHost(let name) {
+            throw StoryTavernBuildManifest.Failure.unavailableHost(name)
         } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
             throw StoryTavernPackageError.tooLarge
         } catch {

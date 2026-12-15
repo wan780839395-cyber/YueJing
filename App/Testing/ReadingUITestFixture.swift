@@ -87,7 +87,8 @@ enum ReadingUITestFixture {
             guard case .completed = result else { throw FixtureError.unexpectedEncodingChoice }
         }
         #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "presetTimeline",
+        let presetFixture = ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"]
+        if presetFixture == "presetTimeline" || presetFixture == "presetConsent",
            ProcessInfo.processInfo.environment["YUEJING_UI_TEST_REOPEN"] != "1" {
             let ids = (0..<32).map { "beacon-\($0)" }
             var prompts: [[String: Any]] = ids.enumerated().map { index, id in
@@ -97,7 +98,12 @@ enum ReadingUITestFixture {
             prompts.append(["identifier": "chatHistory", "marker": true])
             let order = (ids + ["chatHistory"]).map { ["identifier": $0, "enabled": true] as [String: Any] }
             let group: [String: Any] = ["character_id": 100001, "order": order]
-            let document: [String: Any] = ["name": "沿岸合成预设", "prompts": prompts, "prompt_order": [group]]
+            var document: [String: Any] = ["name": "沿岸合成预设", "prompts": prompts, "prompt_order": [group]]
+            if presetFixture == "presetConsent" {
+                let rule: [String: Any] = ["scriptName": "航标", "findRegex": "/beacon/g", "replaceString": "灯塔",
+                                           "placement": [2], "markdownOnly": true]
+                document["extensions"] = ["regex_scripts": [rule]]
+            }
             let source = inputs.appendingPathComponent("beacons.json")
             try JSONSerialization.data(withJSONObject: document).write(to: source)
             _ = try await service.importStoryPreset(from: source)

@@ -107,7 +107,8 @@ public enum StoryChatJSONL {
             else if type == "narrator" { kind = .narrator }
             else { kind = .assistant }
             if kind == .assistant, let actor = name(author), seen.insert(actor).inserted { speakers.append(actor) }
-            if extra["image"] != nil || extra["file"] != nil || extra["media"] != nil || extra["attachments"] != nil {
+            if extra["image"] != nil || extra["file"] != nil || extra["media"] != nil || extra["attachments"] != nil
+                || (extra["files"] as? [Any])?.isEmpty == false {
                 media += 1
             }
             if !user, let list = item["swipes"], !(list is NSNull), !(list is [String]) {

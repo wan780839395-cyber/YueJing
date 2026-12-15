@@ -23,6 +23,7 @@
     root.__stEventSource=events;
     root.SillyTavern={libs,getContext:()=>parent};
     root.TavernHelper={
+      getLoadedPresetName:()=>'Rain',
       getVariables:scope=>({...vars[scope?.type || scope || 'chat']}),
       replaceVariables(value,scope){vars[scope?.type || scope || 'chat']={...value};return value;},
       generateQuietPrompt(){throw Error('No model');},
@@ -33,10 +34,11 @@
     const catalog={
       cast:[{name:'Anne',avatar:'one.png',speaker:true}],card:{name:'Anne'},
       cardSharing:{avatar:'one.png',fingerprint:'synthetic',fields:{},writable:['test'],revisions:{}},
+      presetRegexOwner:'approved',
       presetRegexes:[{scope:'preset',script_name:'word',find_regex:'/second/g',replace_string:'replacement',
         stages:['display'],placement:[2],enabled:true}]
     };
-    const runtime=root.__yjInstall({session:'synthetic',catalog,automatic:false,...config},[],items,
+    const runtime=root.__yjInstall({session:'synthetic',preset:'approved',catalog,automatic:false,...config},[],items,
       message=>{posts.push(message);return post?.(message);},async message=>{
         calls.push(message);
         if(!call)throw Error('Unexpected native request '+message.type);

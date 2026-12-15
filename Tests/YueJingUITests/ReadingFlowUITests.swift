@@ -681,27 +681,61 @@ final class ReadingFlowUITests: XCTestCase {
         revealSetting(story, app, in: app.scrollViews.firstMatch); story.tap()
     }
 
+    @MainActor private func openPresetDetail(_ app: XCUIApplication) -> XCUIElement {
+        let explore = app.buttons["library.tab.explore"]
+        waitHittable(explore)
+        explore.tap()
+        let hub = app.buttons["library.planned.entry.aiStory"]
+        revealSetting(hub, app, in: app.scrollViews.firstMatch)
+        hub.tap()
+        let config = app.buttons["story.config.open"]
+        waitHittable(config)
+        config.tap()
+        let presets = app.buttons["story.config.presets"]
+        revealForTap(presets, in: app.scrollViews.firstMatch)
+        presets.tap()
+        let inspect = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.preset.inspect.")).firstMatch
+        revealForTap(inspect, in: app.scrollViews.firstMatch)
+        inspect.tap()
+        return app.scrollViews["story.preset.detail"].firstMatch
+    }
+
+    // A newly imported preset must ask. Each decision survives closing the
+    // app, and a previous refusal never prevents a user from granting later.
+    @MainActor func testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch() {
+        withFixture(v1Fixture: "presetConsent") { app in
+            @MainActor func checkStatus(_ title: String) {
+                let label = app.descendants(matching: .any)["story.preset.regex.status"].firstMatch
+                let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == 1 AND label == %@", title), object: label)
+                XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
+            }
+            var scroll = self.openPresetDetail(app)
+            checkStatus("预设正则待授权")
+            for (action, label, expected) in [
+                ("deny", "不允许", "未允许本预设正则"),
+                ("allow", "允许使用", "已允许本预设正则"),
+                ("deny", "撤销授权", "未允许本预设正则")
+            ] {
+                let button = app.buttons["story.preset.regex." + action].firstMatch
+                self.revealForTap(button, in: scroll)
+                XCTAssertEqual(button.label, label)
+                button.tap()
+                checkStatus(expected)
+                app.terminate()
+                app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+                app.launch()
+                scroll = self.openPresetDetail(app)
+                checkStatus(expected)
+            }
+        }
+    }
+
     // A switch and then a sheet edit must leave this same middle row in
     // reach without any corrective scroll. Check the saved results on reopen.
     @MainActor func testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges() {
         withFixture(v1Fixture: "presetTimeline") { app in
             @MainActor func openMiddle() -> XCUIElement {
-                let explore = app.buttons["library.tab.explore"]
-                self.waitHittable(explore)
-                explore.tap()
-                let hub = app.buttons["library.planned.entry.aiStory"]
-                self.revealSetting(hub, app, in: app.scrollViews.firstMatch)
-                hub.tap()
-                let config = app.buttons["story.config.open"]
-                self.waitHittable(config)
-                config.tap()
-                let presets = app.buttons["story.config.presets"]
-                self.revealForTap(presets, in: app.scrollViews.firstMatch)
-                presets.tap()
-                let inspect = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "story.preset.inspect.")).firstMatch
-                self.revealForTap(inspect, in: app.scrollViews.firstMatch)
-                inspect.tap()
-                let scroll = app.scrollViews["story.preset.detail"].firstMatch
+                let scroll = self.openPresetDetail(app)
                 let target = app.switches["story.preset.entry.toggle.14"].firstMatch
                 let edit = app.buttons["story.preset.entry.edit.14"]
                 // Flick to the middle, then use the card gutter so a drag

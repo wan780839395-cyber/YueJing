@@ -30,8 +30,9 @@ function page({rewinding=false, metadata=access, save}={}) {
   program.runInContext(world);
   const catalog={cast,card:{name:'Twin'},cardRegexAccess:metadata,
     nativeRegexes:[row('session','chat','/chat/g','local'),row('global','global','/all/g','shared')],
-    presetRegexes:[row('preset','preset','/preset/g','overlay')],cardRegexes:[card,binding]};
-  world.__yjInstall({session:'branch',catalog:structuredClone(catalog),rewinding},[],[],()=>{},async msg=>{
+    presetRegexOwner:'approved',presetRegexes:[row('preset','preset','/preset/g','overlay')],cardRegexes:[card,binding]};
+  world.TavernHelper.getLoadedPresetName=()=>'Selected';
+  world.__yjInstall({session:'branch',preset:'approved',catalog:structuredClone(catalog),rewinding},[],[],()=>{},async msg=>{
     calls.push(structuredClone(msg));
     if (msg.type!=='replaceTavernRegexes' || !save) throw Error('not approved');
     return save(msg);

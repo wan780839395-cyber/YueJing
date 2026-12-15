@@ -128,6 +128,7 @@ public extension StoryPresetVersion {
         next.regexRules = regexRules
         next.regexConflictCount = regexConflictCount
         next.prefersBoundRegex = prefersBoundRegex
+        next.presetRegexAuthorization = presetRegexAuthorization
         next.logUploadNotice = logUploadNotice
         next.removedConnectionSettings = removedConnectionSettings || next.removedConnectionSettings
         return next
@@ -178,6 +179,7 @@ public extension StoryPresetVersion {
         }
         let current = Dictionary(entries.map { (Data($0.identifier.utf8), $0) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<Data>()
+        var changedSwitches = Set<Data>()
         var originalOrder: [Data] = []
         for index in rows.indices {
             guard var row = rows[index].object, let id = row["identifier"]?.string else { continue }
@@ -187,6 +189,17 @@ public extension StoryPresetVersion {
             if let entry = current[key], row["enabled"]?.bool != entry.enabled {
                 row["enabled"] = .bool(entry.enabled)
                 rows[index] = .object(row)
+                changedSwitches.insert(key)
+            }
+        }
+        // A helper can read prompts[].enabled directly. Mirror an edit when
+        // the switch belongs to one order only. Shared definitions cannot
+        // represent different choices in two character orders.
+        if !changedSwitches.isEmpty {
+            for (index, other) in groups.enumerated() where index != selectedOrderIndex {
+                for row in other.object?["order"]?.array ?? [] {
+                    if let key = row.object?["identifier"]?.string { changedSwitches.remove(Data(key.utf8)) }
+                }
             }
         }
         for entry in entries where !seen.contains(Data(entry.identifier.utf8)) {
@@ -217,6 +230,7 @@ public extension StoryPresetVersion {
             guard var def = definitions[index].object, let id = def["identifier"]?.string,
                   let entry = current[Data(id.utf8)] ?? inactive[Data(id.utf8)] else { continue }
             let old = StoryPresetParser.entry(id: id, definition: def, enabled: entry.enabled)
+            if changedSwitches.contains(Data(id.utf8)) { def["enabled"] = .bool(entry.enabled) }
             if old.name != entry.name { def["name"] = .string(entry.name) }
             if old.role != entry.role { def["role"] = .string(entry.role) }
             if old.content != entry.content {
@@ -236,6 +250,7 @@ public extension StoryPresetVersion {
         groups[selectedOrderIndex] = .object(group)
         root["prompt_order"] = .array(groups)
         root["prompts"] = .array(definitions)
+        try mergePromptExtensions(into: &root)
         try mergeTaskEdits(into: &root)
         var upload = logUploadNotice
         _ = try StoryPresetUploadPrivacy.document(&root, notice: &upload)

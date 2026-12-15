@@ -33,7 +33,7 @@ enum StoryPendingPlayer {
         guard !action.isEmpty else { return "" }
         let values = StoryRegexPipeline.macroValues(user: session.playerName, character: session.characterName,
             variables: variables, globalVariables: globals, persona: session.personaText)
-        let rules = pipeline.addingPresetRules(preset?.regexRules ?? [], macros: values)
+        let rules = pipeline.addingPresetRules(preset?.activePresetRegexRules ?? [], macros: values)
             .addingPresetRules(session.speakerCard?.regexRules ?? [], macros: values, origin: .card)
         let text = rules.sourceText(action, placement: .action, depth: 0)
         return text.contains(where: { !$0.isWhitespace }) ? text : ""

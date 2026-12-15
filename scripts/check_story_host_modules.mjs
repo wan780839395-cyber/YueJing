@@ -42,10 +42,11 @@ function page(sharing=seed,packages=[],platform={},extras={}) {
   program.runInContext(world);
   const cast=[{avatar:'none.png',name:'Anne',speaker:false},{avatar:'one.png',name:'Anne',speaker:true}];
   const catalog={cast,card:{name:'Anne',tags:['test']},cardSharing:sharing,...extras,
-    presetRegexes:[{scope:'preset',script_name:'word',find_regex:'/second/g',replace_string:'<panel>',
+    presetRegexOwner:'approved',presetRegexes:[{scope:'preset',script_name:'word',find_regex:'/second/g',replace_string:'<panel>',
       stages:['display'],placement:[2],enabled:true}]};
   const state={};let serial=0;
-  const runtime=world.__yjInstall({session:'s',catalog,automatic:false},[],packages,msg=>posts.push(msg),async (payload,progress,signal)=>{
+  parent.getPresetManager=()=>({getSelectedPresetName:()=>'Named'});
+  const runtime=world.__yjInstall({session:'s',preset:'approved',catalog,automatic:false},[],packages,msg=>posts.push(msg),async (payload,progress,signal)=>{
     calls.push(structuredClone(payload));
     if(payload.type==='writeCardField'){
       if(!alive || payload.fingerprint!=='first' || payload.revision!==(state[payload.field]?.revision??''))
@@ -292,6 +293,9 @@ async function verifyContracts(){
   }
   name='';
   check(!manager.getPresetList().presets.length,'no named preset is invented');
+  check(mod.messageFormatting('second','Anne',false,false,1)==='second',
+    'the previously authorized list stops running when no preset is active');
+  name='Named';
 
   const power=scope.__stPowerUserModule.power_user;
   power.user_prompt_bias='Hi {{user}}';
@@ -484,10 +488,31 @@ for(const [,path,provider] of mods) {
     'computed and Swift host module '+path);
 }
 for(const path of ['user.js','variables.js','custom-request.js','util/AccountStorage.js',
-  'RossAscends-mods.js','group-chats.js','st-context.js','PromptManager.js','preset-manager.js',
+  'RossAscends-mods.js','group-chats.js','chats.js','st-context.js','PromptManager.js','preset-manager.js',
   'constants.js','authors-note.js','tags.js','personas.js']){
   const late=await module('../../../../../'+path);
   check(late===await module('/scripts/'+path),'deep distribution import '+path);
+}
+{
+  let network=0;
+  const local=page(seed,[],{fetch:async()=>{network++;throw Error('unexpected');}});
+  const {appendFileContent:append}=await local.world.__yjImportHost('../../../../../chats.js');
+  const original={mes:'raw',extra:{files:[{text:'opening 🪷'},{text:'notes',url:'https://example.invalid/unused'}]}};
+  const copy={...original,extra:{...original.extra}};
+  const prefix='opening 🪷\n\nnotes\n\n';
+  check(await append(copy,'processed')===prefix+'processed' && copy.extra.fileLength===prefix.length &&
+    !('fileLength' in original.extra) && original.mes==='raw','attachment prefix is measured on the floor copy, in UTF-16');
+  check(await append(copy,'processed')===prefix+'processed','a second preview does not concatenate the previous prefix');
+  delete copy.extra.files;
+  check(await append(copy,'plain')==='plain' && !('fileLength' in copy.extra) &&
+    await append({},'plain')==='plain','removing attachments clears their old length');
+  check(await append({extra:{file:{text:'legacy'}}},'floor')==='legacy\n\nfloor','legacy embedded attachment');
+  for(const url of ['file:///private.txt','https://example.invalid/private?token=testing','/user/files/private.txt']){
+    const floor={extra:{fileLength:4,files:[{text:'ok'},{url}]}};
+    await assert.rejects(append(floor,'plain'),e=>e.message.includes('附件') && !/private|token/.test(e.message));
+    check(floor.extra.fileLength===4,'partial attachment failure is atomic');
+  }
+  check(!network && !local.calls.length && !local.posts.length,'attachments never grant file access, post or send');
 }
 {
   const portrait={avatar:'one.png',data:'data:image/png;base64,AA=='};

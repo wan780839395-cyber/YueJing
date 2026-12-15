@@ -316,7 +316,7 @@ struct StoryDiagnosticsAndConcurrencyTests {
         func version(_ rules: [StoryRegexRule]) -> StoryPresetVersion {
             .init(summary: .init(id: "ny", name: "Ny", canSelect: true), entries: [
                 .init(identifier: "style", role: "system", enabled: true, content: "用 `心声`、<thinking> 和 <small>。", isHistory: false)
-            ], issues: [], parameters: [:], ignoredFields: [], regexRules: rules)
+            ], issues: [], parameters: [:], ignoredFields: [], regexRules: rules).authorizingPresetRegex(true)
         }
         let report = StoryPresetDiagnostics.diagnose(version([cot, remove, card, broken]), blockRenderEnabled: false)
         let items = Dictionary(uniqueKeysWithValues: report.items.map { ($0.category.rawValue, $0) })

@@ -297,12 +297,24 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public internal(set) var regexRules: [StoryRegexRule]
     public internal(set) var regexConflictCount = 0
     public internal(set) var prefersBoundRegex = false
+    /// Local consent belongs to this imported version. A rule's own switch is not consent.
+    public internal(set) var presetRegexAuthorization: Bool?
+    public var activePresetRegexRules: [StoryRegexRule] { presetRegexAuthorization == true ? regexRules : [] }
+
+    public func authorizingPresetRegex(_ allowed: Bool) -> Self {
+        var copy = self
+        copy.presetRegexAuthorization = allowed
+        return copy
+    }
     public var scheduledTasks: [StoryPresetScheduledTask] = []
     public var chatFormat: StoryPresetChatFormat?
     /// Only the scrubbed extension subtrees are exposed to the plugin bridge.
     public var helperVariablesJSON: String?
     public var toolBindingsJSON: String?
     public var spresetJSON: String?
+    /// Only prompt-linked settings, split by namespace and field so a switch edit
+    /// doesn't reparse a whole pack or replace opaque fields in the archive.
+    var promptExtensionFields: [String: [String: StoryPresetPromptField]]?
     public internal(set) var logUploadNotice: StoryPresetLogUploadNotice?
     /// Never included in the model payload or a JavaScript snapshot.
     var sourceDocument: Data?
@@ -349,6 +361,8 @@ extension StoryPresetVersion {
         scheduledTasks = try fields.decodeIfPresent([StoryPresetScheduledTask].self, forKey: .scheduledTasks) ?? []
         regexConflictCount = try fields.decodeIfPresent(Int.self, forKey: .regexConflictCount) ?? 0
         prefersBoundRegex = try fields.decodeIfPresent(Bool.self, forKey: .prefersBoundRegex) ?? false
+        presetRegexAuthorization = try fields.decodeIfPresent(Bool.self, forKey: .presetRegexAuthorization)
+        promptExtensionFields = try fields.decodeIfPresent([String: [String: StoryPresetPromptField]].self, forKey: .promptExtensionFields)
         chatFormat = try fields.decodeIfPresent(StoryPresetChatFormat.self, forKey: .chatFormat)
         helperVariablesJSON = try fields.decodeIfPresent(String.self, forKey: .helperVariablesJSON)
         toolBindingsJSON = try fields.decodeIfPresent(String.self, forKey: .toolBindingsJSON)
@@ -669,6 +683,7 @@ enum StoryPresetParser {
         }
         result.logUploadNotice = result.logUploadNotice ?? uploadNotice
         let safe = StoryPresetJSON.object(archive).withoutConnectionSettings()
+        result.capturePromptExtensions(from: safe.object ?? [:])
         result.removedConnectionSettings = removedUpload || safe != .object(archive)
         if result.removedConnectionSettings { result.sourceDocument = try safe.encodedData() }
         else { result.sourceDocument = data }

@@ -1,6 +1,34 @@
 import CoreFoundation
 import Foundation
 
+extension StoryPresetVersion {
+    /// Tavern's chat presets store an unset seed and a disabled top-k.
+    /// Forwarding either sentinel can turn an absent option into a literal
+    /// provider value. Explicit body or script overrides are applied later.
+    public static let inactivePresetSamplers: [String: [String: Double]] = {
+        let chat: [String: Double] = ["top_k": 0, "seed": -1]
+        var gemini = chat
+        // These neutral controls have no GenerateContent counterpart.
+        gemini["min_p"] = 0
+        gemini["top_a"] = 0
+        gemini["repetition_penalty"] = 1
+        return [StoryModelProtocol.chat.rawValue: chat, StoryModelProtocol.gemini.rawValue: gemini]
+    }()
+
+    func inheritedSampling(for kind: StoryModelProtocol) throws -> [String: NSNumber] {
+        var values: [String: NSNumber] = [:]
+        let inactive = Self.inactivePresetSamplers[kind.rawValue]
+        for (key, raw) in parameters where chatFormat?.customExcludeBodyKeys?.contains(key) != true {
+            guard let number = StoryPresetSampling.value(for: key, raw: raw) else {
+                throw StoryGenerationError.unsupported
+            }
+            if inactive?[key] == number.doubleValue { continue }
+            values[key] = number
+        }
+        return values
+    }
+}
+
 /// Only these two numeric values are exposed to browser extensions.
 /// Credentials, headers and custom provider body fields never enter this projection.
 public struct StoryTavernTokenLimits: Equatable, Sendable {
@@ -38,14 +66,12 @@ struct StoryRequestParameters {
             guard n > 0 else { throw StoryGenerationError.unsupported }
             body["max_tokens"] = n
         }
-        for (key, raw) in preset?.parameters ?? [:] {
-            guard let number = StoryPresetSampling.value(for: key, raw: raw) else {
-                throw StoryGenerationError.unsupported
-            }
-            body[key] = number
-        }
+        let kind = runtime.protocolSettings.kind
+        if let preset { body.merge(try preset.inheritedSampling(for: kind)) { _, value in value } }
         let format = preset?.chatFormat
-        if let effort = format?.reasoningEffort, !["auto", "none", "off", ""].contains(effort.lowercased()) {
+        // The OpenAI preset field has no direct GenerateContent equivalent.
+        // Keep the intermediate chat body in sync with the native preview.
+        if kind != .gemini, let effort = format?.reasoningEffort, !["auto", "none", "off", ""].contains(effort.lowercased()) {
             body["reasoning_effort"] = effort
         }
         if let raw = format?.customIncludeBodyJSON,

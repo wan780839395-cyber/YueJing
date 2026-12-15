@@ -95,6 +95,8 @@ def host(path, spec):
         return None
     if key == "engine.js":
         return None
+    if posixpath.basename(key) == "chats.js" and key != "chats.js":
+        return None
     return MODULES.get(posixpath.basename(key))
 
 
@@ -661,6 +663,20 @@ class ImportChecks(unittest.TestCase):
             self.assertIsNone(host("src/main.js", spec))
         self.assertEqual(host("src/main.js", "../../../regex/engine.js"), "__stRegexModule")
         self.assertEqual(host("src/main.js", "../../../slash-commands/SlashCommandParser.js"), "__stSlashModule")
+
+    def test_floor_module_uses_host_attachments_and_keeps_its_own_chat_file(self):
+        text = ('import{appendFileContent as file}from"../../../../../chats.js";'
+                'import{setFloatingPrompt as note}from"../../../../../authors-note.js";'
+                'import{local}from"../chats.js";export const inspect=[file,note,local];')
+        entry = "output/fragments/read.js"
+        files = {entry: text, "output/chats.js": "export const local=1;"}
+        reached, symbols = inspect(files, entry, [])
+        self.assertEqual(reached, set(files))
+        self.assertEqual(symbols, {"__stChatsModule": {"appendFileContent"},
+                                   "__stAuthorsNoteModule": {"setFloatingPrompt"}})
+        self.assertFalse(missing_host_names(symbols))
+        for spec in ("../../../sibling/chats.js", "/server/chats.js", "../../../macros/chats.js"):
+            self.assertIsNone(host(entry, spec))
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ public enum StoryPresetDiagnostics: Sendable {
             text.range(of: #"(?i)(?<![a-z0-9_])js(?![a-z0-9_])"#, options: .regularExpression) != nil ||
                 ["<script", "onclick", "stscript", "javascript", "triggerslash"].contains(where: text.lowercased().contains)
         }
-        let rules = version.regexRules
+        let rules = version.activePresetRegexRules
         var cleaners: [String] = [], removers: [String] = [], cards: [String] = [], frontend: [String] = [], suspicious: [String] = []
         var thoughtTemplates: [String] = []
         var usesBridge = entries.contains(where: interactive)

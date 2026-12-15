@@ -96,7 +96,7 @@ public struct StoryPresetScriptScan: Sendable, Equatable {
     }()
 
     private static let modules: Set<String> = [
-        "__stActionLoaderModule", "__stAuthorsNoteModule", "__stConstantsModule", "__stContextModule",
+        "__stActionLoaderModule", "__stAuthorsNoteModule", "__stChatsModule", "__stConstantsModule", "__stContextModule",
         "__stExtensionsModule", "__stFormatterModule", "__stGroupModule", "__stI18nModule",
         "__stLibModule", "__stLoaderModule", "__stMacrosModule", "__stMutexModule",
         "__stOpenAIModule", "__stPersonaModule", "__stPopupModule", "__stPowerUserModule",

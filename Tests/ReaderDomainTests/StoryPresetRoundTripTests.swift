@@ -3,6 +3,160 @@ import Testing
 @testable import ReaderDomain
 
 struct StoryPresetRoundTripTests {
+    private let seasonal = #"""
+    {"name":"Twin","prompts":[{"identifier":"lamp","content":"first"},{"identifier":"chatHistory","marker":true}],
+     "prompt_order":[{"character_id":42,"order":[{"identifier":"lamp","enabled":false},{"identifier":"chatHistory","enabled":true}]},
+       {"character_id":100001,"order":[{"identifier":"lamp","enabled":true},{"identifier":"chatHistory","enabled":true}]}],
+     "extensions":{
+       "wardrobe":{"active":"cool","layers":{"cool":{"lamp":"first"},"warm":{"lamp":"second"}},
+         "overrides":{"cool":{},"private":"storedOnly"},"script":"originalScript","id":18446744073709551619,
+         "profile":{"api_key":"hiddenKey","endpoint":"https://fixture.invalid/private","choice":true}},
+       "other":{"note":"unrelatedSettings"},"tavern_helper":{"variables":{"lamp":"separateVariables"}},
+       "preset_allowed_regex":{"openai":["Twin"]},
+       "regex_scripts":[{"id":"one","findRegex":"/first/g","replaceString":"first!","placement":[2],"markdownOnly":true},
+         {"id":"two","disabled":true,"findRegex":"/first/g","replaceString":"never","placement":[2],"markdownOnly":true}]}}
+    """#
+
+    @Test func oldPresetRetainsEditedPromptsAndLocalConsentIsNotSharedByNameOrExport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let service = LibraryService(store: store)
+        let parsed = try StoryPresetParser.parse(Data(seasonal.utf8), fallbackName: "A")
+        var previous = parsed
+        previous.promptExtensionFields = nil
+        previous.entries[0].content = "player edit"
+        let migrated = try await store.saveStoryPreset(previous)
+        #expect(migrated.entries[0].content == "player edit" && migrated.promptExtensionFields == parsed.promptExtensionFields)
+        #expect(migrated.presetRegexAuthorization == nil && migrated.activePresetRegexRules.isEmpty)
+        #expect(migrated.regexRules.map(\.enabled) == [true, false])
+        let denied = try await service.editStoryPreset(migrated.authorizingPresetRegex(false), replacing: migrated)
+        let allowed = try await service.editStoryPreset(denied.authorizingPresetRegex(true), replacing: denied)
+        let switched = try await service.editStoryPreset(allowed, replacing: allowed, selectingOrder: 0)
+        #expect(switched.activePresetRegexRules == migrated.regexRules && switched.entries[0].content == "player edit")
+        let reopened = try LibraryStore(root: root)
+        let saved = try await reopened.storyPreset(id: migrated.summary.id)
+        #expect(saved == switched)
+        let reimported = try await reopened.saveStoryPreset(parsed)
+        #expect(reimported == switched)
+        let untrusted = try StoryPresetParser.parse(saved.exportSillyTavernJSON(), fallbackName: "B")
+        #expect(untrusted.summary.name == saved.summary.name && untrusted.summary.id != saved.summary.id)
+        #expect(untrusted.activePresetRegexRules.isEmpty && untrusted.presetRegexAuthorization == nil)
+        let twin = try await store.saveStoryPreset(untrusted)
+        #expect(twin.activePresetRegexRules.isEmpty)
+        let revoked = try await service.editStoryPreset(saved.authorizingPresetRegex(false), replacing: saved)
+        let afterCommand = try await reopened.updateStoryPresetEntryEnabled(presetID: saved.summary.id,
+                                                                          identifier: "lamp", enabled: true)
+        #expect(revoked.presetRegexAuthorization == false && afterCommand.activePresetRegexRules.isEmpty)
+        #expect(afterCommand.presetRegexAuthorization == false && afterCommand.regexRules == migrated.regexRules)
+        do {
+            _ = try await service.editStoryPreset(allowed, replacing: saved)
+            Issue.record("A stale page restored an authorization revoked elsewhere")
+        } catch StoryPresetStorageError.changed {}
+    }
+
+    @Test func promptPackEditsPreservePrivateSiblingsAndRejectMixedAuthorityChanges() throws {
+        var preset = try StoryPresetParser.parse(Data(seasonal.utf8), fallbackName: "A")
+        let projection = preset.promptExtensionsForHost
+        #expect(Set(projection.keys) == ["wardrobe"])
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: projection), as: UTF8.self)
+        #expect(encoded.contains("first") && encoded.contains("second"))
+        for hidden in ["hiddenKey", "storedOnly", "originalScript", "fixture.invalid", "separateVariables", "unrelatedSettings"] {
+            #expect(!encoded.contains(hidden))
+        }
+        let prior = preset
+        for patch: [String: Any] in [
+            ["wardrobe": ["active": "warm"], "other": ["note": "overwritten"]],
+            ["wardrobe": ["active": "warm", "settings": ["token": "never"]] as [String: Any]],
+            ["wardrobe": ["script": "run()"]], ["preset_allowed_regex": ["openai": ["Twin"]]],
+            ["wardrobe": ["__proto__": ["enabled": true]]]
+        ] {
+            #expect(throws: StoryPresetStorageError.self) { try preset.applyPromptExtensionChanges(patch) }
+            #expect(preset == prior)
+        }
+        try preset.applyPromptExtensionChanges(["wardrobe": [
+            "active": "warm", "overrides": ["cool": ["lamp": "edited"]]
+        ] as [String: Any]])
+        let output = try preset.exportSillyTavernJSON()
+        let text = String(decoding: output, as: UTF8.self)
+        for retained in ["storedOnly", "originalScript", "unrelatedSettings", "18446744073709551619", "separateVariables"] {
+            #expect(text.contains(retained))
+        }
+        let check = try StoryPresetParser.parse(output, fallbackName: "B")
+        #expect(check.promptExtensionFields == preset.promptExtensionFields)
+        #expect(check.entries == prior.entries && check.regexRules == prior.regexRules)
+    }
+
+    @Test func exportMirrorsChangedSwitchesWithoutRewritingOtherOrdersOrUneditedDefinitions() throws {
+        let document = #"""
+        {"prompts":[{"identifier":"one","enabled":true,"content":"first"},
+                    {"identifier":"two","content":"second"},{"identifier":"shared","enabled":true,"content":"both"},
+                    {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":42,"order":[{"identifier":"shared","enabled":true},{"identifier":"chatHistory","enabled":true}]},
+            {"character_id":100001,"order":[{"identifier":"one","enabled":true},{"identifier":"two","enabled":false},
+                                             {"identifier":"shared","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let original = Data(document.utf8)
+        var preset = try StoryPresetParser.parse(original, fallbackName: "Modes")
+        #expect(try preset.exportSillyTavernJSON() == original)
+        for i in preset.entries.indices where !preset.entries[i].isHistory { preset.entries[i].enabled.toggle() }
+        var reader = try StoryPresetJSONReader(preset.exportSillyTavernJSON())
+        let root = try #require(try reader.read().object)
+        let definitions = try #require(root["prompts"]?.array)
+        #expect(definitions.map { $0.object?["enabled"]?.bool } == [false, true, true, nil])
+        let groups = try #require(root["prompt_order"]?.array)
+        #expect(groups[0].object?["order"]?.array?.first?.object?["enabled"]?.bool == true)
+        #expect(groups[1].object?["order"]?.array?.compactMap { $0.object?["enabled"]?.bool } == [false, true, false, true])
+        let other = try preset.selectingOrder(0)
+        #expect(other.entries.first?.enabled == true)
+        #expect(try other.selectingOrder(1).entries == preset.entries)
+        for i in preset.entries.indices where !preset.entries[i].isHistory { preset.entries[i].enabled.toggle() }
+        #expect(try preset.exportSillyTavernJSON() == original)
+    }
+
+    @Test func protectedControllerRowsFollowStableIDsOnReorderAndCannotBeSilentlyReassigned() throws {
+        let json = #"""
+        {"prompts":[{"identifier":"lamp","content":"first"}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"lamp","enabled":true}]}],
+         "extensions":{
+           "other":{"lamp":"ordinary preference","extra":"unrelated"},
+           "wardrobe":{"active":"cool","layers":{"cool":{"lamp":"first"}},
+             "rows":[{"id":"a","label":"old","private":"hiddenA"},{"id":"b","label":"two","private":"hiddenB"}],
+             "anonymous":[{"label":"old","private":"hiddenC"},{"label":"other"}],
+             "options":{"details":{"color":"red","private":"hiddenD"}},"provider":"hiddenE","numbers":[1,2]}}}
+        """#
+        var preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Array")
+        #expect(Set(preset.promptExtensionsForHost.keys) == ["wardrobe"])
+        let visible = try JSONSerialization.data(withJSONObject: preset.promptExtensionsForHost)
+        #expect(!String(decoding: visible, as: UTF8.self).contains("hidden"))
+        try preset.applyPromptExtensionChanges(["wardrobe": [
+            "rows": [["id": "b", "label": "second"], ["id": "new"], ["id": "a", "label": "first"]],
+            "anonymous": [["label": "other"], ["label": "old"]], "numbers": [3, 1, 1, 2]
+        ] as [String: Any]])
+        let saved = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(preset))
+        var reader = try StoryPresetJSONReader(saved.exportSillyTavernJSON())
+        let space = try #require(try reader.read().object?["extensions"]?.object?["wardrobe"]?.object)
+        let rows = try #require(space["rows"]?.array)
+        #expect(rows.map { $0.object?["id"]?.string } == ["b", "new", "a"])
+        #expect(rows.map { $0.object?["label"]?.string } == ["second", nil, "first"])
+        #expect(rows.map { $0.object?["private"]?.string } == ["hiddenB", nil, "hiddenA"])
+        #expect(space["anonymous"]?.array?.map { $0.object?["private"]?.string } == [nil, "hiddenC"])
+        #expect(space["numbers"]?.array?.compactMap(\.integer) == [3, 1, 1, 2])
+        for var edit: [String: Any] in [
+            ["rows": [["id": "a"], ["id": "a"], ["id": "b"]]], ["rows": [["id": "b"]]],
+            ["anonymous": [["label": "edited"]]], ["options": ["color": "blue"]],
+            ["options": "replaced"], ["provider": ["name": "other"]]
+        ] {
+            edit["active"] = "warm"
+            var attempt = saved
+            do {
+                try attempt.applyPromptExtensionChanges(["wardrobe": edit])
+                Issue.record("A protected row was lost or reassigned")
+            } catch StoryPresetStorageError.protectedExtensionEdit {}
+            #expect(attempt == saved)
+        }
+    }
+
     private let source = #"""
     {"name":"Fixture","opaque":{"integer":18446744073709551619,"decimal":4.00,"ext":[null,true]},
      "prompts":[{"identifier":"line","content":"start","future":{"one":7},"forbid_overrides":true},

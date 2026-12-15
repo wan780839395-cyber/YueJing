@@ -2310,7 +2310,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             return
         }
         let allowExt = settings.network, hearing = inputs.hearing, fp = inputs.fingerprint
-        guard loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision else { return }
+        guard loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision ||
+                (hasRealPreset ? activePreset : nil) != preset else { return }
 
         let vars = page.variables
         invalidatePage()
@@ -2379,7 +2380,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             guard available() else { return false }
             stalePreferences = stalePreferences || !upToDate
         }
-        if retryBuiltins || stalePreferences || loadedFingerprint != fp || !isPageLoaded || loadedScriptRevision != scriptRevision {
+        if retryBuiltins || stalePreferences || loadedFingerprint != fp || !isPageLoaded ||
+            loadedScriptRevision != scriptRevision || (hasRealPreset ? activePreset : nil) != preset {
             let vars = snapshot.variables
             invalidatePage()
             loadedFingerprint = nil
@@ -3428,12 +3430,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 refuseHookEdit(dict, reason: StoryTavernPresetWrite.failure)
                 return
             }
-            applySyncPresetEntries(order: edit.order, prompts: edit.prompts, receipt: callID)
+            applySyncPresetEntries(order: edit.order, prompts: edit.prompts,
+                                   extensionChanges: edit.extensionChanges, receipt: callID)
 
         case "syncPresetEntries":
             let orderArray = (dict["order"] as? [[String: Any]]) ?? []
             let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
-            applySyncPresetEntries(order: orderArray, prompts: promptsArray)
+            applySyncPresetEntries(order: orderArray, prompts: promptsArray, extensionChanges: dict["extensionChanges"])
 
         case "replaceVariables":
             guard !reviewingChatWrite else {
@@ -4541,20 +4544,20 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         }
     }
 
-    private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]], receipt: String? = nil) {
-        guard hasRealPreset, var version = activePreset else { return }
-        let original = version
-        let (reconciled, changed) = StoryTaskJSWebViewRepresentable.Coordinator.mergedPresetEntries(
-            existing: version.entries,
-            order: order,
-            prompts: prompts
-        )
+    private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]],
+                                        extensionChanges: Any? = nil, receipt: String? = nil) {
+        guard hasRealPreset, let original = activePreset else { return }
+        guard let version = try? StoryTavernPresetWrite.applying(to: original, order: order, prompts: prompts,
+                                                               extensionChanges: extensionChanges) else {
+            refuseHookEdit(["callId": receipt ?? ""], reason: StoryPresetStorageError.protectedExtensionEdit.localizedDescription)
+            return
+        }
+        let changed = version != original
         if changed {
             if rewinding {
-                refuseHookEdit([:], reason: StoryTavernBrowserRuntime.issue("rewind"))
+                refuseHookEdit(["callId": receipt ?? ""], reason: StoryTavernBrowserRuntime.issue("rewind"))
                 return
             }
-            version.entries = reconciled
             activePreset = version
             didMutatePreset = true
             presetChangeCount += 1
@@ -4582,6 +4585,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 }
             } catch {
                 guard !Task.isCancelled, !self.tornDown else { return }
+                if self.activePreset == edited { self.activePreset = original }
                 self.loadedFingerprint = nil
                 self.interactiveNoticeHandler?(StoryTavernPresetWrite.failure)
                 if let receipt {
@@ -4773,7 +4777,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             StoryCardExtensionAccess(session: session)?.fingerprint ?? "",
             cast?.activePersona?.id.uuidString ?? "", session.speakerCard?.sourceID ?? "", activeCast
         ] as [Any]))
-        let regexes = [preset?.regexRules ?? [], session.speakerCard?.regexRules ?? []]
+        let regexes = [preset?.activePresetRegexRules ?? [], session.speakerCard?.regexRules ?? []]
         let regexSig = Data(SHA256.hash(data: (try? encoder.encode(regexes)) ?? Data())).base64EncodedString()
         return "\(preset?.summary.id ?? "nil")|\(identity)|\(taskSig)|\(hostSig)|\(pluginSig)|regex:\(regexSig)|ext:\(allowExternalNet)|tasks:\(settings.master)|tools:\(settings.tools)"
     }
@@ -5391,15 +5395,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             function syncPresetEntriesToHost() {
               flushPendingStorage();
               const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
-              if (oai) {
-                const orderGroup = Array.isArray(oai.prompt_order) && oai.prompt_order.length > 0 ? oai.prompt_order[0] : null;
-                const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
-                postBridge({
-                  type: 'syncPresetEntries',
-                  order: orderList,
-                  prompts: Array.isArray(oai.prompts) ? oai.prompts : []
-                });
-              }
+              if (oai) window.__yjSyncActivePreset(oai,postBridge);
               postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
             }
             window.syncPresetEntriesToHost = syncPresetEntriesToHost;

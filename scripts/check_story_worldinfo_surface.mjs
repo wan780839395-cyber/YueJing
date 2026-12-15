@@ -142,6 +142,21 @@ function page(flags={}) {
   ctx.chatMetadata.note_interval=1;
   parent.chat.length=0;
   check(notes.shouldWIAddPrompt,'interval one works on opening');
+  ctx.chatMetadata.note_prompt='memo';
+  ctx.extensionSettings.note.chara=[{name:'a',useChara:true,position:1,prompt:'private to speaker'}];
+  ctx.chatMetadata.note_depth=2;
+  const postsBefore=posts.length;
+  notes.setFloatingPrompt();
+  check(ctx.extensionPrompts[key].value==='private to speaker\nmemo' && ctx.extensionPrompts[key].depth===2,
+    'the floating note uses the current speaker, order and chat depth');
+  ctx.chatMetadata.note_prompt='revised';
+  ctx.extensionSettings.note.chara[0].position=2;
+  notes.setFloatingPrompt();
+  check(ctx.extensionPrompts[key].value==='revised\nprivate to speaker','refresh replaces a previous projection');
+  ctx.chatMetadata.note_interval=0;
+  notes.setFloatingPrompt();
+  check(!ctx.extensionPrompts[key] && posts.length===postsBefore && ctx.chatMetadata.note_prompt==='revised',
+    'a temporary note never edits persistent prompts or chat metadata');
   await assert.rejects(wi.getWorldInfoPrompt([{}],800),/newest-first/);checks++;
 }
 {

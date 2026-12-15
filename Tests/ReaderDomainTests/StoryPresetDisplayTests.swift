@@ -73,7 +73,7 @@ struct StoryPresetDisplayTests {
         let rule = displayRule(#"/<think>(.*?)<\/think>/g"#, "<div>$1</div>", minDepth: 2, maxDepth: 2)
         let version = StoryPresetVersion(summary: .init(id: "display", name: "panel", canSelect: true),
             entries: [], issues: [], parameters: [:], ignoredFields: [], regexRules: [rule])
-        let report = StoryPresetDiagnostics.diagnose(version)
+        let report = StoryPresetDiagnostics.diagnose(version.authorizingPresetRegex(true))
         #expect(report.items.first(where: { $0.category == .thinkingCoT })?.summary.contains("预设思考面板") == true)
         let card = StoryRegexPipeline().addingPresetRules([
             displayRule("/note/g", "x", placement: [1]),

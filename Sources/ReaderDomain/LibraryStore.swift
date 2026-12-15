@@ -2565,10 +2565,7 @@ extension LibraryStore {
         var payload: [String: Any] = ["model": config.model, "stream": config.runtime.streamEnabled,
                                       "messages": messages.map { ["role": $0.role, "content": $0.content] }]
         if case .preset(let preset) = source {
-            for (key, raw) in preset.parameters {
-                guard let value = StoryPresetSampling.value(for: key, raw: raw) else { throw StoryGenerationError.unsupported }
-                payload[key] = value
-            }
+            payload.merge(try preset.inheritedSampling(for: config.runtime.protocolSettings.kind)) { _, value in value }
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }

@@ -5584,6 +5584,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         private static func removeProjectedGlobals(from settings: inout [String: Any]) {
             settings.removeValue(forKey: "apiKey")
             settings.removeValue(forKey: "apiUrl")
+            settings.removeValue(forKey: "preset_allowed_regex")
             guard var values = settings["variables"] as? [String: Any] else { return }
             values.removeValue(forKey: "global")
             settings["variables"] = values.isEmpty ? nil : values
@@ -5861,16 +5862,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
 
                 function syncPresetEntriesToHost() {
                   const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
-                  if (!oai) return;
-                  const orderGroup = Array.isArray(oai.prompt_order) && oai.prompt_order.length > 0
-                    ? oai.prompt_order[0]
-                    : null;
-                  const orderList = (orderGroup && Array.isArray(orderGroup.order)) ? orderGroup.order : [];
-                  postBridge({
-                    type: 'syncPresetEntries',
-                    order: orderList,
-                    prompts: Array.isArray(oai.prompts) ? oai.prompts : []
-                  });
+                  if (oai) window.__yjSyncActivePreset(oai,postBridge);
                 }
 
                 function saveAllToHost() {
@@ -6486,14 +6478,18 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                         await self.resolveHostCallRaw(callId: callID, rawJSON: "null", error: StoryTavernPresetWrite.failure)
                         return
                     }
-                    let saved = await self.applySyncPresetEntries(order: edit.order, prompts: edit.prompts, confirm: true)
+                    let saved = await self.applySyncPresetEntries(order: edit.order, prompts: edit.prompts,
+                                                                 extensionChanges: edit.extensionChanges, confirm: true)
                     await self.resolveHostCallRaw(callId: callID, rawJSON: saved ? StoryTavernPresetWrite.committed : "null",
                                                   error: saved ? nil : StoryTavernPresetWrite.failure)
                 }
             case "syncPresetEntries":
                 let orderArray = (dict["order"] as? [[String: Any]]) ?? []
                 let promptsArray = (dict["prompts"] as? [[String: Any]]) ?? []
-                enqueueSave { _ = await self.applySyncPresetEntries(order: orderArray, prompts: promptsArray) }
+                enqueueSave {
+                    _ = await self.applySyncPresetEntries(order: orderArray, prompts: promptsArray,
+                                                          extensionChanges: dict["extensionChanges"])
+                }
             case "loadPreset":
                 guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
                 let name = dict["name"] as? String ?? ""
@@ -6737,19 +6733,20 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
-        private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]], confirm: Bool = false) async -> Bool {
+        private func applySyncPresetEntries(order: [[String: Any]], prompts: [[String: Any]],
+                                            extensionChanges: Any? = nil, confirm: Bool = false) async -> Bool {
             guard let service = parent.service else { return false }
-            let merged = Self.mergedPresetEntries(existing: currentVersion.entries, order: order, prompts: prompts)
-            guard merged.changed || confirm else { return true }
-            var updated = currentVersion
-            updated.entries = merged.entries
             do {
-                let saved = try await StoryTavernPresetWrite.persist(updated, replacing: currentVersion, service: service)
+                let original = currentVersion
+                let updated = try StoryTavernPresetWrite.applying(to: original, order: order, prompts: prompts,
+                                                                 extensionChanges: extensionChanges)
+                guard updated != original || confirm else { return true }
+                let saved = try await StoryTavernPresetWrite.persist(updated, replacing: original, service: service)
                 guard webView != nil, !Task.isCancelled else { return false }
-                guard merged.changed else { return true }
+                guard updated != original else { return true }
                 currentVersion = saved
                 parent.onVersionUpdated(saved)
-                parent.onNotice("已同步预设条目开关与内容。")
+                parent.onNotice("已同步当前预设。")
                 return true
             } catch {
                 guard webView != nil, !Task.isCancelled else { return false }
@@ -7890,6 +7887,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 "openai_model": meta.model,
                 "custom_model": meta.model,
                 "prompts": prompts,
+                "extensions": preset.promptExtensionsForHost,
                 "prompt_order": [
                     [
                         "character_id": 100001,
@@ -7941,7 +7939,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   let str = String(data: data, encoding: .utf8) else {
                 return "{\"prompts\":[],\"prompt_order\":[{\"character_id\":100001,\"order\":[]}]}"
             }
-            return str
+            return str.replacingOccurrences(of: "<", with: "\\u003c")
         }
 
         static func serializeVariablesForJS(_ variables: [String: String]) -> String {

@@ -562,7 +562,9 @@ public enum StoryTavernRemoteInstaller {
                 guard span.location != NSNotFound, let range = Range(span, in: text) else { continue }
                 try Task.checkCancellation()
                 let relative = String(text[range])
-                if relative.hasPrefix("/") { throw StoryPluginRemoteFetchError.incompleteBundle }
+                if relative.hasPrefix("/") {
+                    throw build.rejectedImport(relative, from: current, fallback: StoryPluginRemoteFetchError.incompleteBundle)
+                }
                 guard let requested = resourceURL(relative, relativeTo: current), isWebURL(requested) else {
                     throw StoryPluginRemoteFetchError.incompleteBundle
                 }
@@ -574,7 +576,8 @@ public enum StoryTavernRemoteInstaller {
                 var missingModule: StoryPluginRemoteFetchError?
                 var firstFailure: Error?
                 for url in candidates {
-                    try build.registerImport(url, from: current)
+                    do { try build.registerImport(url, from: current) }
+                    catch { throw build.rejectedImport(relative, from: current, fallback: error) }
                     // Deduplicate cycles and shared imports before scheduling the next download.
                     if files[url.path] != nil { found = url; break }
                     if item.isManifestPlugin, let manifest = item.manifestMetadata,
@@ -597,6 +600,7 @@ public enum StoryTavernRemoteInstaller {
                         break
                     } catch let error as StoryTavernPackageError {
                         if case .missing = error { continue }
+                        if case .outside = error { throw build.rejectedImport(relative, from: current, fallback: error) }
                         throw error
                     } catch let error as StoryPluginRemoteFetchError {
                         try Task.checkCancellation()
@@ -792,6 +796,7 @@ public enum StoryTavernRemoteInstaller {
         case "extensions.js": return "__stExtensionsModule"
         case "st-context.js": return "__stContextModule"
         case "user.js": return "__stUserModule"
+        case "chats.js" where canonical == "chats.js": return "__stChatsModule"
         case "group-chats.js": return "__stGroupModule"
         case "personas.js": return "__stPersonaModule"
         case "RossAscends-mods.js": return "__stTimeModule"

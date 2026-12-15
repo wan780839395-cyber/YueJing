@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 public enum StoryPresetStorageError: Error, LocalizedError {
-    case invalidFile, tooLarge, unavailable, blocked, storage, changed
+    case invalidFile, tooLarge, unavailable, blocked, storage, changed, protectedExtensionEdit
     public var errorDescription: String? {
         switch self {
         case .invalidFile: return "请选择可读取的 JSON 文件，不要选择目录或链接。"
@@ -10,6 +10,7 @@ public enum StoryPresetStorageError: Error, LocalizedError {
         case .unavailable: return "找不到这个预设版本。"
         case .blocked: return "这个预设有未支持的设置，不能用于新故事。"
         case .changed: return "预设已在其他页面更新，请重新打开后再编辑。"
+        case .protectedExtensionEdit: return "这次修改涉及受保护的设置，或无法对应原条目。预设未更新，请重新打开后核对。"
         case .storage: return "预设未能读取或保存，请重试。"
         }
     }
@@ -126,7 +127,14 @@ enum StoryPresetRows {
         }
         var value = try JSONDecoder().decode(StoryPresetVersion.self, from: data)
         guard value.summary.id == id, value.summary.canSelect == value.issues.isEmpty else { throw StoryPresetStorageError.storage }
-        let changed = try value.removeUploadCopies(checkDocument: true)
+        var changed = try value.removeUploadCopies(checkDocument: true)
+        // Existing imports already carry the archive. Derive its page projection
+        // once on the store actor, without resetting any edited entries or grants.
+        if value.promptExtensionFields == nil, let source = value.sourceDocument,
+           var reader = try? StoryPresetJSONReader(source), let root = try? reader.read().object {
+            value.capturePromptExtensions(from: root)
+            changed = true
+        }
         return (value, changed ? data : nil)
     }
 
@@ -158,6 +166,7 @@ enum StoryPresetRows {
         }
         if stored.snapshotRevision < value.snapshotRevision {
             var upgraded = value
+            upgraded.presetRegexAuthorization = stored.presetRegexAuthorization
             if stored.snapshotRevision >= 1 {
                 // Same raw-file SHA: the previous editor could change entries, not insert or reorder them.
                 let existing = Dictionary(stored.entries.map { (Data($0.identifier.utf8), $0) }, uniquingKeysWith: { first, _ in first })

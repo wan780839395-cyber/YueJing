@@ -386,7 +386,7 @@ enum StoryGenerationBuilder {
             globalVariables: globalVariables,
             persona: session.personaText
         )
-        let regex = tavern.regex.addingPresetRules(preset?.regexRules ?? [], macros: regexMacros)
+        let regex = tavern.regex.addingPresetRules(preset?.activePresetRegexRules ?? [], macros: regexMacros)
         let triggered = preset?.entries.filter { $0.injectionTriggers.isEmpty || $0.injectionTriggers.contains(tavern.generationType.rawValue) } ?? []
         let markup = StoryPresetMarkup(preset: preset, entries: triggered, browserRequired: tavern.requiresBrowserProcessing,
                                        generationType: tavern.generationType, hasAction: !action.isEmpty)
@@ -428,7 +428,7 @@ enum StoryGenerationBuilder {
         definitions += triggered.filter(\.enabled).map(\.content)
         if let card { definitions += [card.systemPrompt, card.postHistoryInstructions, card.description, card.personality, card.scenario, card.mesExample, card.firstMessage] }
         if let depth = card?.depthPrompt { definitions.append(depth.prompt) }
-        let imported = (preset?.regexRules ?? []) + (card?.regexRules ?? [])
+        let imported = (preset?.activePresetRegexRules ?? []) + (card?.regexRules ?? [])
         definitions += imported.filter(\.enabled).map(\.pattern)
         definitions += tools.flatMap { [$0.name, $0.description] }
         for function in external.compactMap({ $0["function"] as? [String: Any] }) {
@@ -1079,7 +1079,7 @@ extension LibraryService {
                 persona: session.personaText
             )
             let vectorRegex = effective.regex
-                .addingPresetRules(preset?.regexRules ?? [], macros: vectorMacros)
+                .addingPresetRules(preset?.activePresetRegexRules ?? [], macros: vectorMacros)
                 .addingSpeakerRules(for: session, macros: vectorMacros)
             references = try await StoryVectorMemory.recall(sessionID: session.id, turns: turns, action: query,
                 topK: vector.topK, store: store, provider: provider, regex: vectorRegex, localWindow: vector.localWindow,

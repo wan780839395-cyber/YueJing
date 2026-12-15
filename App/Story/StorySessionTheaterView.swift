@@ -627,8 +627,14 @@ struct StorySessionTheaterView: View {
         return "\(branchVariables.count) 项变量"
     }
 
+    private var presetStatusLabel: String? {
+        guard let active = activePresetVersion, active.summary.id == effectiveActivePresetID,
+              active.presetRegexAuthorization == nil, !active.regexRules.isEmpty else { return activePresetName }
+        return "正则待授权 · \(active.summary.name)"
+    }
+
     private var floatingPresetOrModelLabel: String? {
-        if let preset = activePresetName, !preset.isEmpty {
+        if let preset = presetStatusLabel, !preset.isEmpty {
             return preset
         }
         if let modelName = modelConfig?.model, !modelName.isEmpty {
@@ -2261,7 +2267,7 @@ struct StorySessionTheaterView: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
-                Text(activePresetName.map { "预设 · \($0)" } ?? "切换预设")
+                Text(presetStatusLabel.map { "预设 · \($0)" } ?? "切换预设")
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
@@ -7077,7 +7083,7 @@ struct StorySessionTheaterView: View {
         displayReadiness = .loading
         let snapshot = effectiveSession
         let presetID = effectiveActivePresetID
-        let preset = activePresetVersion?.regexRules ?? []
+        let preset = activePresetVersion?.activePresetRegexRules ?? []
         let native = nativeDisplayRegex
         let values = branchVariables
         displayCompileTask = Task { @MainActor in
@@ -7297,18 +7303,20 @@ struct StorySessionTheaterView: View {
 
         case .setPresetEntryEnabled(let identifier, let enabled):
             let target = session.id
-            guard let service = model.service, var preset = activePresetVersion,
+            guard let service = model.service, let preset = activePresetVersion,
                   effectiveActivePresetID == preset.summary.id,
                   let idx = preset.entries.firstIndex(where: { $0.identifier == identifier || $0.name == identifier }) else {
                 return ""
             }
-            preset.entries[idx].enabled = enabled
-            if let saved = try? await service.updateStoryPresetVersion(preset),
+            // A command must not write an old panel's authorization or prompt pack back.
+            if let saved = try? await service.updateStoryPresetEntryEnabled(
+                presetID: preset.summary.id, identifier: preset.entries[idx].identifier, enabled: enabled),
                !Task.isCancelled, isViewActive, isRouteActive, session.id == target,
                effectiveActivePresetID == saved.summary.id {
                 activePresetVersion = saved
+                return enabled ? "true" : "false"
             }
-            return enabled ? "true" : "false"
+            return ""
 
         case .inject(let id, let content, let position, let depth):
             StoryHostPromptInjectionStore.upsert(

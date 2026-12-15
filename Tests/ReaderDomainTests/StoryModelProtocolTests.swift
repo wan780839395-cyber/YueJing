@@ -197,6 +197,127 @@ struct StoryModelProtocolTests {
         #expect(try StoryModelWire.encode(configuration: config, body: draft.body) == draft.body)
     }
 
+    // A Tavern preset may store inactive samplers. Keep the same preview,
+    // virtual chat and final HTTP bytes without changing the imported values.
+    @Test func inheritedGeminiSamplersFollowTheSelectedProtocolThroughPreviewAndHooks() throws {
+        let record = try record(.init(kind: .gemini), stream: false)
+        let config = try record.validated()
+        let source = #"""
+        {"temperature":0.9,"top_p":1,"top_k":0,"seed":-1,"min_p":0,"top_a":0,"repetition_penalty":1,
+         "reasoning_effort":"high","openai_max_tokens":512,
+         "prompts":[{"identifier":"main","content":"Keep order."},{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        func final(_ json: String) throws -> Object {
+            let preset = try StoryPresetParser.parse(Data(json.utf8), fallbackName: "Alias")
+            try #require(preset.summary.canSelect)
+            let cast = StoryCast(playerName: "旅人", characterName: "守门人")
+            let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "样例", roleKind: .original,
+                roleName: "旅人", premise: "巷口", opening: "", presetID: preset.summary.id, createdAt: Date(),
+                profile: cast.applying(to: .init()))
+            var tavern = StoryTavernConfiguration()
+            tavern.webHookRequestID = UUID()
+            let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset, action: "敲门",
+                configuration: config, tavern: tavern)
+            let chat = try #require(draft.virtualChatBody)
+            let bridged = try StoryTavernWireAdapter(configuration: config, chat: chat)
+            let request = try StoryModelTransport.exchangeRequest(configuration: config, body: draft.body, record: record)
+            #expect(request.url?.absoluteString == root + "/models/" + model + ":generateContent")
+            #expect(request.httpBody == draft.body && draft.body == bridged.body)
+            let wire = try object(try #require(request.httpBody))
+            let settings = try #require(wire["generationConfig"] as? Object)
+            #expect(settings["maxOutputTokens"] as? Int == 512)
+            #expect(Set(draft.parameters.keys) == Set(settings.keys))
+            return settings
+        }
+        let inherited = try final(source)
+        #expect(inherited["temperature"] as? Double == 0.9 && inherited["topP"] as? Double == 1)
+        #expect(inherited["topK"] == nil && inherited["seed"] == nil)
+        let active = try final(source.replacingOccurrences(of: #""top_k":0,"seed":-1"#, with: #""top_k":23,"seed":0"#))
+        #expect(active["topK"] as? Int == 23 && active["seed"] as? Int == 0)
+        let excluded = try final(source.replacingOccurrences(of: #""top_k":0"#,
+            with: #""top_k":23,"custom_exclude_body":"temperature,top_p,top_k""#))
+        #expect(excluded["temperature"] == nil && excluded["topP"] == nil && excluded["topK"] == nil)
+
+        let imported = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "Alias")
+        let params = try StoryRequestParameters(runtime: .init(protocolSettings: .init(kind: .text)), preset: imported)
+        var message: Object = [:]
+        params.apply(to: &message)
+        #expect(message["seed"] as? Int == -1 && message["top_k"] as? Int == 0)
+        #expect(message["min_p"] as? Double == 0 && message["top_a"] as? Double == 0)
+        #expect(message["repetition_penalty"] as? Double == 1 && message["reasoning_effort"] as? String == "high")
+    }
+
+    @Test func chatProxyGetsOnlyEnabledSamplersAndKeepsExplicitBodyOverrides() throws {
+        let credential = try record(.init(kind: .chat))
+        let config = try credential.validated()
+        func request(_ extra: Object) throws -> Object {
+            var fixture: Object = ["temperature": 0.9, "top_p": 1, "seed": -1, "top_k": 0, "min_p": 0,
+                "top_a": 0, "repetition_penalty": 1, "reasoning_effort": "high",
+                "prompts": [["identifier": "chatHistory", "marker": true] as Object],
+                "prompt_order": [["character_id": 100001, "order": [["identifier": "chatHistory", "enabled": true] as Object]] as Object]]
+            fixture.merge(extra) { _, new in new }
+            let preset = try StoryPresetParser.parse(JSONSerialization.data(withJSONObject: fixture), fallbackName: "Studio")
+            try #require(preset.summary.canSelect)
+            let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "样例", roleKind: .original,
+                roleName: "旅人", premise: "巷口", opening: "", presetID: preset.summary.id, createdAt: Date())
+            var tavern = StoryTavernConfiguration()
+            tavern.webHookRequestID = UUID()
+            let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset, action: "敲门",
+                configuration: config, tavern: tavern)
+            let bridge = try StoryTavernWireAdapter(configuration: config, chat: draft.virtualChatBody ?? draft.body)
+            let http = try StoryModelTransport.exchangeRequest(configuration: config, body: bridge.body, record: credential)
+            #expect(http.httpBody == draft.body)
+            let fields = try object(try #require(http.httpBody))
+            #expect(fields["messages"] != nil && fields["model"] as? String == model && fields["generationConfig"] == nil)
+            #expect(fields["min_p"] as? Double == 0 && fields["top_a"] as? Double == 0)
+            #expect(fields["repetition_penalty"] as? Double == 1 && fields["reasoning_effort"] as? String == "high")
+            for key in ["seed", "top_k", "temperature", "top_p"] {
+                #expect((draft.parameters[key] != nil) == (fields[key] != nil))
+            }
+            return fields
+        }
+        let inherited = try request([:])
+        #expect(inherited["seed"] == nil && inherited["top_k"] == nil)
+        #expect(inherited["temperature"] as? Double == 0.9 && inherited["top_p"] as? Double == 1)
+        let active = try request(["seed": 0, "top_k": 18])
+        #expect(active["seed"] as? Int == 0 && active["top_k"] as? Int == 18)
+        let explicit = try request(["custom_include_body": #"{"seed":-1,"top_k":0}"#])
+        #expect(explicit["seed"] as? Int == -1 && explicit["top_k"] as? Int == 0)
+        let excluded = try request(["seed": 3, "top_k": 7, "custom_exclude_body": "seed,top_k,temperature,top_p"])
+        #expect(excluded["seed"] == nil && excluded["top_k"] == nil)
+        #expect(excluded["temperature"] == nil && excluded["top_p"] == nil)
+    }
+
+    @Test func manualPresetTaskUsesTheTaskProtocolAndRespectsExcludedSampling() async throws {
+        let fixture = try EPUBLibraryFixture()
+        defer { fixture.remove() }
+        let file = fixture.root.appendingPathComponent("notes.json")
+        let source = #"""
+        {"temperature":0,"top_p":0.7,"top_k":0,"seed":-1,"custom_exclude_body":"top_p",
+         "prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}],
+          "xiaobai_ext":{"scheduledTasks":[{"id":"recap","name":"Notes","interval":1,
+            "x":{"LittleWhiteBox":{"tplRaw":{"scaffold":[{"role":"user","text":"Recap"}]}}}}]}}]}
+        """#
+        try Data(source.utf8).write(to: file)
+        let preset = try await fixture.service.importStoryPreset(from: file)
+        let session = try await fixture.service.startStory(book: nil, roleKind: .original, roleName: "访客",
+            premise: "雨停", presetID: preset.summary.id)
+        let target = try record(.init(kind: .gemini), stream: false).validated()
+        let transport = StoryModelTransport(configuration: target) { selected, data in
+            let wire = try StoryModelWire.encode(configuration: selected, body: data)
+            let payload = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            let settings = try #require(payload["generationConfig"] as? [String: Any])
+            #expect(settings["temperature"] as? Double == 0)
+            #expect(settings["topP"] == nil && settings["topK"] == nil && settings["seed"] == nil)
+            return "[summary]one[/summary]"
+        }
+        let result = try await fixture.service.runStoryPresetScheduledTask(sessionID: session.id, taskID: "recap",
+                                                                          transport: transport)
+        #expect(result == ["Notes.summary": "one"])
+    }
+
     @Test func unsupportedToolsAndInvalidTemplatesRejectBeforeDispatch() throws {
         for kind in [StoryModelProtocol.text, .gemini] {
             let saved = try record(.init(kind: kind))

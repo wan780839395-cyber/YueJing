@@ -161,6 +161,8 @@ eq(ctx.ModuleWorkerWrapper,w.__stMutexModule.SimpleMutex,'legacy mutex name');
   assert.throws(()=>f.addHook(async s=>s),/synchronous/);total++;
   assert.throws(()=>f.addHook(s=>s,{stage:'unknown'}),/stage/);total++;
   eq(page().context.messageFormatter.format('second','Anne',false,false,1),'replacement','no hook leakage');
+  eq(page({config:{preset:'other'}}).context.messageFormatter.format('second','Anne',false,false,1),'second',
+    'the same preset name with another version does not inherit a display replacement');
   check(posts.some(row=>JSON.stringify(row).includes('messageFormatting')),'hook failure recorded without leaking payload');
 }
 {

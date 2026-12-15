@@ -439,7 +439,7 @@ struct StoryPresetWorkshopView: View {
         return Button {
             triggerLoadDetail(id: summary.id)
         } label: {
-            Label("查看结构", systemImage: "list.bullet.rectangle")
+            Label("查看结构与授权", systemImage: "list.bullet.rectangle")
                 .font(.caption.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
@@ -871,6 +871,9 @@ struct StoryPresetDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summaryHeaderCard
+                if !version.regexRules.isEmpty {
+                    presetRegexPermission
+                }
                 if let notice = version.logUploadNotice {
                     Label(notice.explanation, systemImage: "hand.raised.fill")
                         .font(.subheadline)
@@ -897,12 +900,12 @@ struct StoryPresetDetailView: View {
                                            appearance: appearance) { saved in
                     onUpdateVersion?(saved)
                 }
-                .disabled(savingEntryIndex != nil || isDeletingPreset)
+                .disabled(toggleTask != nil || isDeletingPreset)
 
                 StoryPresetOrderEditor(version: version, service: service, canEdit: canEditEntries, appearance: appearance) { saved in
                     onUpdateVersion?(saved)
                 }
-                .disabled(savingEntryIndex != nil || isDeletingPreset)
+                .disabled(toggleTask != nil || isDeletingPreset)
 
                 entriesTimelineSection
 
@@ -988,7 +991,7 @@ struct StoryPresetDetailView: View {
                         surface: managingGlobal && isGlobalDefault ? appearance.accentSoft : appearance.accent,
                         cornerRadius: 14
                     ))
-                    .disabled(isDeletingPreset || savingEntryIndex != nil)
+                    .disabled(isDeletingPreset || toggleTask != nil)
                     .accessibilityIdentifier("story.preset.detail.pick")
                 }
                 .yueRevealTransition()
@@ -1074,6 +1077,44 @@ struct StoryPresetDetailView: View {
         .accessibilityIdentifier("story.preset.detail.issues")
     }
 
+    private var presetRegexPermission: some View {
+        let decision = version.presetRegexAuthorization
+        let allowed = decision == true
+        return VStack(alignment: .leading, spacing: 10) {
+            Label(allowed ? "已允许本预设正则" : decision == nil ? "预设正则待授权" : "未允许本预设正则",
+                  systemImage: allowed ? "checkmark.shield" : "hand.raised")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityIdentifier("story.preset.regex.status")
+            Text("这些规则可以改写发给模型的内容和屏幕上的显示。每条规则原来的开关已保留，允许后对使用此版本的故事生效。")
+                .font(.footnote)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if canEditEntries, let service {
+                HStack(spacing: 18) {
+                    if !allowed {
+                        Button("允许使用") {
+                            saveToggle(version.authorizingPresetRegex(true), service: service)
+                        }
+                        .accessibilityIdentifier("story.preset.regex.allow")
+                    }
+                    if decision != false {
+                        Button(allowed ? "撤销授权" : "不允许") {
+                            saveToggle(version.authorizingPresetRegex(false), service: service)
+                        }
+                        .accessibilityIdentifier("story.preset.regex.deny")
+                    }
+                    if toggleTask != nil && savingEntryIndex == nil { ProgressView() }
+                }
+                .buttonStyle(.bordered)
+                .tint(appearance.accent)
+                .disabled(toggleTask != nil || isDeletingPreset)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .yuePaper(appearance)
+    }
+
     private var presetRegexRulesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -1110,7 +1151,7 @@ struct StoryPresetDetailView: View {
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(1)
 
-                Text(rule.enabled ? "启用" : "停用")
+                Text(rule.enabled ? (version.presetRegexAuthorization == true ? "启用" : "未授权") : "停用")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(rule.enabled ? appearance.accent : appearance.secondary)
                     .padding(.horizontal, 6)
@@ -1238,7 +1279,7 @@ struct StoryPresetDetailView: View {
                         entryTitleHeader(index: index, title: title)
                     }
                     .buttonStyle(YuePressStyle())
-                    .disabled(savingEntryIndex != nil)
+                    .disabled(toggleTask != nil)
                 } else {
                     entryTitleHeader(index: index, title: title)
                 }
@@ -1263,7 +1304,7 @@ struct StoryPresetDetailView: View {
                         .labelsHidden()
                         .tint(appearance.accent)
                         .fixedSize()
-                        .disabled(savingEntryIndex != nil)
+                        .disabled(toggleTask != nil)
                         .accessibilityLabel("启停条目 \(title)")
                         .accessibilityIdentifier("story.preset.entry.toggle.\(index)")
                     }
@@ -1295,7 +1336,7 @@ struct StoryPresetDetailView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(YuePressStyle())
-                .disabled(savingEntryIndex != nil)
+                .disabled(toggleTask != nil)
                 .accessibilityIdentifier("story.preset.entry.edit.\(index)")
 
                 if canExpand {
@@ -1458,7 +1499,7 @@ struct StoryPresetDetailView: View {
     private func toggleEntry(at index: Int, enabled: Bool) {
         guard canEditEntries,
               let service,
-              savingEntryIndex == nil,
+              toggleTask == nil,
               version.entries.indices.contains(index) else {
             return
         }
@@ -1479,10 +1520,14 @@ struct StoryPresetDetailView: View {
             }
         }
 
+        saveToggle(updatedVersion, service: service, entryIndex: index)
+    }
+
+    private func saveToggle(_ updatedVersion: StoryPresetVersion, service: LibraryService, entryIndex: Int? = nil) {
+        guard toggleTask == nil else { return }
         let generation = UUID()
         toggleGeneration = generation
-        toggleTask?.cancel()
-        savingEntryIndex = index
+        savingEntryIndex = entryIndex
         saveErrorMessage = nil
 
         toggleTask = Task { @MainActor in
@@ -1501,7 +1546,7 @@ struct StoryPresetDetailView: View {
                 return
             } catch {
                 guard !Task.isCancelled, toggleGeneration == generation else { return }
-                saveErrorMessage = "保存条目状态失败：\(error.localizedDescription)"
+                saveErrorMessage = "未能保存预设设置。\(error.localizedDescription)"
             }
         }
     }
@@ -1596,7 +1641,7 @@ struct StoryPresetDetailView: View {
             border: appearance.sealAccent.opacity(0.28),
             cornerRadius: 14
         ))
-        .disabled(isDeletingPreset || savingEntryIndex != nil)
+        .disabled(isDeletingPreset || toggleTask != nil)
         .accessibilityIdentifier("story.preset.detail.delete")
     }
 
@@ -2059,7 +2104,7 @@ private struct StoryPresetDiagnosticsCard: View {
     }
 
     var body: some View {
-        let input = Input(entries: version.entries, rules: version.regexRules,
+        let input = Input(entries: version.entries, rules: version.activePresetRegexRules,
                           render: blockRenderEnabled, interactive: interactiveBridgeEnabled)
         Group {
             // Keep the measured header in the scroll view while rechecking.

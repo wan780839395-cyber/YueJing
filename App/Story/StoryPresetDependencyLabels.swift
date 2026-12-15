@@ -59,6 +59,7 @@ extension StoryPresetDependencyReport.Gate {
     var title: String {
         switch self {
         case .disabled: "已停用"
+        case .presetRegexNotAllowed: "未授权本预设正则"
         case .manualOnly: "仅手动"
         case .autoOff: "自动触发已关"
         case .masterOff: "循环任务总开关已关"

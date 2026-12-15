@@ -31,9 +31,11 @@ class WorkshopUI(unittest.TestCase):
             self.assertNotIn(forbidden, loading)
 
     def test_diagnostics_do_not_compile_regexes_in_the_view_body(self):
-        root = source("PresetWorkshopView").split("private struct StoryPresetDiagnosticsCard:", 1)[1]
+        inspector, root = source("PresetWorkshopView").split("private struct StoryPresetDiagnosticsCard:", 1)
+        # Denial stops processing, but all rule switches remain inspectable.
+        self.assertIn("StoryPresetRegexInspector(rules: version.regexRules", inspector)
         self.assertIn(".task(id: input)", root)
-        self.assertIn("rules: version.regexRules", root)
+        self.assertIn("rules: version.activePresetRegexRules", root)
         self.assertIn("entries: version.entries", root)
         self.assertEqual(root.count("StoryPresetDiagnostics.diagnose("), 1)
         self.assertLess(root.index("private nonisolated static func analyze"), root.index("StoryPresetDiagnostics.diagnose("))

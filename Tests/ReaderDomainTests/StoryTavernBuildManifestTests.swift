@@ -392,6 +392,104 @@ struct StoryTavernBuildManifestTests {
         }
     }
 
+    @Test func floorDependenciesInstallFromRepositoryAndZipWithoutReplacingOnEscape() async throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let archive = work.appendingPathComponent("fixture.zip")
+        let page = "build/chunks/panel.js"
+        var source = package
+        source[page] = #"""
+        import{appendFileContent as add}from"../../../../../chats.js";
+        import{setFloatingPrompt as note}from"../../../../../authors-note.js";
+        import{local}from"../chats.js";
+        export async function preview(row) {note();return add(row,local);}
+        """#
+        source["build/chats.js"] = "export const local='owned';"
+        let files = source
+        let sha = String(repeating: "cb", count: 20)
+        let base = "https://raw.githubusercontent.com/example/Firefly/\(sha)/"
+        let plans = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: "https://github.com/example/Firefly") { url in
+            if url.absoluteString == "https://api.github.com/repos/example/Firefly/commits?per_page=1" {
+                return Data("[{\"sha\":\"\(sha)\"}]".utf8)
+            }
+            guard url.absoluteString.hasPrefix(base), let contents = files[String(url.absoluteString.dropFirst(base.count))]
+            else { throw URLError(.badURL) }
+            return Data(contents.utf8)
+        }
+        let plan = try #require(plans.first)
+        let remote = try #require(plan.bundle)
+        try writeZip(files, to: archive)
+        let zip = try await StoryTavernLocalPackage.inspect(archive)
+        let preview = try await zip.prepare(manifest: "demo/manifest.json")
+        let local = try #require(preview.result.bundle)
+        for bundle in [remote, local] {
+            let bytes = try #require(bundle.files[page])
+            let projected = String(decoding: bytes, as: UTF8.self)
+            #expect(projected.contains("window.__stChatsModule") && projected.contains("window.__stAuthorsNoteModule"))
+            #expect(bundle.files["build/chats.js"] == Data("export const local='owned';".utf8))
+            #expect(!projected.contains("../../../../../chats.js"))
+        }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let installed = try StoryDeclarativePluginStorage.install(plan.spec, bundle: remote, version: plan.version,
+            defaults: defaults, directory: work, bundleDirectory: work)
+        #expect(!installed.enabled)
+        source[page] = #"import "../../../other/chats.js?token=private";"#
+        let attempt = Source(source)
+        do {
+            _ = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: root) { try await attempt.read($0) }
+            Issue.record("A foreign module was treated as a host dependency")
+        } catch StoryTavernBuildManifest.Failure.outside {
+            let detail = StoryTavernBuildManifest.Failure.outside.localizedDescription
+            #expect(!detail.contains("private") && detail.contains("未替换"))
+        }
+        let requests = await attempt.requests
+        #expect(requests["outside"] == nil)
+        let damaged = work.appendingPathComponent("update.zip")
+        try writeZip(source, to: damaged)
+        let bad = try await StoryTavernLocalPackage.inspect(damaged)
+        do {
+            _ = try await bad.prepare(manifest: "demo/manifest.json")
+            Issue.record("An out-of-package reference was accepted")
+        } catch StoryTavernPackageError.outside {}
+        #expect(StoryPluginBundleStorage.load(forPluginID: installed.id, directory: work) == remote)
+    }
+
+    @Test func unavailableHostDiagnosticNamesOnlyAnUnambiguousPublicDependency() async throws {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let file = work.appendingPathComponent("host.zip")
+        var files = package
+        files["build/chunks/panel.js"] = #"import { read } from "../../../../../scrapers.js?sig=PRIVATE";"#
+        let remote = Source(files)
+        try writeZip(files, to: file)
+        let local = try await StoryTavernLocalPackage.inspect(file)
+        for useZip in [false, true] {
+            do {
+                if useZip { _ = try await local.prepare(manifest: "demo/manifest.json") }
+                else { _ = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: root) { try await remote.read($0) } }
+                Issue.record("An unavailable host module was treated as a local dependency")
+            } catch StoryTavernBuildManifest.Failure.unavailableHost(let name) {
+                #expect(name == "scrapers.js")
+                let message = StoryTavernBuildManifest.Failure.unavailableHost(name).localizedDescription
+                #expect(message.contains("scrapers.js") && !message.contains("PRIVATE") && !message.contains("../"))
+            }
+        }
+        let requests = await remote.requests
+        #expect(requests["outside"] == nil)
+        for path in ["../../../foreign/scrapers.js", "../../../../../PRIVATE.js", "../../../scrapers.js"] {
+            files["build/chunks/panel.js"] = "import '\(path)?sig=PRIVATE';"
+            let invalid = Source(files)
+            do {
+                _ = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: root) { try await invalid.read($0) }
+                Issue.record("An ambiguous import escaped the extension")
+            } catch StoryTavernBuildManifest.Failure.outside {}
+        }
+    }
+
     @Test func archivedBuildUsesTheSameGraphAndLeavesUnreferencedFilesOut() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
         defer { try? FileManager.default.removeItem(at: file) }
