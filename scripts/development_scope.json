@@ -28,6 +28,14 @@
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
+      "name": "testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "name": "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
     }
@@ -244,7 +252,7 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "ee2549bf435314be90deb4cbb047cd9ceae86d24925e2a93a9261d75a5577cdf",
+  "expanded_sha256": "f1887d8bb79742e1bcc0c12e9032af7523b9b5a5daed1f6403f6237f4316b49f",
   "schedule": {
     "history": [],
     "jobs": {
@@ -280,7 +288,9 @@
         27,
         28,
         29,
-        30
+        30,
+        31,
+        32
       ]
     }
   }
