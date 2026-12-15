@@ -307,7 +307,8 @@ struct StoryTavernBuildManifestTests {
         #expect(rendered.contains("./absent.png") && bundle.missingAssetCount == 1)
         #expect(rendered.contains(#"from "../lib/eventemitter.js""#))
         #expect(rendered.components(separatedBy: "window.__stScriptModule").count == 3)
-        #expect(rendered.contains("Promise.resolve(window.__stScriptModule)"))
+        let digest = StoryPluginBundleStorage.pluginDigest(for: bundle.pluginID)
+        #expect(rendered.contains("Promise.resolve(window.__yjModuleFor(window.__stScriptModule,'\(digest)'))"))
         #expect(bundle.files["dist/preview.html"] == Data(preview.utf8))
         #expect(result.spec.scriptSource == script && bundle.originalManifest == Data(manifest.utf8))
         let requests = await source.requests

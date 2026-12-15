@@ -874,16 +874,179 @@ struct StoryTavernBrowserTests {
             let store = StoryPluginWebStorageStore(directory: directory)
             var page = StoryPluginWebStorageStore.Page()
             page.load(from: store)
-            let saved = page.saveSettings(Data(payload.utf8), to: store)
+            let values = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+            let saved = StoryTaskJSWebViewRepresentable.Coordinator.persistExtensionSettingsFromJS(
+                values, page: &page, to: store
+            )
             try #require(saved)
         }
         #expect(paths.isEmpty)
         var reopened = StoryPluginWebStorageStore.Page()
         reopened.load(from: StoryPluginWebStorageStore(directory: directory))
-        let restored = try JSONSerialization.jsonObject(with: reopened.settings)
-        let seed = StoryTavernBrowserRuntime.payload(restored)
+        let seed = StoryTaskJSWebViewRepresentable.Coordinator.serializePersistedExtensionSettingsForJS(reopened.settings)
         let next = try await exercise("window.__testPreferences=" + seed + ";" + Self.restoredForms, includeDOM: true)
         #expect(next.isEmpty)
+    }
+
+    // Use the real task document, message handler and close action. The
+    // toolbar can dismiss while a second save is waiting for the first reply.
+    @Test func webKitManualSettingsCloseWaitsForBothSaveReceipts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = StoryPluginWebStorageStore(directory: directory)
+        let initial = Data(#"{"orchard":{"a":1,"b":1},"neighbour":{"visible":true}}"#.utf8)
+        try #require(store.saveExtensionSettingsJSONData(initial))
+        let script = #"""
+        <<taskjs>>
+        import {getContext as context} from '/scripts/extensions.js';
+        const settings=context().extensionSettings;
+        const loaded=settings.orchard.a===1 && settings.orchard.b===1;
+        const partial=fetch('/api/settings/save',{method:'POST',
+          body:JSON.stringify({extension_settings:{orchard:{a:2}}})});
+        settings.orchard.b=3;
+        const full=context().saveSettings();
+        window.webkit.messageHandlers.dismissPanel.postMessage('closing');
+        const response=await partial,receipt=await full;
+        const ok=loaded && response.status===200 && (await response.json()).saved && receipt.saved &&
+          settings.orchard.a===2 && settings.orchard.b===3;
+        window.webkit.messageHandlers.testReceipt.postMessage(ok?'ok':'unexpected save result');
+        <</taskjs>>
+        """#
+        let task = StoryPresetScheduledTask(
+            id: "synthetic-close", name: "Orchard", commands: script, interval: 1, floorType: "all",
+            triggerTiming: "manual", disabled: false, buttonActivated: false, autoEnabled: false,
+            extractRegex: "", scaffold: []
+        )
+        let presetJSON = #"{"name":"Brook","prompts":[{"identifier":"chatHistory","marker":true}]}"#
+        var preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "Brook")
+        preset.scheduledTasks = [task]
+        let closed = XCTestExpectation(description: "Task panel finished its saves before dismissal")
+        var atClose: Data?
+        let panel = StoryTaskJSWebViewRepresentable(
+            sessionID: UUID(), task: task, version: preset, variables: [:], service: nil,
+            onNotice: { _ in }, onRunningChanged: { _ in }, onVersionUpdated: { _ in }, onVariablesUpdated: { _ in },
+            onClose: {
+                atClose = store.loadExtensionSettingsJSONData()
+                closed.fulfill()
+            }
+        )
+        let coordinator = StoryTaskJSWebViewRepresentable.Coordinator(parent: panel, preferenceStore: store)
+        let dismiss = Probe(), done = Probe()
+        dismiss.onReceipt = { coordinator.requestClose() }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let controller = config.userContentController
+        controller.add(coordinator, name: "xbTaskBridge")
+        controller.add(dismiss, name: "dismissPanel")
+        controller.add(done, name: "testReceipt")
+        let web = WKWebView(frame: window.bounds, configuration: config)
+        window.rootViewController = host
+        window.isHidden = false
+        host.view.addSubview(web)
+        coordinator.webView = web
+        web.navigationDelegate = coordinator
+        defer {
+            StoryTaskJSWebViewRepresentable.dismantleUIView(web, coordinator: coordinator)
+            controller.removeScriptMessageHandler(forName: "dismissPanel")
+            controller.removeScriptMessageHandler(forName: "testReceipt")
+            web.removeFromSuperview()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        coordinator.loadScriptHTML(into: web)
+        let result = await XCTWaiter.fulfillment(of: [dismiss.finished, done.finished, closed], timeout: 60)
+        try #require(result == .completed)
+        #expect(dismiss.status == "closing")
+        #expect(done.status == "ok")
+        let reopened = StoryPluginWebStorageStore(directory: directory).loadExtensionSettingsJSONData()
+        #expect(atClose == reopened)
+        let data = try #require(JSONSerialization.jsonObject(with: reopened) as? [String: Any])
+        #expect(data["orchard"] as? [String: Int] == ["a": 2, "b": 3])
+        #expect(data["neighbour"] as? [String: Bool] == ["visible": true])
+    }
+
+    // Saving one panel must not discard another panel's options with the
+    // same property names, or promote the preview's context into preferences.
+    @Test func sharedPluginPreferencesKeepTheirOwnersOnReopenAndRejectConflictingSaves() throws {
+        typealias Coordinator = StoryTaskJSWebViewRepresentable.Coordinator
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = StoryPluginWebStorageStore(directory: directory)
+        var first = StoryPluginWebStorageStore.Page()
+        first.load(from: store)
+        let data: [String: Any] = [
+            "LittleWhiteBox": ["profiles": ["lake"], "scheduledTasks": ["book"], "presetTasks": ["page"], "tasksEnabled": false],
+            "xiaobai_ext": ["profiles": ["ink"], "scheduledTasks": ["page"], "presetTasks": ["page"], "tasksEnabled": true],
+            "connectionManager": ["scheduledTasks": ["dawn"], "presetTasks": ["shore"], "enabled": false, "profiles": ["page"]],
+            "orchard": ["night": true, "tone": 1, "token": "omit"], "variables": ["global": ["test": "page"], "mode": "normal"],
+            "preset_allowed_regex": ["page"], "regexBinding_scriptId": "page", "apiKey": "omit"
+        ]
+        let saved = Coordinator.persistExtensionSettingsFromJS(data, page: &first, to: store)
+        try #require(saved)
+        var second = StoryPluginWebStorageStore.Page()
+        second.load(from: StoryPluginWebStorageStore(directory: directory))
+        let json = Coordinator.serializePersistedExtensionSettingsForJS(second.settings)
+        let values = StoryTavernHostData.object(json)
+        let box = try #require(values["LittleWhiteBox"] as? [String: [String]])
+        #expect(box == ["profiles": ["lake"], "scheduledTasks": ["book"]])
+        let sibling = try #require(values["xiaobai_ext"] as? [String: [String]])
+        #expect(sibling == ["profiles": ["ink"]])
+        let manager = try #require(values["connectionManager"] as? [String: Any])
+        #expect(manager["scheduledTasks"] as? [String] == ["dawn"])
+        #expect(manager["presetTasks"] as? [String] == ["shore"])
+        #expect(manager["enabled"] as? Bool == false)
+        #expect(values["variables"] as? [String: String] == ["mode": "normal"])
+        let disk = String(decoding: second.settings, as: UTF8.self)
+        #expect(disk.contains("page") == false)
+        #expect(disk.contains("omit") == false)
+        #expect(disk.contains("tasksEnabled") == false)
+        let rewind = Coordinator.serializePersistedExtensionSettingsForJS(second.settings, rewindSessionID: UUID())
+        let flags = StoryTavernHostData.object(rewind)
+        #expect(flags["orchard"] as? [String: Bool] == ["night": true])
+        // A partial POST must keep siblings, including changes staged only
+        // for the current preview. Abandoning the preview leaves disk intact.
+        let patch: [String: Any] = ["patch": true, "data": ["orchard": ["tone": 2]]]
+        let a = try #require(Coordinator.extensionSettingsRequest(patch, page: first))
+        let preview = try #require(Coordinator.extensionSettingsRequest(
+            ["patch": true, "data": ["orchard": ["night": false]]], page: first, staged: a
+        ))
+        let pending = try #require(preview["orchard"] as? [String: Any])
+        #expect(pending["night"] as? Bool == false)
+        #expect(pending["tone"] as? Int == 2)
+        #expect(first.isCurrent(in: store))
+        let changedElsewhere: [String: Any] = ["patch": true, "data": ["orchard": ["tone": 3, "night": false]]]
+        let b = try #require(Coordinator.extensionSettingsRequest(changedElsewhere, page: second))
+        let changed = Coordinator.persistExtensionSettingsFromJS(a, page: &first, to: store)
+        let conflict = Coordinator.persistExtensionSettingsFromJS(b, page: &second, to: store)
+        #expect(changed)
+        #expect(conflict == false)
+        #expect(second.isCurrent(in: store) == false)
+        second.load(from: store)
+        let fresh = StoryTavernHostData.object(Coordinator.serializePersistedExtensionSettingsForJS(second.settings))
+        #expect(fresh["LittleWhiteBox"] as? [String: [String]] == box)
+        let restored = try #require(fresh["orchard"] as? [String: Any])
+        #expect(restored["tone"] as? Int == 2)
+        #expect(restored["night"] as? Bool == true)
+    }
+
+    @Test func manualSaveKeepsSameNamedTasksAndRejectsReplacedIDs() {
+        func task(_ id: String, _ name: String, _ interval: Int) -> StoryPresetScheduledTask {
+            .init(id: id, name: name, commands: "<<taskjs>>", interval: interval, floorType: "all",
+                  triggerTiming: "manual", disabled: false, buttonActivated: false, autoEnabled: false,
+                  extractRegex: "", scaffold: [])
+        }
+        var tasks = [task("left", "灯", 1), task("right", "灯", 2), task("now", "书", 3), task("old", "纸", 4)]
+        StoryTaskJSWebViewRepresentable.Coordinator.mergeTaskSettings([
+            ["id": "right", "name": "灯", "interval": 5, "autoEnabled": true],
+            ["id": "replaced", "name": "书", "interval": 9],
+            ["scope": "character", "id": "now", "name": "书", "interval": 8],
+            ["name": "灯", "interval": 7], ["name": "纸", "interval": 6]
+        ], into: &tasks)
+        #expect(tasks.map(\.interval) == [1, 5, 3, 6])
+        #expect(tasks.contains(where: \.autoEnabled) == false)
     }
 
     // Read actual DOM receipts, including a rejected number and a replaced text control.
@@ -947,6 +1110,38 @@ struct StoryTavernBrowserTests {
 
     @Test func webKitPluginSettingsRespectLateMountsDeclarationsAndRefusedEdits() async throws {
         let paths = try await exercise(Self.declaredForms, includeDOM: true)
+        #expect(paths.isEmpty)
+    }
+
+    // Returning to a cached page should restore a working helper. Re-running
+    // it or leaving for good must retire callbacks held by the previous frame.
+    @Test func webKitHelperFrameSurvivesCacheAndRetiresWithItsDocument() async throws {
+        let paths = try await exercise(Self.cachedHelper, includeDOM: true)
+        #expect(paths.isEmpty)
+    }
+
+    // A plugin can repurpose the same input without replacing it. Never attach
+    // a draft to a control that has left the public form and later returned.
+    @Test func webKitPluginFormRetiresEditsWhenAFieldBecomesPrivate() async throws {
+        let paths = try await exercise(Self.changingPrivacy, includeDOM: true) { web in
+            let before = try await self.readPluginForm(web, edit: nil)
+            let row = try #require(before.rows.first { $0.title == "附言" })
+            let drafts = StoryPluginFormDrafts()
+            let field = StoryPluginFormDrafts.Field(document: "panel", row: row)
+            drafts.text[field] = "未确认"
+            try await self.requireInlineJS(web, "document.getElementById('memo').type='password'; true")
+            let hidden = try await self.readPluginForm(web, edit: nil)
+            #expect(hidden.rows.allSatisfy { $0.id != row.id })
+            try await self.requireInlineJS(web, "document.getElementById('memo').type='text'; true")
+            let edit = StoryPluginControl.Edit(id: row.id, revision: row.revision, values: ["未确认"])
+            let reply = try await self.readPluginForm(web, edit: edit)
+            #expect(reply.result == "stale")
+            drafts.acknowledge(field, edit: edit, readback: reply)
+            let restored = try #require(reply.rows.first { $0.title == "附言" })
+            #expect(restored.value == row.value)
+            #expect(drafts.text[field] == "未确认")
+            #expect(drafts.text[.init(document: "panel", row: restored)] == nil)
+        }
         #expect(paths.isEmpty)
     }
 
@@ -1242,6 +1437,7 @@ struct StoryTavernBrowserTests {
     /// The old classic-library fixture uses its own fixed, non-digest URL.
     @MainActor
     private final class Probe: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
+        var onReceipt: (() -> Void)?
         let finished = XCTestExpectation(description: "Tavern runtime completed its synthetic work")
         private(set) var status: String?
         private(set) var paths: [String] = []
@@ -1254,6 +1450,7 @@ struct StoryTavernBrowserTests {
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame, status == nil else { return }
             status = message.body as? String ?? "invalid receipt"
+            onReceipt?()
             finished.fulfill()
         }
 
@@ -1613,6 +1810,14 @@ struct StoryTavernBrowserTests {
             "/sample/dist/shared/lazy.js": #"""
                 import{appendFileContent as addText}from"../../../../../chats.js";
                 import{setFloatingPrompt as setNote}from"../../../../../authors-note.js";
+                import{eventSource as bus,event_types as types}from"../../../../../script.js";
+                import{getContext as live}from"../../../../../scripts/extensions.js";
+                import context from "/scripts/st-context.js";
+                import {default as anotherContext} from "/scripts/st-context.js";
+            bus.on(types.EXTENSION_SETTINGS_LOADED,()=>{
+              window.panelReady++;
+              window.sharedBus=live().eventSource===bus && context().eventSource===bus && context===anotherContext && bus!==window.eventSource;
+            });
             export function start() {
                     setNote();
               const floor=JSON.parse(JSON.stringify(SillyTavern.getContext().chat[0]));
@@ -1651,12 +1856,16 @@ struct StoryTavernBrowserTests {
         ]
         let scenario = """
         window.started=0;
+        window.panelReady=0;
+        events.__yjBusMode='resident';
         context.chat=\(projection);
         const source=\(StoryTavernBrowserRuntime.payload(item));
         const host=install({automatic:false},[],[source]);
         step='load mounted entry and relative re-export';
         try {
           await host.boot(); await host.boot();
+          await host.announceSettings();
+          check(window.panelReady===1 && window.sharedBus,'one settings notification on the shared mounted event source');
           check(window.started===1 && receipts.filter(m=>m.event==='extension_activate').length===1,
             'single named activation from mounted package');
           check(window.entryURL===source.bundleRoot+'dist/shared/lazy.js','re-export target keeps its own package URL');
@@ -1998,6 +2207,104 @@ struct StoryTavernBrowserTests {
     root.appendChild(document.createElement('section'));
     await new Promise(resolve=>setTimeout(resolve,100));
     check(count===receipts.length && calls===0,'no idle observation after leaving');
+    """#
+
+    private static let cachedHelper = #"""
+    step='mount helper';
+    await window.__yjHostDOMReady;
+    events.__yjBusMode='resident';
+    const runtime=install({automatic:false},[],[]);
+    await runtime.boot();
+    window.hits=0;
+    const src="const own=window.frameElement; eventOn('action',()=>parent.hits++);parent.previous=eventOn;";
+    const item={id:'installed',scope:'preset',commands:src,helper:{id:'frameunit'}};
+    const emit=()=>events.emit('action');
+    const hide=(target,persisted)=>{
+      const event=new Event('pagehide');
+      Object.defineProperty(event,'persisted',{value:persisted});
+      target.dispatchEvent(event);
+    };
+    const child=()=>document.querySelector('iframe[name="script-frameunit"]');
+    await runtime.execute(item,src);
+    const original=child(),register=window.previous;
+    await emit();
+    check(original && window.hits===1,'first invocation');
+    step='cache then restore';
+    hide(original.contentWindow,true);
+    hide(window,true);
+    await emit();
+    check(child()===original && window.hits===2,'cache keeps the same active frame');
+    step='run again then dispose';
+    await runtime.execute(item,src);
+    register('action',()=>window.hits++);
+    await emit();
+    check(!original.isConnected && child() && window.hits===3,'only the replacement responds');
+    hide(window,false);
+    window.previous('action',()=>window.hits++);
+    await emit();
+    check(!child() && window.hits===3,'retired frames cannot register again');
+    """#
+
+    private static let changingPrivacy = #"""
+    step='mount public controls';
+    await window.__yjHostDOMReady;
+    const root=document.createElement('section');
+    window.mountPublic=()=>{
+      root.id='orchard-47';
+      root.innerHTML='<label>附言<input id="memo" value="morning"></label><label>旁注<input></label>'+
+        '<label>章节<select><optgroup label="季节"><option>春</option><option>夏</option></optgroup></select></label>';
+      document.getElementById('extensions_settings2').appendChild(root);
+    };
+    const runtime=install({automatic:false,flushSettingsStorage:()=>{}},[],[{id:'orchard-47',source:[
+      'if(window!==self || window!==top || window!==document.defaultView) throw Error("not the panel document");',
+      'window.SillyTavern.showPanel=window.mountPublic;',
+      'window.SillyTavern.showPanel();'
+    ].join('\n')}]);
+    await runtime.boot();await window.__yjFlushDocumentReady();
+    check(window.SillyTavern.showPanel===window.mountPublic,'a standalone extension can publish its panel helper');
+    const query=async edit=>JSON.parse(await window.__yjPluginForm(JSON.stringify({plugin:'orchard-47',edit})));
+    const input=root.querySelector('#memo'), initial=await query(), other=initial.rows[1];
+    check(initial.rows.length===3 && other.title==='旁注','start with public fields');
+    let edits=0;
+    root.addEventListener('input',()=>edits++);
+    const update=async change=>{
+      const notices=()=>receipts.filter(m=>m.type==='pluginSettingsChanged').length;
+      const before=notices(),start=performance.now();
+      change();
+      while(notices()===before && performance.now()-start<1500)await new Promise(resolve=>setTimeout(resolve,20));
+      check(notices()>before,step+' notifies without a click or manual refresh');
+      return query();
+    };
+    for(const [node,key,value] of [
+      [input.parentElement,'inert',''],[root,'data-sensitive',''],[input,'data-private',''],
+      [input.parentElement,'data-native-settings','off'],[input.parentElement,'contenteditable',''],
+      [input,'type','password'],[input,'autocomplete','current-password']
+    ]) {
+      step='observe '+key;
+      const original=(await query()).rows[0];
+      const off=await update(()=>node.setAttribute(key,value));
+      check(!off.rows.some(row=>row.id===original.id) && !JSON.stringify(off).includes('morning'),'remove '+key);
+      const on=await update(()=>node.removeAttribute(key));
+      const late=await query({id:original.id,revision:original.revision,values:['outdated']});
+      check(on.rows[0]?.values[0]==='morning' && late.result==='stale' && edits===0,'reject recovered '+key);
+    }
+    const select=root.querySelector('optgroup');
+    const restricted=await update(()=>select.setAttribute('data-private',''));
+    check(restricted.rows.length===2 && !JSON.stringify(restricted).includes('夏'),'protect grouped choices');
+    const fresh=await update(()=>select.removeAttribute('data-private'));
+    const memo=fresh.rows[0];
+    input.type='password';input.type='text';
+    const late=await query({id:memo.id,revision:memo.revision,values:['stale']});
+    check(late.result==='stale' && late.rows[0].values[0]==='morning' && edits===0,'rapid transition before refresh');
+    input.type='text';root.id='orchard-47';
+    const same=await query();
+    check(same.rows[0].id===late.rows[0].id && same.rows[0].revision===late.rows[0].revision,'unchanged rendering keeps drafts');
+    const kept=await query({id:fresh.rows[1].id,revision:fresh.rows[1].revision,values:['current']});
+    check(kept.result==='applied' && edits===1,'fresh neighbouring field stays usable');
+    root.dataset.pluginId='elsewhere';delete root.dataset.pluginId;
+    const previous=same.rows[0];
+    const moved=await query({id:previous.id,revision:previous.revision,values:['outdated']});
+    check(moved.result==='stale' && edits===1 && input.value==='morning','a change of panel owner retires previous edits');
     """#
 
     private static let tabbedForms = #"""

@@ -191,7 +191,7 @@ def main():
     if preferences != {"sparrow": {"enabled": False, "mode": "loud"}}:
         raise SystemExit("The original panel did not save its last selection.")
     print("pluginForms · ok")
-    for scenario in ("restoredForms", "declaredForms", "interleavedForms", "tabbedForms"):
+    for scenario in ("restoredForms", "declaredForms", "interleavedForms", "tabbedForms", "changingPrivacy", "cachedHelper"):
         receipt = run(executable, page(scenario, preferences if scenario == "restoredForms" else None))
         print(f"{scenario} · {receipt}")
         if receipt != "ok":
@@ -206,7 +206,7 @@ def main():
     print("settingsFixture reopened · ok")
     if args.helper_root:
         measure_panel(executable, args.helper_root)
-    print("OFFLINE_PLUGIN_SETTINGS scenarios=7 synthetic=1 native=0 network=0")
+    print("OFFLINE_PLUGIN_SETTINGS scenarios=9 synthetic=1 native=0 network=0")
 
 
 if __name__ == "__main__":

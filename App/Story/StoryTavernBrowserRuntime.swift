@@ -611,7 +611,8 @@ enum StoryTavernBrowserRuntime {
         let phase: StoryPluginExecutionEntry.Phase
         let label: String
         switch event {
-        case "app_initialized", "app_ready", "chat_changed", "preset_changed", "oai_preset_changed_after", "settings_updated",
+        case "extension_settings_loaded", "settings_loaded", "app_initialized", "app_ready", "chat_changed",
+             "preset_changed", "oai_preset_changed_after", "settings_updated",
              "extension_install", "extension_update", "extension_enable", "extension_activate":
             phase = .chatChanged
             label = event
@@ -736,18 +737,32 @@ enum StoryTavernBrowserRuntime {
       const bindingListeners=new Map(['this_chid','name1','name2','user_avatar','is_group_generating','online_status',
         'streamingProcessor','is_send_press','isChatSaving','shouldWIAddPrompt'].map(key=>[key,new Set()]));
       const refreshingBindings=new Set();
-      const taskBindingStops=new Map();
-      window.addEventListener?.('pagehide',event=>{
-        if (event?.persisted) return;
-        for (const listeners of bindingListeners.values()) listeners.clear();
-        for(const stops of taskBindingStops.values())for(const stop of stops)stop();
-        taskBindingStops.clear();
-      },{once:true});
-      function watchHostValue(key,read) {
+      const scriptBindings=new Map(), moduleBindings=new Map();
+      function beginBindings(key) {
+        scriptBindings.get(key)?.close();
+        const stops=new Set();
+        const bindings={
+          active:()=>scriptBindings.get(key)===bindings,
+          stops,
+          close() {
+            if(!bindings.active())return;
+            scriptBindings.delete(key);
+            for(const stop of stops)stop();
+            stops.clear();
+          }
+        };
+        scriptBindings.set(key,bindings);
+        return bindings;
+      }
+      function watchHostValue(key,read,digest) {
         const listeners=bindingListeners.get(key);
         if (!listeners || typeof read!=='function') return;
+        const bindings=moduleBindings.get(digest);
+        if(bindings && !bindings.active())return;
         listeners.add(read);
-        return ()=>listeners.delete(read);
+        const stop=()=>listeners.delete(read);
+        bindings?.stops.add(stop);
+        return stop;
       }
       window.__yjWatchHostValue=watchHostValue;
       function refreshHostBindings(...keys) {
@@ -839,6 +854,15 @@ enum StoryTavernBrowserRuntime {
       powerUser.persona_descriptions=Object.create(null);
       powerUser.persona_description=config.catalog?.personaDescription ?? powerUser.persona_description ?? '';
       const settings=ctx.extensionSettings || {};
+      // Both page types project the same live tasks. Keep preferences stored
+      // alongside them, and never persist task bodies or native profiles.
+      if(config.hostPreferences) {
+        const {presetName,tasksEnabled,profiles}=config.hostPreferences;
+        const presetTasks={[presetName]:tasks};
+        settings.LittleWhiteBox={...settings.LittleWhiteBox,tasksEnabled,presetTasks};
+        settings.xiaobai_ext={...settings.xiaobai_ext,tasksEnabled,presetTasks,scheduledTasks:tasks};
+        settings.connectionManager={enabled:true,...settings.connectionManager,profiles};
+      }
       // Connection settings are native-only. Local extension preferences
       // cannot spoof a server, import credentials, or enable modules.
       Object.defineProperties(settings,{
@@ -958,8 +982,11 @@ enum StoryTavernBrowserRuntime {
             } catch (_) { report('messageState','message'); }
           }
         }
-        while (queuedChatSave || metadataWrite || pendingMessages.size || presetWrite) {
-          const writes=[...pendingMessages.values()].map(write=>write.done);
+        while (queuedChatSave || metadataWrite || pendingMessages.size || presetWrite || preferenceWrites.size || savePending) {
+          const writes=[...pendingMessages.values()].map(write=>write.done).concat([...preferenceWrites]);
+          // A debounced save posts on the next microtask. Only the native
+          // receipt belongs to this drain, not arbitrary extension callbacks.
+          if(savePending)writes.push(Promise.resolve());
           if(presetWrite)writes.push(presetWrite);
           if (metadataWrite) writes.push(metadataWrite);
           if (queuedChatSave) writes.push(queuedChatSave.done);
@@ -1740,43 +1767,55 @@ enum StoryTavernBrowserRuntime {
       function helperEvents(active,receiver=()=>events) {
         const scoped=typeof active==='function', owned=new Map();
         const enabled=()=>!scoped || active();
-        const unsubscribe=(name,fn)=>{
+        const unsubscribe=(name,fn,firstOnly=false)=>{
           if(nativeEventHost)name=canonicalEventName(name);
           const group=owned.get(name);
-          if(group)for(const [callback,record] of [...group])if(!fn || callback===fn)record.stop();
-          if(!scoped && (!group || fn && !group.has(fn)))events.off?.(name,fn);
+          if(group)for(const record of group)if(fn==null || record.fn===fn) {
+            record.stop();
+            if(firstOnly)return;
+          }
+          // A page helper can also be given a concrete eventSource callback.
+          // Clearing its own group must never clear the whole shared bus.
+          if(!scoped && typeof fn==='function') {
+            if(firstOnly)events.removeListener?.(name,fn);
+            else events.off?.(name,fn);
+          }
         };
         function subscribe(name,fn,method) {
           function empty(){}
           empty.stop=empty.unsubscribe=empty;
           if(nativeEventHost)name=canonicalEventName(name);
           if(!enabled() || typeof fn!=='function' || !name)return empty;
-          if(!owned.has(name))owned.set(name,new Map());
+          if(!owned.has(name))owned.set(name,new Set());
           const group=owned.get(name);
-          const existing=group.get(fn);
+          // A once subscription and a persistent one may legitimately use
+          // the same function. Moving a listener shouldn't add a third one.
+          const once=method==='once',moving=method==='makeFirst' || method==='makeLast';
+          let existing;
+          for(const row of group)if(row.fn===fn && (moving || row.once===once)) {existing=row;break;}
           if(existing && existing.unsubscribe?.active!==false) {
-            if(method==='makeFirst' || method==='makeLast') {
+            if(moving) {
               const result=events[method]?.(name,existing.wrapped);
               if(typeof result==='function')existing.unsubscribe=result;
             }
             return existing.stop;
           }
-          const record={};
+          if(existing)group.delete(existing);
+          const record={fn,once};
           function stop() {
-            if(group.get(fn)!==record)return;
-            group.delete(fn);
+            if(!group.delete(record))return;
             if(!group.size && owned.get(name)===group)owned.delete(name);
             if(record.unsubscribe)record.unsubscribe();
             else events.off?.(name,record.wrapped);
           }
           record.stop=stop.stop=stop.unsubscribe=stop;
-          record.wrapped=scoped || method==='once'?function(...args) {
-            if(!enabled() || (method==='once' && group.get(fn)!==record))return;
-            if(method==='once')stop();
+          record.wrapped=scoped || once?function(...args) {
+            if(!enabled() || (once && !group.has(record)))return;
+            if(once)stop();
             return fn.apply(receiver(),args);
           }:fn;
           if(record.wrapped!==fn)record.wrapped.listener=fn;
-          group.set(fn,record);
+          group.add(record);
           const register=events[method] || events.on;
           const result=register.call(events,name,record.wrapped);
           if(typeof result==='function')record.unsubscribe=result;
@@ -1793,24 +1832,53 @@ enum StoryTavernBrowserRuntime {
             if(typeof events.emitAndWait==='function')events.emitAndWait(...args);
             else void Promise.resolve(events.emit(...args)).catch(()=>report('event','host'));
           },
-          eventOff:unsubscribe,eventRemoveListener:(name,fn)=>{if(typeof fn==='function')unsubscribe(name,fn);},
+          eventOff:(name,fn)=>unsubscribe(name,fn),
+          eventRemoveListener:(name,fn)=>{if(typeof fn==='function')unsubscribe(name,fn,true);},
           eventClearEvent:name=>unsubscribe(name),
           eventClearListener:fn=>{
             if(typeof fn!=='function')return;
-            for(const group of owned.values())group.get(fn)?.stop();
+            for(const group of owned.values())for(const row of group)if(row.fn===fn)row.stop();
           },
           eventClearAll:()=>{
-            for(const group of [...owned.values()])for(const {stop} of [...group.values()])stop();
+            for(const group of owned.values())for(const row of group)row.stop();
           }
         };
       }
       const eventAPI=helperEvents();
+      function scriptEvents(active) {
+        const listeners=helperEvents(active,()=>source);
+        const source={...events,on:listeners.eventOn,once:listeners.eventOnce,
+          off:listeners.eventOff,removeListener:listeners.eventRemoveListener,
+          makeFirst:listeners.eventMakeFirst,makeLast:listeners.eventMakeLast,
+          emit:listeners.eventEmit,emitAndWait:listeners.eventEmitAndWait};
+        return {listeners,source};
+      }
+      // Every module under one mount sees the same event source. Keep the
+      // rest of the host exports live, and never infer ownership from timing.
+      window.__yjModuleFor=(shared,digest)=>{
+        const bindings=moduleBindings.get(digest);
+        if(!bindings)return shared;
+        if(!bindings.modules) {
+          const {listeners,source}=scriptEvents(bindings.active);
+          bindings.stops.add(listeners.eventClearAll);
+          bindings.context=()=>({...baseContext(),eventSource:source});
+          bindings.source=source;
+          bindings.modules=new Map();
+        }
+        if(!bindings.modules.has(shared)) {
+          const module=Object.defineProperties({},Object.getOwnPropertyDescriptors(shared));
+          if(shared===window.__stScriptModule)module.eventSource=bindings.source;
+          if(shared===window.__stContextModule)module.default=bindings.context;
+          module.getContext=bindings.context;
+          bindings.modules.set(shared,module);
+        }
+        return bindings.modules.get(shared);
+      };
       Object.assign(helper,eventAPI);
       Object.assign(window,eventAPI,{tavern_events:types,iframe_events:types,eventSource:events,event_types:types});
       const refs = tasks.map(task=>({task,scope:task.scope || 'preset'}));
       const settingsPanel=extensionForms(items,aliases,post);
       contextExtras.registerExtensionSettings=settingsPanel.register;
-      window.addEventListener?.('pagehide',settingsPanel.stop);
       // Caller-supplied generation IDs are lookup aliases only. Native model
       // approvals always use the actual owner ID and scope on the task.
       const taskOutputs=new Map();
@@ -1822,7 +1890,6 @@ enum StoryTavernBrowserRuntime {
         outputChat=String(chat ?? '');
         taskOutputs.clear();
       }
-      window.addEventListener?.('pagehide',()=>resetTaskOutputs(null),{once:true});
       function outputFor(key,owner) {
         const alias=outputAlias(key);
         const mine=owner?.id?taskOutputs.get(taskKey(owner)):null;
@@ -2762,6 +2829,16 @@ enum StoryTavernBrowserRuntime {
         }
       }
       const frames=new Map();
+      // A cached document resumes with the same controls and bindings. A
+      // real teardown must also retire frames that never got their own event.
+      window.addEventListener?.('pagehide',event=>{
+        if(event?.persisted)return;
+        settingsPanel.stop();
+        resetTaskOutputs(null);
+        for(const frame of frames.values())frame.close();
+        for(const bindings of scriptBindings.values())bindings.close();
+        for(const listeners of bindingListeners.values())listeners.clear();
+      });
       function helperFrame(item,src) {
         if (!item.helper || !/\bframeElement\b|\bDecompressionStream\b|\bparent\.document\b/.test(src)) return null;
         const id=String(item.helper.id || item.id),key=contextKey(item.scope,id);
@@ -2809,7 +2886,7 @@ enum StoryTavernBrowserRuntime {
           }
           const row={realm,build,close,stops,resize,active:()=>!closed && element.isConnected!==false && frames.get(key)===row};
           frames.set(key,row);
-          realm.addEventListener?.('pagehide',close,{once:true});
+          realm.addEventListener?.('pagehide',event=>{if(!event?.persisted)close();});
           return row;
         } catch (_) {close();if (!/\bDecompressionStream\b/.test(src)) report('iframe',id);return null;}
       }
@@ -2881,7 +2958,6 @@ enum StoryTavernBrowserRuntime {
       }
       function installFrame(frame,scoped,args) {
         const target=frame.realm;
-        frame.stops.add(scoped.eventClearAll);
         const exported={...scoped,...args};
         for(const key of ['window','globalThis','parent']) delete exported[key];
         for(const [key,value] of Object.entries(exported)) {
@@ -3006,12 +3082,11 @@ enum StoryTavernBrowserRuntime {
             return taskGeneration({type:'generateRaw',taskID:item.id,scope:item.scope,prompt:o.prompt || o.user_input || o.quiet_prompt || '',
                          systemPrompt:o.system_prompt || o.systemPrompt || '',messages},item,o.id,frame?.active);
           };
-          let listenerActive=frame?.active || (()=>true);
-          const listeners=item.commands || item.helper?helperEvents(()=>listenerActive(),()=>source):null;
-          const source=listeners?{...events,on:listeners.eventOn,once:listeners.eventOnce,
-            off:listeners.eventOff,removeListener:listeners.eventRemoveListener,
-            makeFirst:listeners.eventMakeFirst,makeLast:listeners.eventMakeLast,
-            emit:listeners.eventEmit,emitAndWait:listeners.eventEmitAndWait}:events;
+          // Only another run of this task replaces its bindings. A loose
+          // extension with the same ID has a separate installation identity.
+          const bindings=frame || beginBindings(item.commands || item.helper?contextKey(item.scope,item.id):item);
+          const {listeners,source}=scriptEvents(bindings.active);
+          bindings.stops.add(listeners.eventClearAll);
           const scoped={...helper,...aliases,...listeners,triggerSlash:script,generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
           const ownSlash={executeSlashCommands:script,processCommands:message=>processCommands(message,script),
               executeSlashCommandsWithOptions:(s,options)=>frame && !frame.active()?
@@ -3024,22 +3099,14 @@ enum StoryTavernBrowserRuntime {
                       generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
           // Script callbacks keep their own helper across awaits. The shared window
           // never stores a mutable "currently running script" or an inferred owner.
+          if (!frame) {
+            args.__yjWatchHostValue=(name,read)=>{
+              if (!bindings.active()) return;
+              const stop=watchHostValue(name,read);
+              if (stop) bindings.stops.add(stop);
+            };
+          }
           if (item.commands || item.helper) {
-            // Scheduled scripts are compiled again for each run. Release the
-            // previous run's imported bindings without retiring other tasks
-            // or the persistent extension modules on this page.
-            if (!frame) {
-              const key=contextKey(item.scope,item.id), stops=new Set();
-              for (const stop of taskBindingStops.get(key) || []) stop();
-              taskBindingStops.set(key,stops);
-              listenerActive=()=>taskBindingStops.get(key)===stops;
-              stops.add(listeners.eventClearAll);
-              args.__yjWatchHostValue=(name,read)=>{
-                if (taskBindingStops.get(key)!==stops) return;
-                const stop=watchHostValue(name,read);
-                if (stop) stops.add(stop);
-              };
-            }
             if (item.commands || window.xiaobaixStreamingGeneration) {
               const localStatus=statusAPI(item);
               Object.defineProperty(args,'xiaobaixStreamingGeneration',{enumerable:true,get:()=>{
@@ -3057,6 +3124,8 @@ enum StoryTavernBrowserRuntime {
                   if (own(args,key)) return args[key];
                   const value=Reflect.get(target,key,target);
                   if(typeof value!=='function' || value.prototype)return value;
+                  const property=Object.getOwnPropertyDescriptor(target,key);
+                  if(property && !property.configurable && property.writable===false)return value;
                   if(!bindings.has(value))bindings.set(value,value.bind(target));
                   return bindings.get(value);
                 },
@@ -3070,13 +3139,13 @@ enum StoryTavernBrowserRuntime {
           }
           try {
             if (frame) installFrame(frame,scoped,args);
-            else if(item.commands || item.helper)installScopedImports(args,null);
+            else installScopedImports(args,null);
             const gzip=item.helper && /\bDecompressionStream\b/.test(src) && /\bgzip\b/.test(src);
             if (gzip) {
               try {await setupGzip(frame,item);}
               catch (_) {
                 if (!frame || frame.active()) report('gzip',item.id);
-                frame?.close();
+                bindings.close();
                 return;
               }
               if (!frame.active()) return;
@@ -3089,7 +3158,7 @@ enum StoryTavernBrowserRuntime {
             const body=iife?'return await eval('+JSON.stringify(src)+');':'return await (async function(){\n'+src+'\n}).call(window);';
             const fn=new Build(...Object.keys(args),body);
             return await fn(...Object.values(args));
-          } catch (error) {frame?.close();throw error;}
+          } catch (error) {bindings.close();throw error;}
         }
       }
 
@@ -4503,6 +4572,14 @@ enum StoryTavernBrowserRuntime {
             }
             return json({error:'invalid_tokenizer_input'},400);
           }
+          if(path==='/api/settings/save'){
+            if(readOnlyHistory)return json({error:'read_only'},403);
+            if(!dictionary(data?.extension_settings))return json({error:'missing_extension_settings'},400);
+            const patch=extensionPreferences(data.extension_settings);
+            if(!Object.keys(patch).length)return json({error:'no_extension_preferences'},422);
+            const receipt=await savePreferences(patch,init?.signal ?? input?.signal);
+            return json(receipt,receipt.saved?200:receipt.pending?202:409);
+          }
           if(path==='/api/settings/get'){
             if(config.manual || readOnlyHistory || !config.session || !checkpoint.revision || !hasBoundCharacterSelection())
               return json({error:'settings_unavailable'},403);
@@ -4631,6 +4708,17 @@ enum StoryTavernBrowserRuntime {
           if (/^\/api\/tokenizers\/(?:openai|gpt2)\/(?:encode|decode|count)$/.test(route)) {
             const model=new URL(local,'https://localhost/').searchParams.get('model') ?? undefined;
             return localRequest(route,input,init,model);
+          }
+          if(route==='/api/settings/save' && !extrasOnly) {
+            const signal=init?.signal ?? input?.signal;
+            if(!signal)return localRequest(route,input,init);
+            if(signal.aborted)return Promise.reject(abortError());
+            return new Promise((resolve,reject)=>{
+              const cancel=()=>reject(abortError());
+              signal.addEventListener('abort',cancel,{once:true});
+              // Once sent, the native receipt still owns the durable result.
+              localRequest(route,input,init).then(resolve,reject).finally(()=>signal.removeEventListener('abort',cancel));
+            });
           }
           if (['/api/worldinfo/list','/api/worldinfo/get','/api/worldinfo/edit','/api/worldinfo/delete','/api/chats/get','/api/chats/group/get',
                '/api/backends/chat-completions/status','/api/settings/get'].includes(route))
@@ -5047,16 +5135,103 @@ enum StoryTavernBrowserRuntime {
         window.saveSettingsDebounced ??= st.saveSettingsDebounced;
         window.chat_metadata ??= metadata;
         window.power_user ??= powerUser;
-        window.__yjExtensionPreferences=()=>{
-          const data={...settings,variables:{...settings.variables}};
-          delete data.preset_allowed_regex;
-          delete data.apiUrl;
-          delete data.apiKey;
-          delete data.variables.global;
-          if (!Object.keys(data.variables).length) delete data.variables;
-          return data;
-        };
+        window.__yjExtensionPreferences=()=>extensionPreferences(settings);
       }
+      function extensionPreferences(input) {
+        const data={...input,variables:{...input.variables}};
+        delete data.preset_allowed_regex;
+        delete data.regexBinding_scriptId;
+        delete data.apiUrl;
+        delete data.apiKey;
+        delete data.variables.global;
+        if (!Object.keys(data.variables).length) delete data.variables;
+        if(config.hostPreferences) {
+          for(const key of ['LittleWhiteBox','xiaobai_ext','connectionManager']) {
+            if(!dictionary(data[key]))continue;
+            const values={...data[key]};
+            if(key==='connectionManager')delete values.profiles;
+            else {
+              delete values.tasksEnabled;
+              delete values.presetTasks;
+              if(key==='xiaobai_ext')delete values.scheduledTasks;
+            }
+            data[key]=values;
+          }
+        }
+        return data;
+      }
+      const preferenceWrites=new Set(), waitingPreferences=new Set();
+      let lastPatch=null;
+      // Snapshot only paths in the POST. Arrays are one setting, just like
+      // native conflict detection. A neighbouring edit is independent.
+      function patchBase(current,patch) {
+        const base=Object.create(null);
+        for(const [key,value] of Object.entries(patch)) {
+          if(!usableKey(key))continue;
+          const old=current[key];
+          base[key]=dictionary(value) && dictionary(old)?patchBase(old,value):copy(old);
+        }
+        return base;
+      }
+      function acceptPatch(target,base,patch,paths) {
+        for(const [key,value] of Object.entries(patch)) {
+          if(!usableKey(key) || (dictionary(paths) && !own(paths,key)))continue;
+          const current=target[key], old=base[key];
+          if(dictionary(value) && dictionary(current) && (dictionary(old) || old===undefined))
+            acceptPatch(current,old || {},value,paths?.[key]);
+          else if(sameJSON(old,current))target[key]=copy(value);
+        }
+      }
+      let notifyingSettings=false;
+      function savePreferences(patch,signal) {
+        const failed={scope:'extension_settings',saved:false,pending:false};
+        if(readOnlyHistory)return Promise.resolve(failed);
+        const notify=!patch && !notifyingSettings;
+        const earlier=lastPatch;
+        const write=(async()=>{
+          try {
+            const data=patch || extensionPreferences(settings);
+            // A subsequent save may have been requested before an earlier
+            // POST came back. Carry its accepted values into the queued
+            // snapshot, but never include edits made after this request.
+            const snapshot=patch?patchBase(settings,patch):earlier?copy(data):data;
+            if(earlier) {
+              const request={snapshot,patch};
+              waitingPreferences.add(request);
+              await earlier;
+              waitingPreferences.delete(request);
+            }
+            if(signal?.aborted)return failed;
+            const result=await call({type:'syncExtensionSettings',data:patch || snapshot,patch:!!patch});
+            const saved=result?.saved===true;
+            const pending=!saved && result?.pending===true;
+            if(patch && (saved || pending)) {
+              acceptPatch(settings,snapshot,patch);
+              for(const next of waitingPreferences)acceptPatch(next.snapshot,snapshot,patch,next.patch);
+            }
+            return {...failed,saved,pending};
+          } catch (_) {report('storage','host');return failed;}
+        })();
+        if(patch)lastPatch=write;
+        preferenceWrites.add(write);
+        write.finally(()=>{preferenceWrites.delete(write);if(lastPatch===write)lastPatch=null;});
+        if(!notify)return write;
+        return write.then(async receipt=>{
+          // A listener can save in turn. Its write still gets a receipt,
+          // but must not recurse into its own SETTINGS_UPDATED delivery.
+          if(receipt.saved && !notifyingSettings) {
+            notifyingSettings=true;
+            try {await events.emit(types.SETTINGS_UPDATED);} finally {notifyingSettings=false;}
+          }
+          return receipt;
+        });
+      }
+      // A native dismissal owns the saves already requested, not a future
+      // timer, a generation or an extension's SETTINGS_UPDATED promise.
+      Object.defineProperty(window,'__yjFinishPreferences',{value:async()=>{
+        await Promise.resolve();
+        await Promise.all([...preferenceWrites]);
+      }});
       // Keep module imports and getContext on the same page-owned values.
       // In particular a variable write must be visible to both APIs before
       // the next microtask without replacing an unrelated global key.
@@ -9847,11 +10022,12 @@ enum StoryTavernBrowserRuntime {
       // References, option values, validators and callbacks stay inside the running document.
       // Swift receives only presentation data, indices and a revocable per-control ticket.
       function extensionForms(items, aliases, post) {
-        const loaded=new Set(), owners=new WeakMap(), declarations=new Map(), tickets=new WeakMap();
+        const loaded=new Set(), owners=new WeakMap(), declarations=new Map();
+        let tickets=new WeakMap();
         const choiceIDs=new WeakMap(), tabIDs=new WeakMap();
         const containers='#extensions_settings,#extensions_settings2';
         const selector='input,select,textarea,[role="switch"][aria-checked],[role="checkbox"][aria-checked]';
-        const protectedNodes='[inert],[data-private],[data-sensitive],[data-native-settings="off"],[contenteditable="true"],.monaco-editor,.CodeMirror';
+        const protectedNodes='[inert],[data-private],[data-sensitive],[data-native-settings="off"],[contenteditable=""],[contenteditable="true" i],[contenteditable="plaintext-only" i],.monaco-editor,.CodeMirror';
         const sensitive='[hidden],[aria-hidden="true"],'+protectedNodes;
         const blocked=(node,pane)=>{
           const target=node.closest(sensitive);
@@ -9910,6 +10086,7 @@ enum StoryTavernBrowserRuntime {
         function stop() {
           watch=null;
           watchedRoots=[];
+          tickets=new WeakMap();
           observer?.disconnect();
           observer=null;
           if(scheduled!=null)clearTimeout(scheduled);
@@ -9917,20 +10094,48 @@ enum StoryTavernBrowserRuntime {
           window.document?.removeEventListener?.('input',inputChanged,true);
           window.document?.removeEventListener?.('change',inputChanged,true);
         }
+        const privacyAttributes=['inert','data-private','data-sensitive','data-native-settings','contenteditable','type','autocomplete'];
+        const ownerAttributes=['id','data-extension','data-plugin-id','data-extension-id'];
+        function mutationsChanged(mutations) {
+          let dirty=false;
+          const expired=new Set();
+          for(const record of mutations) {
+            const {target,attributeName,type}=record;
+            // A previously unowned panel can acquire this plugin's identity.
+            const owner=ownerAttributes.includes(attributeName) && target.parentElement?.matches(containers);
+            if(!inScope(target) && !target.matches?.(containers) &&
+               !owner && !(!watchedRoots.length && type==='childList'))continue;
+            // A field can leave and return between coalesced reads. Do not
+            // detach a draft just because a render repeated the same attribute.
+            if(owner || privacyAttributes.includes(attributeName)) {
+              if(record.oldValue===target.getAttribute(attributeName))continue;
+              expired.add(target);
+            }
+            dirty=true;
+          }
+          for(const target of expired) {
+            tickets.delete(target);
+            if(target.matches('optgroup,option'))tickets.delete(target.closest('select'));
+            for(const field of target.querySelectorAll(selector))tickets.delete(field);
+          }
+          return dirty;
+        }
         function observe(id) {
           if(watch===id)return;
           stop();watch=id;
           if(typeof MutationObserver==='function') {
             observer=new MutationObserver(mutations=>{
               // Ignore animation or log activity in other extensions.
-              if(mutations.some(m=>inScope(m.target) || m.target.matches?.(containers) ||
-                 (!watchedRoots.length && m.type==='childList')))changed();
+              if(mutationsChanged(mutations))changed();
             });
             for(const parent of document.querySelectorAll(containers))observer.observe(parent,{
-              childList:true,subtree:true,characterData:true,attributes:true,
+              childList:true,subtree:true,characterData:true,attributes:true,attributeOldValue:true,
               attributeFilter:['style','class','hidden','disabled','readonly','required','checked','selected',
               'value','min','max','step','title','aria-label','aria-hidden','aria-disabled','aria-readonly','aria-checked',
-              'role','aria-selected','aria-controls','aria-labelledby','id','name','data-setting','data-extension','data-plugin-id','data-extension-id']
+              'role','aria-selected','aria-controls','aria-labelledby','aria-describedby','name','form','for','label','href',
+              'pattern','minlength','maxlength','multiple','placeholder','data-setting','data-setting-label','data-setting-scope',
+              'data-setting-title','data-description','data-setting-group','data-group-label','data-requires-reload','data-command',
+              ...ownerAttributes,...privacyAttributes]
             });
           }
           document.addEventListener('input',inputChanged,true);
@@ -10037,6 +10242,11 @@ enum StoryTavernBrowserRuntime {
           return Number.isFinite(n)?n:null;
         }
         function scan(id) {
+          // Only controls that were also eligible on the last read can
+          // keep their ticket. Detached nodes never need a strong reference.
+          if(observer)mutationsChanged(observer.takeRecords());
+          const prior=tickets;
+          tickets=new WeakMap();
           const matches=[...loaded].filter(item=>item.id===id);
           const rows=[], records=new Map();
           const panels=new Map(), reply={rows,tabs:[],state:'unavailable'};
@@ -10072,11 +10282,11 @@ enum StoryTavernBrowserRuntime {
             delete row.key;
             row.options=options;
             const digest=JSON.stringify([row,signature]);
-            let ticket=tickets.get(ref);
+            let ticket=prior.get(ref);
             if(!ticket || ticket.digest!==digest || ticket.item!==item) {
               ticket={item,digest,id:ticket?.id || String(++serial),revision:String(++serial)};
-              tickets.set(ref,ticket);
             }
+            tickets.set(ref,ticket);
             row.id=ticket.id;row.revision=ticket.revision;
             rows.push(row);
             records.set(row.id,{row,apply});
@@ -10123,7 +10333,7 @@ enum StoryTavernBrowserRuntime {
                 row.values=choices.flatMap((n,i)=>n.checked?[String(i)]:[]);
               } else if(kind==='multi' || kind==='select') {
                 choices=Array.from(node.options);
-                if(!choices.length || choices.some(opt=>opt.hidden || opt.parentElement?.hidden))continue;
+                if(!choices.length || choices.some(opt=>blocked(opt,info.pane)))continue;
                 options=choices.map(opt=>({title:clean(opt.label),disabled:disabled(opt)}));
                 row.values=choices.flatMap((n,i)=>n.selected?[String(i)]:[]);
               } else {
@@ -10352,6 +10562,7 @@ enum StoryTavernBrowserRuntime {
       }
       async function load(item) {
         const batch={source:String(item.name || item.id || ''),keys:[],macros:[]};
+        if(item.moduleURL && item.digest)moduleBindings.set(item.digest,beginBindings(item));
         let completed=false;
         registrationBatch=batch;
         try {
@@ -10394,7 +10605,10 @@ enum StoryTavernBrowserRuntime {
         finally {
           registrationBatch=null;
           if (completed)settingsPanel.after(item);
-          if (!completed) discardWorkerURLs(item);
+          if (!completed) {
+            moduleBindings.get(item.digest)?.close();
+            discardWorkerURLs(item);
+          }
           // A partially evaluated extension must not displace the command
           // that was available before loading it.
           if(!completed)for(const row of batch.macros.reverse()) {
@@ -10414,6 +10628,12 @@ enum StoryTavernBrowserRuntime {
         if (!extras || extrasAnnounced) return;
         extrasAnnounced=true;
         await events.emit(types.EXTRAS_CONNECTED,extrasModules);
+      }
+      // Both documents have populated the settings projection and flushed
+      // ready callbacks. These notifications, unlike APP_READY, never replay.
+      async function announceSettings() {
+        await events.emit(types.EXTENSION_SETTINGS_LOADED);
+        await events.emit(types.SETTINGS_LOADED);
       }
       function boot() {
         if (!startup) startup=Promise.resolve().then(start).then(announceExtras);
@@ -10463,7 +10683,7 @@ enum StoryTavernBrowserRuntime {
       if (config.manual || !items.length) installPanelAPI();
       const runtime={boot,runTask,runDue,execute,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
         pluginSettings:settingsPanel.exchange,stopSettings:settingsPanel.stop,revealSettings:settingsPanel.reveal,
-        drainWrites,stagePending,lockPending,resumeSetup,announceExtras,refreshHostBindings,
+        drainWrites,savePreferences:()=>savePreferences(),stagePending,lockPending,resumeSetup,announceExtras,announceSettings,refreshHostBindings,
         beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,receiveCharacterEpoch,
         beginHostTransfer,endHostTransfer,recordHostStatus,
         selectedItem:id=>items.find(item=>item.id===id) || find(id)?.task || {id,scope:'preset'},

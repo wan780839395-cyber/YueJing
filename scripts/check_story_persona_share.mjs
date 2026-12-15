@@ -12,7 +12,7 @@ const program=new vm.Script(browser.split('static let javascript = #"""')[1].spl
 const binding=rewrite.match(/bindings\.append\("([^"\r\n]+)"\)/)[1];
 function declaration(key,alias,module) {
   return binding.replaceAll('\\(key)',key).replaceAll('\\(alias)',alias)
-    .replaceAll('\\(value)','window.'+module+'.'+key);
+    .replaceAll('\\(value)',module+'.'+key).replaceAll('\\(prefix)','').replaceAll('\\(owner)',''); // Inline script.
 }
 let count=0;
 const check=(ok,note)=>{assert.ok(ok,note);count++;};

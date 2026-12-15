@@ -483,6 +483,7 @@ const pageProgram=(name,manual,replacements={})=>{
   return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>unescape(m[1]).replace(/\\\((\w+(?:\.\w+)?(?:\([^)]*\))?)\)/g,(_,id)=>literal(id)));
 };
 for(const manual of [false,true]){
+  await verifyPluginStartup(manual);
   await verifyHostSaveScopes(manual);
   await verifyPromptController(manual);
   await verifyPresetRegexConsent(manual);
@@ -507,6 +508,7 @@ for(const manual of [false,true]){
     MutationObserver:class {observe(){}},webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
       messages.push(m);
       const replyTo=(value,error=null)=>queueMicrotask(()=>page.__stResolveHostCall(m.callId,value,error));
+      if(m.type==='syncExtensionSettings')replyTo({saved:true,pending:false});
       if(m.type==='saveMetadata'){
         const saved=metadata.revision===m.revision;
         const custom=JSON.parse(m.json);
@@ -1625,7 +1627,10 @@ async function verifyPresetRegexConsent(manual) {
     const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
       URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,MutationObserver:class{observe(){}},
       document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
-      webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){messages.push(structuredClone(message));}}}}};
+      webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){
+        messages.push(structuredClone(message));
+        if(message.type==='syncExtensionSettings')queueMicrotask(()=>page.__stResolveHostCall(message.callId,{saved:true},null));
+      }}}}};
     page.window=page;
     vm.createContext(page);
     const row={scope:'preset',id:'r',script_name:'suffix',enabled:true,find_regex:'/dawn/g',replace_string:'dawn!',
@@ -1681,6 +1686,7 @@ async function verifyPromptController(manual) {
       document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
       webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){
         messages.push(structuredClone(message));
+        if(message.type==='syncExtensionSettings')queueMicrotask(()=>page.__stResolveHostCall(message.callId,{saved:true},null));
         if(message.type==='savePreset')queueMicrotask(()=>page.__stResolveHostCall(message.callId,
           {saved:accept,pending:false},accept?null:'Preset changed'));
       }}}}};
@@ -1817,14 +1823,96 @@ async function verifyPromptController(manual) {
       'a refreshed preset cannot inherit the prior controller');
   }
 }
+// Use the two actual page bootstraps. A panel can build its first controls
+// only after its settings become available, including from a ready callback.
+async function verifyPluginStartup(manual) {
+  const program=[
+    'const ctx=getContext(),t=ctx.event_types,b=ctx.eventSource;',
+    'window.trace.push("entry");',
+    'b.on(t.EXTENSION_SETTINGS_LOADED,async()=>{await Promise.resolve();',
+    'window.trace.push(ctx.extensionSettings.orchard.tone);});',
+    '$(function(){eventOn(t.SETTINGS_LOADED,()=>window.trace.push("settings"));});',
+    'b.on(t.APP_INITIALIZED,()=>window.trace.push("init"));',
+    'b.on(t.APP_READY,()=>window.trace.push("ready"));',
+    'eventOn("fixture",()=>window.trace.push("peer"));'
+  ].join('\n');
+  const bad=[
+    'getContext().eventSource.on("fixture",()=>window.trace.push("failed"));',
+    'eventOn("fixture",()=>window.trace.push("leaked"));',
+    '__yjWatchHostValue("name1",()=>window.trace.push("stale"));',
+    'window.oldBus=(await __yjImportHost("/scripts/events.js")).eventSource;',
+    'throw new Error("synthetic failure");'
+  ].join('\n');
+  const open=async (seed,entry)=>{
+    const posts=[],trace=[];
+    const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
+      URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,trace,MutationObserver:class{observe(){}},
+      document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
+      webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
+        posts.push(structuredClone(m));
+        if(m.type==='syncExtensionSettings' && m.callId)
+          queueMicrotask(()=>page.__stResolveHostCall(m.callId,{saved:true,pending:false},null));
+      }}}}};
+    page.window=page;
+    vm.createContext(page);
+    const harness={runtimeConfig:{session:'s',preset:'mine',manual,automatic:false},persistedExtSettingsPayload:seed,
+      tasksPayload:[{id:'track',name:'Wind',commands:'<<taskjs>>',scope:'preset'}],
+      savedProfilesPayload:[{id:'host',model:'sample'}],
+      scriptsArrayJSON:[{id:'tree',source:entry},{id:'disabled',disabled:true,source:'window.trace.push("disabled")'},
+        {id:'twig',source:bad}],scriptBase64:Buffer.from(entry).toString('base64')};
+    for(const block of pageProgram(manual?'StoryGameplayEnhancementSheets':'StoryPersistentWebHost',manual,harness))
+      await new vm.Script(block,{filename:'plugin-boot.js'}).runInContext(page);
+    if(!manual)await Promise.all([page.__stBootPluginsOnce('first'),page.__stBootPluginsOnce('again')]);
+    return {page,posts,trace,ctx:page.SillyTavern.getContext()};
+  };
+  const seed={orchard:{tone:'day'},LittleWhiteBox:{tone:'paper',profiles:['peer']},
+    xiaobai_ext:{night:true},connectionManager:{enabled:false,presetTasks:['page number']}};
+  const {page,posts,trace,ctx}=await open(seed,program);
+  verify(trace.join()==='entry,day,settings,init,ready' &&
+    !posts.some(m=>['syncExtensionSettings','saveAllTasks','generateRaw'].includes(m.type)),
+    'settings available before app initialization, no implicit save or request');
+  const prefs=ctx.extensionSettings;
+  verify(prefs===page.extension_settings && prefs.LittleWhiteBox.presetTasks.Test===prefs.xiaobai_ext.scheduledTasks &&
+    prefs.xiaobai_ext.presetTasks.Test[0].id==='track' && prefs.LittleWhiteBox.tone==='paper' &&
+    prefs.xiaobai_ext.night && !prefs.connectionManager.enabled && prefs.connectionManager.profiles[0].id==='host',
+    'both pages overlay live task and profile fields without replacing sibling settings');
+  const fresh=manual?await open(seed,bad):{page,ctx,posts,trace};
+  fresh.page.oldBus.on('fixture',()=>fresh.trace.push('late'));
+  fresh.page.__yjRuntime.refreshHostBindings('name1');
+  await fresh.ctx.eventSource.emit('fixture');
+  verify(fresh.posts.some(m=>manual?m.type==='toast'&&m.level==='error':m.type==='runtimeIssue' && m.pluginID==='twig') &&
+    fresh.trace.join()===(manual?'':'entry,day,settings,init,ready,peer'),'failed startup leaves no handlers, including imported and late ones');
+  const late=[];
+  for(const name of ['extension_settings_loaded','settings_loaded','app_initialized','app_ready'])
+    page.eventOnce(name,()=>late.push(name));
+  page.__yjRuntime.setPanelPresented(true);
+  page.__yjRuntime.setPanelPresented(false);
+  page.__yjRuntime.setPanelPresented(true);
+  verify(late.join()==='app_initialized,app_ready','reopening replays only the two original sticky events');
+  prefs.orchard.tone='dusk';
+  prefs.LittleWhiteBox.tone='cloth';
+  await ctx.saveSettingsDebounced();
+  const saved=posts.filter(m=>m.type==='syncExtensionSettings');
+  const data=saved[0]?.data;
+  verify(saved.length===1 && data.LittleWhiteBox.tone==='cloth' && data.LittleWhiteBox.profiles[0]==='peer' &&
+    data.xiaobai_ext.night && data.connectionManager.presetTasks[0]==='page number' &&
+    !('profiles' in data.connectionManager) && !('tasksEnabled' in data.LittleWhiteBox) &&
+    !('presetTasks' in data.LittleWhiteBox) && !('scheduledTasks' in data.xiaobai_ext),
+    'only user preferences go to the shared settings store');
+  const reopened=await open(data,program);
+  verify(reopened.trace.join()==='entry,dusk,settings,init,ready' &&
+    reopened.ctx.extensionSettings.LittleWhiteBox.tone==='cloth','a new page sees the saved values on first load');
+}
+
 async function verifyHostSaveScopes(manual) {
-  const posts=[];
+  const posts=[],writes=[];
   let outcome='saved';
   const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
     URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,MutationObserver:class{observe(){}},
     document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
     webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){
-      posts.push(message);
+      posts.push(structuredClone(message));
+      if(message.type==='syncExtensionSettings')writes.push(message.callId);
       if(message.type==='savePreset')queueMicrotask(()=>page.__stResolveHostCall(message.callId,
         {saved:outcome==='saved',pending:outcome==='pending'},outcome==='declined'?'Preset changed':null));
     }}}}};
@@ -1860,6 +1948,117 @@ async function verifyHostSaveScopes(manual) {
   outcome='pending';
   const staged=await helper.savePreset();
   verify(staged.pending&&!staged.saved,'deferred hook changes are distinct from a committed preset');
+
+  // Only explicit saves may persist extension controls. The host must not
+  // acknowledge a conflict, a staged hook or just a message being posted.
+  const next=()=>new Promise(resolve=>setImmediate(resolve));
+  const answer=status=>{
+    assert.ok(writes[0],'each save must be tied to a native reply');
+    page.__stResolveHostCall(writes.shift(),{saved:status==='saved',pending:status==='pending'},null);
+  };
+  const prefs=current.extensionSettings;
+  prefs.orchard={tone:'ink',level:2};
+  let updates=0;
+  current.eventSource.on(current.event_types.SETTINGS_UPDATED,()=>{updates++;});
+  if(!manual)page.syncPresetEntriesToHost();
+  await next();
+  verify(!writes.length&&!posts.some(m=>m.type==='syncExtensionSettings'),
+    'a preset flush alone never commits an unapplied extension draft');
+  const pending=Promise.all([current.saveSettingsDebounced(),page.__stScriptModule.saveSettingsDebounced()]);
+  let settled=false;
+  pending.then(()=>{settled=true;});
+  await next();
+  verify(!settled && !updates && writes.length===1,'two aliases coalesce and wait for the storage receipt');
+  answer('declined');
+  const refused=await pending;
+  verify(!updates && refused.every(r=>!r.saved&&!r.pending),'a conflict is never a successful settings update');
+  const proposal=current.saveSettings();
+  await next();
+  answer('pending');
+  const queued=await proposal;
+  verify(queued.pending && !queued.saved && !updates,'a staged write does not announce persistence');
+  const direct=data=>page.fetch('/api/settings/save',{method:'POST',body:JSON.stringify(data)});
+  const initial=posts.length;
+  const unsupported=await direct({unrelated:1});
+  const wrongMethod=await page.fetch('/api/settings/save');
+  const aborted=new AbortController();aborted.abort();
+  await assert.rejects(page.fetch('/api/settings/save',{method:'POST',signal:aborted.signal,body:'{}'}),{name:'AbortError'});
+  verify(unsupported.status===400 && wrongMethod.status===405 && !writes.length && posts.length===initial,
+    'an unrelated, cancelled or non-POST request never saves unrelated live preferences');
+  const post=direct({extension_settings:{orchard:{tone:'lake'},variables:{global:{private:true}},preset_allowed_regex:['ignored']}});
+  await next();
+  const patch=posts.at(-1);
+  verify(patch.patch && JSON.stringify(patch.data)==='{"orchard":{"tone":"lake"}}' && prefs.orchard.tone==='ink',
+    'the settings route uses only supplied preference fields, never a host projection or live draft');
+  answer('saved');
+  const accepted=await post;
+  verify(accepted.status===200 && (await accepted.json()).saved && prefs.orchard.tone==='lake' &&
+    prefs.orchard.level===2 && !updates,'accepted partial settings reach the current object and preserve siblings');
+  const rejected=direct({extension_settings:{orchard:{tone:'cold'}}});
+  await next();
+  answer('declined');
+  verify((await rejected).status===409 && prefs.orchard.tone==='lake','failed direct save is visible and keeps the previous value');
+  const late=direct({extension_settings:{orchard:{tone:'new'}}});
+  await next();
+  prefs.orchard.tone='later still';
+  answer('pending');
+  const receipt=await late;
+  verify(receipt.status===202 && (await receipt.json()).pending && prefs.orchard.tone==='later still',
+    'a delayed receipt cannot overwrite the next edit');
+  prefs.orchard.paper={count:1,size:1,pages:['a']};
+  const firstEdit=direct({extension_settings:{orchard:{paper:{count:2,pages:['b']}}}});
+  await next();
+  prefs.orchard.paper.size=3;
+  prefs.orchard.paper.pages.push('c');
+  const secondEdit=direct({extension_settings:{orchard:{paper:{count:4}}}});
+  const queuedSave=current.saveSettings();
+  await next();
+  answer('saved');await firstEdit;await next();
+  verify(prefs.orchard.paper.count===2 && prefs.orchard.paper.size===3 &&
+    prefs.orchard.paper.pages.join()==='a,c','accepted field, neighbouring draft and later array edit stay independent');
+  answer('saved');await secondEdit;await next();
+  const payload=posts.filter(m=>m.type==='syncExtensionSettings').at(-1).data.orchard.paper;
+  verify(prefs.orchard.paper.count===4 && payload.count===4 && payload.size===3 && payload.pages.join()==='a,c',
+    'a full save queued behind two partial saves carries the confirmed fields into the next request');
+  answer('declined');await queuedSave;
+  const beforeCancel=posts.filter(m=>m.type==='syncExtensionSettings').length;
+  const sent=new AbortController(),waiting=new AbortController();
+  const cancelable=(signal,value)=>page.fetch('/api/settings/save',{method:'POST',signal,
+    body:JSON.stringify({extension_settings:{orchard:{chapter:value}}})});
+  const submitted=cancelable(sent.signal,1),withdrawn=cancelable(waiting.signal,2);
+  const stopped=Promise.all([submitted,withdrawn].map(work=>assert.rejects(work,{name:'AbortError'})));
+  await next();
+  verify(writes.length===1,'only the first settings request reached the native bridge');
+  waiting.abort();sent.abort();await stopped;
+  answer('saved');
+  await page.__yjRuntime.drainWrites();
+  verify(!writes.length && posts.filter(m=>m.type==='syncExtensionSettings').length===beforeCancel+1 &&
+    prefs.orchard.chapter===1 && !updates,'a queued cancellation prevents the write and an earlier committed save survives client cancellation');
+  current.eventSource.once(current.event_types.SETTINGS_UPDATED,()=>current.saveSettingsDebounced());
+  const save=current.saveSettings();
+  let drained=false;
+  const drain=(manual?page.__yjCloseTaskPanel():page.__yjRuntime.drainWrites()).then(()=>{drained=true;});
+  await next();
+  verify(!drained && writes.length===1 && !posts.some(m=>m.type==='closePanel'),
+    'pending writes are still owned by the closing panel');
+  answer('saved');await next();
+  verify(!drained && updates===1 && writes.length===1,'an update listener may request one follow-up save');
+  answer('saved');
+  const success=await save;
+  await drain;
+  verify(success.saved && !success.pending && !writes.length && updates===1 &&
+    posts.filter(m=>m.type==='closePanel').length===Number(manual),'settled saves finish once with no notification loop');
+  let release,finished=false;
+  const held=new Promise(resolve=>{release=resolve;});
+  current.eventSource.once(current.event_types.SETTINGS_UPDATED,()=>held);
+  const toolbarSave=current.saveSettingsDebounced();
+  const close=page.__yjFinishPreferences().then(()=>{finished=true;});
+  await next();
+  verify(!finished && writes.length===1,'native dismissal waits for the just-debounced save');
+  answer('saved');await next();
+  verify(finished && updates===2,'a third-party update callback cannot indefinitely trap native dismissal');
+  release();
+  await Promise.all([toolbarSave,close]);
 }
 
 // The task master switch suppresses task code and processors while separately
@@ -2379,6 +2578,7 @@ async function bookPage(manual,group=false) {
     webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
       calls.push(m.type);
       const reply=(value,error=null)=>queueMicrotask(()=>page.__stResolveHostCall(m.callId,structuredClone(value),error));
+      if(m.type==='syncExtensionSettings')return reply({saved:true,pending:false});
       if(m.type==='readPluginTranscript')return reply(null,'No interactive transcript on this page');
       if(m.type==='worldbookCatalog')reply(catalog());
       if(m.type==='getWorldbook')reply(books.get(m.name)||[]);
@@ -3016,6 +3216,7 @@ if(typeof vm.SourceTextModule==='function'){
      document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},
      webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
        messages.push(m);
+       if(m.type==='syncExtensionSettings')queueMicrotask(()=>page.__stResolveHostCall(m.callId,{saved:true},null));
        if(m.type==='claimLifecycle')queueMicrotask(()=>page.__stResolveHostCall(m.callId,
          m.pluginID==='pkg'&&m.revision==='approved-ticket'?['install','enable']:null,null));
        if(m.type==='readPluginAsset') queueMicrotask(()=>page.__stResolveHostCall(m.callId,
@@ -3219,7 +3420,8 @@ if(typeof vm.SourceTextModule==='function'){
       'export function timeout(){return new Promise(()=>{});}',
       'export function failed(){throw new Error("private failure");}'
     ].join('\n');
-    const fixture=(id,activate)=>({id,moduleURL:base+id+'.js',manifest:{hooks:{activate,update:'update',enable:'enable'}}});
+    const fixture=(id,activate)=>({id,digest:id,bundleRoot:base+id+'/',moduleURL:base+id+'/entry.js',
+      manifest:{hooks:{activate,update:'update',enable:'enable'}}});
     const items=[{...fixture('declared','active'),lifecycleID:'ticket'},
       fixture('missing','globalOnly'),fixture('throws','failed'),fixture('hangs','timeout'),fixture('last','active'),
       fixture('broken','never'),
@@ -3228,11 +3430,26 @@ if(typeof vm.SourceTextModule==='function'){
     const importModuleDynamically=async specifier=>{
       const entry=items.find(item=>item.moduleURL===specifier);
       assert.ok(entry&&!entry.disabled&&entry.id!=='absent');
+      // A healthy plugin's deferred work can run during a different import.
+      // Its callbacks must still be available after that import fails.
+      const digest=JSON.stringify(entry.digest);
+      const projected=[
+        'const {eventSource}=window.__yjModuleFor(window.__stScriptModule,'+digest+');',
+        'const {getContext}=window.__yjModuleFor(window.__stExtensionsModule,'+digest+');',
+        'const context=window.__yjModuleFor(window.__stContextModule,'+digest+').default;',
+        'if(getContext().eventSource!==eventSource || context().eventSource!==eventSource) throw Error("mixed owners");'
+      ].join('\n');
       const extra=entry.id==='broken'?
+        'eventSource.on("audit",()=>trace.push("broken"));window.delayed();'+
+        'window.__yjWatchHostValue("name1",()=>trace.push("detached"),'+digest+');'+
+        'window.retired=()=>context().eventSource.on("audit",()=>trace.push("retired"));'+
         'registerSlashCommand("retained",()=>"bad"); registerSlashCommand("lost",()=>"bad");' +
         'registerMacro("kept","bad"); macros.register("lost",{aliases:["notHere"],handler:()=>"hidden"}); throw new Error("private failure");':
-        entry.id==='last'?'registerMacro("kept","good"); registerSlashCommand("retained",()=>"ok");':'';
-      const module=new vm.SourceTextModule(code+'\n'+extra,{context:w,identifier:specifier});
+        entry.id==='last'?'eventSource.on("audit",()=>trace.push("good"));'+
+        'window.__yjWatchHostValue("name1",()=>trace.push("live"),'+digest+');'+
+        'window.delayed=()=>getContext().eventSource.on("audit",()=>trace.push("late"));'+
+        'registerMacro("kept","good"); registerSlashCommand("retained",()=>"ok");':'';
+      const module=new vm.SourceTextModule(projected+'\n'+code+'\n'+extra,{context:w,identifier:specifier});
       await module.link(()=>assert.fail('fixture has no dependencies'));
       await module.evaluate();
       return module;
@@ -3250,6 +3467,12 @@ if(typeof vm.SourceTextModule==='function'){
       && await actual.page.STscript('/retained')==='ok','failed module registration removes only its own changes and restores the provider');
   verify(actual.trace.join()==='update,enable,active,active'&&actual.waits.join()==='5000',
     'approval events precede activation and the upstream five-second timeout continues loading');
+  actual.trace.length=0;
+  actual.page.retired();
+  await actual.page.eventSource.emit('audit');
+  actual.page.__yjRuntime.refreshHostBindings('name1');
+  verify(actual.trace.join()==='good,late,live',
+    'a failed mount retires existing and future listeners and live imports without dropping a healthy pending callback');
   verify(actual.messages.filter(m=>m.kind==='lifecycle').map(m=>m.pluginID).join()==='missing,throws'&&
     actual.messages.some(m=>m.kind==='lifecycleTimeout'&&m.pluginID==='hangs')&&!JSON.stringify(actual.messages).includes('private failure'),
     'missing module exports cannot fall back to globals and rejected or stalled hooks do not reveal their exception');

@@ -20,7 +20,7 @@ const dispatchJS=new vm.Script(host.slice(receipt,boot)+host.slice(start,end));
 const binding=rewrite.match(/bindings\.append\("([^"\r\n]+)"\)/)[1];
 function declaration(key,alias=key,source='__stScriptModule') {
   return binding.replaceAll('\\(key)',key).replaceAll('\\(alias)',alias)
-    .replaceAll('\\(value)','window.'+source+'.'+key);
+    .replaceAll('\\(value)',source+'.'+key).replaceAll('\\(prefix)','').replaceAll('\\(owner)',''); // Inline script.
 }
 let checks=0;
 function check(value,note){assert.ok(value,note);checks++;}

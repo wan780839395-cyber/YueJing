@@ -340,13 +340,25 @@ public enum StoryTavernRemoteInstaller {
     }
 
     public static func rewriteHostImports(in text: String, source: URL? = nil, root: String? = nil) -> String {
+        rewriteHostImports(in: text, source: source, root: root, digest: nil)
+    }
+
+    /// The script runner supplies these bindings as lexical arguments. A
+    /// standalone extension can keep its actual Window and share its own APIs.
+    public static func rewriteScriptImports(in text: String) -> String {
+        rewriteHostImports(in: text, source: nil, root: nil, digest: nil, prefix: "")
+    }
+
+    private static func rewriteHostImports(
+        in text: String, source: URL?, root: String?, digest: String?, prefix: String = "window."
+    ) -> String {
         guard text.contains("import") || text.contains("export") else { return text }
         let output = NSMutableString(string: text)
         for match in references(in: text).reversed() {
             // Inline helpers sometimes select a host module through a variable.
             // Bundled ES modules retain native resolution relative to their URL.
             if source == nil, match.range(at: 2).location != NSNotFound {
-                output.replaceCharacters(in: match.range, with: "window.__yjImportHost")
+                output.replaceCharacters(in: match.range, with: prefix + "__yjImportHost")
                 continue
             }
             let span = pathSpan(match)
@@ -371,9 +383,17 @@ public enum StoryTavernRemoteInstaller {
                 modulePath != "./script.js" { continue }
             guard let module = hostModule(for: modulePath) else { continue }
             let label = String(text[statement])
-            let object = "window.\(module)"
             let head = String(label.dropFirst(6).dropLast(path.count + 2))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // A delayed callback may run during a different plugin's import.
+            // Use the same hex digest as the mount, including for import()
+            // inside classic scripts where import.meta is a syntax error.
+            var object = prefix + module
+            if let digest, !head.isEmpty, module == "__stContextModule" ||
+                ((module == "__stScriptModule" || module == "__stExtensionsModule") &&
+                 (!head.hasPrefix("{") || head.contains("eventSource") || head.contains("getContext"))) {
+                object = "window.__yjModuleFor(\(object),'\(digest)')"
+            }
             if head == "(" {
                 guard let close = text[statement.upperBound...].firstIndex(where: { !$0.isWhitespace }), text[close] == ")" else { continue }
                 let span = statement.lowerBound..<text.index(after: close)
@@ -406,7 +426,8 @@ public enum StoryTavernRemoteInstaller {
                 lines.append("const \(alias) = \(object);")
             } else if names.hasPrefix("{"), names.hasSuffix("}") {
                 let renamed = names.replacingOccurrences(of: #"\s+as\s+"#, with: ": ", options: .regularExpression)
-                lines.append(StoryTavernLiveImport.named(names, from: module) ?? "const \(renamed) = \(object);")
+                lines.append(StoryTavernLiveImport.named(names, from: module, object: object, prefix: prefix, digest: digest)
+                             ?? "const \(renamed) = \(object);")
             } else if !names.isEmpty { continue }
             output.replaceCharacters(in: match.range, with: lines.joined(separator: "\n"))
         }
@@ -507,6 +528,7 @@ public enum StoryTavernRemoteInstaller {
         }
         var cursor = 0, pageCursor = 0, assetCursor = 0
         var missingAssets = Set<String>()
+        let digest = StoryPluginBundleStorage.pluginDigest(for: item.spec.id)
         while cursor < queue.count || pageCursor < pageScripts.count || assetCursor < resources.count {
             try Task.checkCancellation()
             // An optional template may itself contain a local script. Walk
@@ -555,7 +577,8 @@ public enum StoryTavernRemoteInstaller {
             }
             let root = (manifestURL.path as NSString).deletingLastPathComponent
             // Workers have no page globals. Keep their own dynamic imports.
-            let text = build.isWorker(current) ? original : rewriteHostImports(in: original, source: current, root: root)
+            let text = build.isWorker(current) ? original :
+                rewriteHostImports(in: original, source: current, root: root, digest: digest)
             try discover(text, at: current)
             for match in references(in: text) {
                 let span = pathSpan(match)

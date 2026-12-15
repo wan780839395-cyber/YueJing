@@ -75,6 +75,7 @@ struct StoryTavernBundleMountTests {
         export * from "./child.js";
         """#
         let output = Loader.rewriteHostImports(in: script)
+        #expect(!output.contains("__yjModuleFor") && !output.contains("import.meta"))
         #expect(output.contains("window.__stScriptModule.eventSource;") && output.contains(" as bus };"))
         #expect(output.contains("window.__stScriptModule.event_types;") && output.contains(" as event_types };"))
         #expect(output.contains("window.__stMacrosModule;") && output.contains(" as macros };"))

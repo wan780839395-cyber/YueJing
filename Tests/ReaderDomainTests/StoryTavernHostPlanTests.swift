@@ -605,6 +605,9 @@ struct StoryTavernHostPlanTests {
                 return Data(#"""
                 import { getContext as getLive, extension_settings } from '../scripts/extensions.js';
                 import * as tools from '/scripts/tool-calling.js';
+                import { name1 as currentPlayer, eventSource as bus } from '/script.js';
+                import { default as context } from '/scripts/st-context.js';
+                export {default as current} from '/scripts/st-context.js';
                 const host=await import('../script.js');
                 export function beforeRequest(chat){chat.push({mes:'test'});}
                 """#.utf8)
@@ -617,8 +620,16 @@ struct StoryTavernHostPlanTests {
         #expect(metadata.requires == ["a"] && metadata.dependencies == ["b"] && metadata.optional == ["c"])
         #expect(metadata.interceptor == "beforeRequest" && bundle.files.count == 1)
         let js = String(decoding: try #require(bundle.files["main.js"]), as: UTF8.self)
-        #expect(js.contains("getContext: getLive") && js.contains("window.__stExtensionsModule"))
-        #expect(js.contains("const tools = window.__stToolsModule") && js.contains("Promise.resolve(window.__stScriptModule)"))
+        let digest = StoryPluginBundleStorage.pluginDigest(for: bundle.pluginID)
+        let script = "window.__yjModuleFor(window.__stScriptModule,'\(digest)')"
+        let context = "window.__yjModuleFor(window.__stContextModule,'\(digest)')"
+        #expect(js.contains("const { default: context } = \(context);"))
+        #expect(js.contains("\(context).default;") && js.contains(" as current };"))
+        #expect(js.contains("getContext: getLive") && js.contains("window.__yjModuleFor(window.__stExtensionsModule,'\(digest)')"))
+        #expect(js.contains("const {eventSource: bus} = \(script);"))
+        #expect(js.contains("window.__yjWatchHostValue?.('name1',()=>{currentPlayer = window.__stScriptModule.name1;},'\(digest)');"))
+        #expect(js.contains("const tools = window.__stToolsModule") && js.contains("Promise.resolve(\(script))"))
+        #expect(!js.contains("import.meta"))
         let examples = #"// import '../script.js';"#
         #expect(StoryTavernRemoteInstaller.rewriteHostImports(in: examples) == examples)
         let package = try await StoryTavernRemoteInstaller.prepareForOpenHost(from: source) { url in

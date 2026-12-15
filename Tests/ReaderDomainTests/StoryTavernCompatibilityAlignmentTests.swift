@@ -1309,7 +1309,8 @@ struct StoryTavernCompatibilityAlignmentTests {
         let old = try #require(StoryPluginBundleStorage.load(forPluginID: id, directory: directory))
         #expect(old.files.count == 37 && old.files["lib/m35.js"] != nil)
         let cyclic = try #require(old.files["lib/m35.js"])
-        #expect(String(decoding: cyclic, as: UTF8.self).contains("Promise.resolve(window.__stScriptModule)"))
+        let digest = StoryPluginBundleStorage.pluginDigest(for: id)
+        #expect(String(decoding: cyclic, as: UTF8.self).contains("Promise.resolve(window.__yjModuleFor(window.__stScriptModule,'\(digest)'))"))
         let alias = StoryPluginBundleStorage.asset(pluginID: id, path: "extra", directory: directory)
         #expect(alias?.data == Data("export const value=1".utf8))
         await #expect(throws: StoryPluginRemoteFetchError.incompleteBundle) {

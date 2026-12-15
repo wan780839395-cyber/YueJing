@@ -4,7 +4,7 @@ import Foundation
 /// been projected to the browser. Only the import statement is rewritten.
 /// Names in strings, comments, shadowed scopes and object keys are untouched.
 enum StoryTavernLiveImport {
-    static func named(_ spec: String, from module: String) -> String? {
+    static func named(_ spec: String, from module: String, object: String, prefix: String, digest: String?) -> String? {
         let live: Set<String>
         switch module {
         case "__stScriptModule":
@@ -23,15 +23,15 @@ enum StoryTavernLiveImport {
         }
         var snapshots: [String] = []
         var bindings: [String] = []
-        let object = "window.\(module)"
+        let owner = digest.map { ",'\($0)'" } ?? ""
         for item in spec.dropFirst().dropLast().split(separator: ",") {
             let words = item.split(whereSeparator: \.isWhitespace).map(String.init)
             if words.isEmpty { continue }
             guard words.count == 1 || (words.count == 3 && words[1] == "as"),
                   let key = words.first, let alias = words.last, identifier(key), identifier(alias) else { return nil }
             if live.contains(key) {
-                let value = "\(object).\(key)"
-                bindings.append("let \(alias) = \(value); window.__yjWatchHostValue?.('\(key)',()=>{\(alias) = \(value);});")
+                let value = "\(prefix)\(module).\(key)"
+                bindings.append("let \(alias) = \(value); \(prefix)__yjWatchHostValue?.('\(key)',()=>{\(alias) = \(value);}\(owner));")
             } else {
                 snapshots.append(key == alias ? key : "\(key): \(alias)")
             }

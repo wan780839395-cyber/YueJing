@@ -14,6 +14,19 @@ struct StoryTavernLiveImportTests {
         let installer = StoryTavernRemoteInstaller.self
         let projected = installer.rewriteHostImports(in: text, source: source, root: "/repo")
         let inline = installer.rewriteHostImports(in: text)
+        // Standalone extensions run with real window identity. Only the
+        // generated imports should use their per-invocation arguments.
+        let bound = installer.rewriteScriptImports(in: text + #"""
+        import {eventSource as bus} from "/script.js";
+        const dynamic=await import('/scripts/events.js');
+        const path='/scripts/events.js', byName=await import(path);
+        const shared=window.eventSource;
+        """#)
+        #expect(bound.contains("const {eventSource: bus} = __stScriptModule;"))
+        #expect(bound.contains("let who = __stScriptModule.name2; __yjWatchHostValue?.('name2',()=>{who = __stScriptModule.name2;});"))
+        #expect(bound.contains("const dynamic=await Promise.resolve(__stScriptModule);"))
+        #expect(bound.contains("byName=await __yjImportHost(path);"))
+        #expect(bound.contains("const shared=window.eventSource;"))
         for result in [projected, inline] {
             #expect(result.contains("const {characters: rows,setCharacterId} = window.__stScriptModule;"))
             #expect(result.contains("const {selected_group} = window.__stGroupModule;"))
@@ -194,11 +207,16 @@ struct StoryTavernLiveImportTests {
         let script = try #require(bundle.files[bundle.entryPath])
         let text = String(decoding: script, as: UTF8.self)
         #expect(text.contains(editor) && text.contains("const {t: tr,getCurrentLocale} = window.__stI18nModule;"))
+        let digest = StoryPluginBundleStorage.pluginDigest(for: bundle.pluginID)
+        func host(_ module: String) -> String {
+            let shared = "window.__st\(module)Module"
+            return ["Script", "Extensions"].contains(module) ? "window.__yjModuleFor(\(shared),'\(digest)')" : shared
+        }
         for (i, route) in routes.enumerated() {
-            #expect(text.contains("const host\(i) = window.__st\(route.1)Module;"))
+            #expect(text.contains("const host\(i) = \(host(route.1));"))
         }
         for (i, route) in lazyRoutes.enumerated() {
-            #expect(text.contains("const lazy\(i)=()=>Promise.resolve(window.__st\(route.1)Module);"))
+            #expect(text.contains("const lazy\(i)=()=>Promise.resolve(\(host(route.1)));"))
         }
         #expect(!text.contains("../../../../../"))
     }

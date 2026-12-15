@@ -229,6 +229,40 @@ for(const file of [resident,manual]) {
   w.addA('room',w.dispatchA);w.clearB();w.results.length=0;
   await bus.emit('room');
   check(w.results.join()==='A','eventClearAll is scoped to caller');
+  w.eventOn('room',()=>w.results.push('page'));
+  w.eventClearEvent('room');w.eventClearEvent('room');
+  w.results.length=0;
+  await bus.emit('room');
+  check(w.results.join()==='A','clearing page helper subscriptions never drops a mounted script');
+  for(const first of ['once','on']) {
+    let calls=0;
+    const fn=()=>calls++;
+    const second=first==='once'?'on':'once';
+    const u=w.current[first]('both',fn),v=w.current[second]('both',fn);
+    w.current[first]('both',fn);
+    await bus.emit('both');await bus.emit('both');
+    check(calls===3 && u!==v,'one regular and one once subscription survive in either order without duplicating '+first);
+    w.current.off('both',fn);await bus.emit('both');
+    check(calls===3,'off removes this listener after the once entry has fired');
+  }
+  const failed=script('broken',[
+    'const imported=await window.__yjImportHost("/scripts/events.js");',
+    'imported.eventSource.on("room",()=>window.results.push("failed"));',
+    'window.__yjWatchHostValue("name1",()=>window.results.push("failed-binding"));',
+    'window.late=eventOn;throw new Error("failed task");'
+  ].join('\n'));
+  await assert.rejects(failed,/failed task/);
+  w.late('room',()=>w.results.push('late'));
+  w.results.length=0;
+  rt.refreshHostBindings('name1');
+  await bus.emit('room');
+  check(w.results.join()==='A','failure revokes the task, its live imports and late callbacks only');
+  const cached=new Event('pagehide');
+  Object.defineProperty(cached,'persisted',{value:true});
+  lifecycle.dispatchEvent(cached);
+  w.results.length=0;
+  await bus.emit('room');
+  check(w.results.join()==='A','a cached document keeps the listener until actual disposal');
   lifecycle.dispatchEvent(new Event('pagehide'));
   w.addA('room',w.dispatchA);await bus.emit('room');
   check(w.results.join()==='A','page disposal revokes task registrations and late callbacks');

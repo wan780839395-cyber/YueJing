@@ -5382,6 +5382,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         private let pageWrites = StoryTavernPageWrites()
         private var newestWrite: UUID?
         private var closeTask: Task<Void, Never>?
+        private var finishingPreferences = false
         private var operations: [UUID: Task<Void, Never>] = [:]
         private var serviceOperations: [String: UUID] = [:]
 
@@ -5417,21 +5418,33 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
 
         func requestClose() {
             guard closeTask == nil else { return }
-            // Freeze acceptance, not the database operations already queued.
-            // Prompts, service requests and model calls are never part of this wait.
+            // A preferences POST may still be awaiting the previous receipt.
+            // Keep that bridge alive while refusing new actions and model calls.
             webView?.isUserInteractionEnabled = false
             cancelOperations()
-            let accepted = pageWrites.tail
+            finishingPreferences = true
             closeTask = Task { @MainActor [weak self] in
-                await accepted?.value
+                if let page = self?.webView { await Self.finishPreferences(in: page) }
+                guard !Task.isCancelled else { return }
+                self?.finishingPreferences = false
+                await self?.pageWrites.tail?.value
                 guard !Task.isCancelled, let self else { return }
                 self.parent.onClose()
+            }
+        }
+
+        static func finishPreferences(in page: WKWebView) async {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                page.__callAsyncJavaScript(
+                    "await window.__yjFinishPreferences?.();", arguments: [:], inFrame: nil, in: .page
+                ) { _, _ in done.resume() }
             }
         }
 
         func cancelClose() {
             closeTask?.cancel()
             closeTask = nil
+            finishingPreferences = false
         }
 
         private func startOperation(serviceCall: String? = nil, _ perform: @escaping @MainActor (Coordinator) async -> Void) {
@@ -5454,7 +5467,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         private func enqueueSave(_ operation: @escaping @MainActor () async -> Void) {
-            guard closeTask == nil else { return }
+            guard closeTask == nil || finishingPreferences else { return }
             let id = UUID()
             if newestWrite == nil { parent.onSavingChanged(true) }
             newestWrite = id
@@ -5468,8 +5481,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
-        init(parent: StoryTaskJSWebViewRepresentable) {
+        init(parent: StoryTaskJSWebViewRepresentable, preferenceStore: StoryPluginWebStorageStore = .shared) {
             self.parent = parent
+            self.preferenceStore = preferenceStore
             self.currentVersion = parent.version
             self.currentVariables = parent.variables
             super.init()
@@ -5567,14 +5581,15 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             webView.evaluateJavaScript(metadataPage.script, completionHandler: nil)
         }
 
+        private let preferenceStore: StoryPluginWebStorageStore
         private var preferencePage = StoryPluginWebStorageStore.Page()
 
         static func serializePersistedExtensionSettingsForJS(
             _ data: Data, rewindSessionID: UUID? = nil
         ) -> String {
             guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "{}" }
-            object.removeValue(forKey: "regexBinding_scriptId")
             removeProjectedGlobals(from: &object)
+            object = StoryTavernHostData.sanitized(object)
             if let rewindSessionID {
                 object = StoryTavernBrowserRuntime.sharedSwitches(object, duringRewindOf: rewindSessionID)
             }
@@ -5582,37 +5597,73 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         private static func removeProjectedGlobals(from settings: inout [String: Any]) {
+            settings.removeValue(forKey: "regexBinding_scriptId")
             settings.removeValue(forKey: "apiKey")
             settings.removeValue(forKey: "apiUrl")
             settings.removeValue(forKey: "preset_allowed_regex")
+            // Only the fields supplied by this host belong to the current
+            // projection. A similarly named key in a different owner is data.
+            for (owner, keys) in [
+                "LittleWhiteBox": ["presetTasks", "tasksEnabled"],
+                "xiaobai_ext": ["presetTasks", "scheduledTasks", "tasksEnabled"],
+                "connectionManager": ["profiles"]
+            ] {
+                guard var values = settings[owner] as? [String: Any] else { continue }
+                for key in keys { values.removeValue(forKey: key) }
+                settings[owner] = values
+            }
             guard var values = settings["variables"] as? [String: Any] else { return }
             values.removeValue(forKey: "global")
             settings["variables"] = values.isEmpty ? nil : values
         }
 
+        // A direct settings POST may contain only the calling extension.
+        // Merge those fields with this document's acknowledged view, never
+        // with another page's newer disk state or unrelated in-flight edits.
+        static func extensionSettingsRequest(
+            _ message: [String: Any], page: StoryPluginWebStorageStore.Page, staged: [String: Any]? = nil
+        ) -> [String: Any]? {
+            guard let values = message["data"] as? [String: Any] else { return nil }
+            guard message["patch"] as? Bool == true else { return values }
+            func merge(_ patch: [String: Any], into result: inout [String: Any]) {
+                for (key, value) in patch {
+                    if let child = value as? [String: Any], var old = result[key] as? [String: Any] {
+                        merge(child, into: &old)
+                        result[key] = old
+                    } else {
+                        result[key] = value
+                    }
+                }
+            }
+            guard var result = staged ?? (try? JSONSerialization.jsonObject(with: page.settings) as? [String: Any])
+            else { return nil }
+            merge(values, into: &result)
+            return result
+        }
+
+        static func replyToSettingsSave(_ message: [String: Any], in webView: WKWebView,
+                                        saved: Bool, pending: Bool = false) {
+            guard let id = message["callId"] as? String else { return }
+            let result = StoryTavernBrowserRuntime.payload(["saved": saved, "pending": pending])
+            let reply = "window.__stResolveHostCall?.(\(jsonLiteral(id)),\(result),null);void 0;"
+            webView.evaluateJavaScript(reply, completionHandler: nil)
+        }
+
         static func persistExtensionSettingsFromJS(
-            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page
+            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page,
+            to store: StoryPluginWebStorageStore = .shared
         ) -> Bool {
             var shared = rawDict
-            // Set by the active regex-binding helper at startup. A later
-            // preset or session may have a different helper for this role.
-            shared.removeValue(forKey: "regexBinding_scriptId")
             removeProjectedGlobals(from: &shared)
-            for key in ["LittleWhiteBox", "xiaobai_ext", "connectionManager"] {
-                guard var settings = shared[key] as? [String: Any] else { continue }
-                for injected in ["presetTasks", "scheduledTasks", "profiles"] {
-                    settings.removeValue(forKey: injected)
-                }
-                shared[key] = settings
-            }
             let dataOnly = StoryTavernHostData.sanitized(shared)
             guard JSONSerialization.isValidJSONObject(dataOnly),
                   let data = try? JSONSerialization.data(withJSONObject: dataOnly, options: [.sortedKeys]) else { return false }
-            return page.saveSettings(data)
+            return page.saveSettings(data, to: store)
         }
 
         static func persistWebStorageFromJS(
-            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page
+            _ rawDict: [String: Any], page: inout StoryPluginWebStorageStore.Page,
+            to store: StoryPluginWebStorageStore = .shared
         ) -> Bool {
             var normalized: [String: String] = [:]
             for (k, v) in rawDict {
@@ -5626,7 +5677,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     normalized[k] = str
                 } else { return false }
             }
-            return page.saveStorage(normalized)
+            return page.saveStorage(normalized, to: store)
         }
 
         func makeHTML(turns: [StoryTurn] = [], name1: String = "User", name2: String = "Character", catalogPayload: String = "{}") -> String {
@@ -5672,7 +5723,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let manualItemsPayload = StoryTavernBrowserRuntime.payload(manualItems)
             let chatPayload = Self.serializeChatForJS(turns: turns, name1: name1, name2: name2)
             let savedProfilesPayload = Self.serializeSavedProfilesForJS()
-            preferencePage.load()
+            preferencePage.load(from: preferenceStore)
             let persistedStoragePayload = StoryTavernBrowserRuntime.payload(preferencePage.storage)
             let persistedExtSettingsPayload = Self.serializePersistedExtensionSettingsForJS(preferencePage.settings)
             let presetNameJSON = Self.jsonLiteral(currentVersion.summary.name)
@@ -5685,7 +5736,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return nil }
                 let stripped = Self.stripTaskJSTag(from: trimmed)
-                let rewritten = Self.rewriteRelativeImports(in: stripped)
+                // Additional sources run directly in the document without
+                // the selected task's lexical bindings.
+                let rewritten = StoryTavernRemoteInstaller.rewriteHostImports(in: stripped)
                 return Data(rewritten.utf8).base64EncodedString()
             }
             let extraScriptsJSON: String = {
@@ -5802,8 +5855,6 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 let currentVariables = hydrateVariables(\(variablesPayload));
                 let currentGlobalVariables = hydrateVariables(\(globalVarsPayload));
                 function variablesType(opts) { return typeof opts === 'string' ? opts : opts?.type || 'chat'; }
-                const presetTaskMap = {};
-                presetTaskMap[presetName] = initialTasks;
 
                 function normalizeScriptButtons(list) {
                   if (!Array.isArray(list)) return [];
@@ -5841,17 +5892,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   }
                 }
                 window.__xbRenderScriptButtonsBar = renderScriptButtonsBar;
-                const extSettings = Object.assign({}, \(persistedExtSettingsPayload), {
-                  LittleWhiteBox: {
-                    tasksEnabled: \(tasksEnabledLiteral),
-                    presetTasks: presetTaskMap
-                  },
-                  xiaobai_ext: {
-                    tasksEnabled: \(tasksEnabledLiteral),
-                    presetTasks: presetTaskMap,
-                    scheduledTasks: initialTasks
-                  }
-                });
+                const extSettings = \(persistedExtSettingsPayload);
                 window.extension_settings = extSettings;
 
                 function postBridge(payload) {
@@ -5869,7 +5910,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   flushPendingStorage();
                   syncPresetEntriesToHost();
                   postBridge({ type: 'saveAllTasks', tasks: initialTasks });
-                  postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
+                  return runtime.savePreferences();
                 }
 
                 window.__stScriptModule = {
@@ -6175,7 +6216,8 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
 
                 \(StoryTavernBrowserRuntime.javascript)
                 const runtime = window.__yjInstall(
-                  {...\(StoryTavernBrowserRuntime.configuration(preset: currentVersion, sessionID: parent.sessionID, automatic: false)),catalog:\(catalogPayload),metadata:\(metadataPayload)},
+                  {...\(StoryTavernBrowserRuntime.configuration(preset: currentVersion, sessionID: parent.sessionID, automatic: false)),catalog:\(catalogPayload),metadata:\(metadataPayload),
+                   hostPreferences:{presetName,tasksEnabled:\(tasksEnabledLiteral),profiles:savedModelProfiles}},
                   initialTasks, \(manualItemsPayload), postBridge, (payload,progress,signal) => new Promise((resolve,reject)=>{
                     const callId = 'call_' + (nextHostCallId++);
                     pendingHostCalls[callId] = {resolve,reject,progress};
@@ -6324,6 +6366,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 // jQuery.ready. Keep first delivery in the same order as the
                 // resident page, before late subscriptions need event replay.
                 await window.__yjFlushDocumentReady?.();
+                await window.__yjRuntime.announceSettings();
                 await hostEvents.emit(hostTypes.APP_INITIALIZED);
                 await hostEvents.emit(hostTypes.APP_READY);
               })();
@@ -6334,9 +6377,18 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard closeTask == nil, message.frameInfo.isMainFrame, let webView, message.webView === webView,
+            guard message.frameInfo.isMainFrame, let webView, message.webView === webView,
                   let dict = message.body as? [String: Any],
                   let type = dict["type"] as? String else { return }
+            if closeTask != nil {
+                // A single saveSettings() posts task/preset data before its
+                // preference receipt. Finish that save without starting new actions.
+                guard finishingPreferences else { return }
+                switch type {
+                case "syncExtensionSettings", "syncWebStorage", "saveAllTasks", "syncPresetEntries", "savePreset": break
+                default: return
+                }
+            }
             switch type {
             case "clearPrompts":
                 StoryHostPromptInjectionStore.clear(sessionID: parent.sessionID, scope: nil)
@@ -6458,7 +6510,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     parent.onNotice(msg)
                 }
             case "setProps":
-                let targetName = (dict["name"] as? String) ?? parent.task.name
+                let targetName = (dict["name"] as? String) ?? parent.task.id
                 let props = (dict["props"] as? [String: Any]) ?? [:]
                 if let scope = dict["scope"] as? String, scope == "character" || scope == "global" {
                     guard var task = StoryTavernBrowserRuntime.task(targetName, scope: scope, preset: currentVersion, sessionID: parent.sessionID) else { return }
@@ -6564,16 +6616,15 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 }
             case "syncWebStorage":
                 if let items = dict["items"] as? [String: Any] {
-                    if !Self.persistWebStorageFromJS(items, page: &preferencePage) {
+                    if !Self.persistWebStorageFromJS(items, page: &preferencePage, to: preferenceStore) {
                         parent.onNotice(StoryTavernBrowserRuntime.issue("storage"))
                     }
                 }
             case "syncExtensionSettings":
-                if let rawSettings = dict["data"] as? [String: Any] {
-                    if !Self.persistExtensionSettingsFromJS(rawSettings, page: &preferencePage) {
-                        parent.onNotice(StoryTavernBrowserRuntime.issue("storage"))
-                    }
-                }
+                let raw = Self.extensionSettingsRequest(dict, page: preferencePage)
+                let saved = raw.map { Self.persistExtensionSettingsFromJS($0, page: &preferencePage, to: preferenceStore) } ?? false
+                Self.replyToSettingsSave(dict, in: webView, saved: saved)
+                if !saved { parent.onNotice(StoryTavernBrowserRuntime.issue("storage")) }
             case "saveMetadata":
                 guard let callID = dict["callId"] as? String else { return }
                 let sessionID = parent.sessionID
@@ -6692,10 +6743,12 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         private func applySetProps(targetName: String, props: [String: Any]) async {
             guard let service = parent.service else { return }
             var updated = currentVersion
-            guard let idx = updated.scheduledTasks.firstIndex(where: { $0.name == targetName || $0.id == targetName }) else {
+            // XBTasks.setProps resolves the name in the page and sends the ID.
+            guard let idx = updated.scheduledTasks.firstIndex(where: { $0.id == targetName }) else {
                 return
             }
             Self.mergeJSProps(props, into: &updated.scheduledTasks[idx])
+            guard updated != currentVersion else { return }
             do {
                 let saved = try await service.editStoryPreset(updated, replacing: currentVersion)
                 guard webView != nil, !Task.isCancelled else { return }
@@ -6708,19 +6761,27 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             }
         }
 
+        static func mergeTaskSettings(_ rows: [[String: Any]], into tasks: inout [StoryPresetScheduledTask]) {
+            let byID = Dictionary(grouping: tasks.indices) { tasks[$0].id }
+            for row in rows where (row["scope"] as? String ?? "preset") == "preset" {
+                let matches: [Int]
+                if let id = row["id"] as? String, !id.isEmpty {
+                    matches = byID[id] ?? []
+                } else {
+                    // Older save-all rows sometimes supplied only the name.
+                    guard let name = row["name"] as? String, !name.isEmpty else { continue }
+                    matches = tasks.indices.filter { tasks[$0].name == name }
+                }
+                guard matches.count == 1, let index = matches.first else { continue }
+                mergeJSProps(row, into: &tasks[index])
+            }
+        }
+
         private func applySaveAllTasks(_ tasksArray: [[String: Any]]) async {
             guard let service = parent.service else { return }
             var updated = currentVersion
-            var changed = false
-            for item in tasksArray where (item["scope"] as? String ?? "preset") == "preset" {
-                let id = (item["id"] as? String) ?? ""
-                let name = (item["name"] as? String) ?? id
-                if let idx = updated.scheduledTasks.firstIndex(where: { $0.id == id || $0.name == name }) {
-                    Self.mergeJSProps(item, into: &updated.scheduledTasks[idx])
-                    changed = true
-                }
-            }
-            guard changed, currentVersion != updated else { return }
+            Self.mergeTaskSettings(tasksArray, into: &updated.scheduledTasks)
+            guard currentVersion != updated else { return }
             do {
                 let saved = try await service.editStoryPreset(updated, replacing: currentVersion)
                 guard webView != nil, !Task.isCancelled else { return }
@@ -6927,7 +6988,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         }
 
         static func rewriteRelativeImports(in source: String) -> String {
-            StoryTavernRemoteInstaller.rewriteHostImports(in: source)
+            StoryTavernRemoteInstaller.rewriteScriptImports(in: source)
         }
 
         static func mergeJSProps(_ props: [String: Any], into task: inout StoryPresetScheduledTask) {

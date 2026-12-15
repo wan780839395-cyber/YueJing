@@ -1736,6 +1736,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 // accepted follow-up writes before tearing down its timers.
                 if flushOriginal {
                     _ = try? await self.webView.evaluateJavaScript(flush + "void 0;")
+                    guard stillUnowned() else { return }
+                    await StoryTaskJSWebViewRepresentable.Coordinator.finishPreferences(in: self.webView)
                 }
                 let settled: Bool? = await self.pageWrites.readSettled { true }
                 guard settled == true, stillUnowned() else { return }
@@ -3064,22 +3066,45 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
 
     private func handleBridgeMessage(_ rawBody: Any) {
-        guard personaReceiptPage != pageID else { return }
         guard let dict = rawBody as? [String: Any], dict["pageID"] as? String == pageID,
               let type = dict["type"] as? String,
               Self.acceptsCallback(type, fields: dict, phase: pendingPhaseID,
                                    turn: activeVirtualRequestContext?.turnReqID) else { return }
+        if personaReceiptPage == pageID {
+            if type == "syncExtensionSettings" {
+                StoryTaskJSWebViewRepresentable.Coordinator.replyToSettingsSave(dict, in: webView, saved: false)
+            }
+            return
+        }
         if type == "pluginSettingsChanged" {
             if workspace == nil, isInteractivePresented, !settingsRejected { settingsObserver?.refresh() }
             return
         }
-        if settingsRejected && (type == "syncWebStorage" || type == "syncExtensionSettings") { return }
+        if type == "syncExtensionSettings" {
+            typealias Coordinator = StoryTaskJSWebViewRepresentable.Coordinator
+            let paused = projection.map { !$0.running || $0.workspace.isSealed || rewinding } ?? false
+            guard !settingsRejected, !paused,
+                  let values = Coordinator.extensionSettingsRequest(dict, page: preferencePage, staged: projection?.settings) else {
+                Coordinator.replyToSettingsSave(dict, in: webView, saved: false)
+                return
+            }
+            if let projection {
+                projection.settings = values
+                Coordinator.replyToSettingsSave(dict, in: webView, saved: false, pending: true)
+            } else {
+                let saved = Coordinator.persistExtensionSettingsFromJS(values, page: &preferencePage)
+                Coordinator.replyToSettingsSave(dict, in: webView, saved: saved)
+                if !saved { reportStorageFailure() }
+            }
+            return
+        }
+        if settingsRejected && type == "syncWebStorage" { return }
 
         if let projection {
             if !projection.running || projection.workspace.isSealed {
                 switch type {
                 case "hookDone", "abortServiceFetch", "virtualBackendAbort": break
-                case "syncWebStorage", "syncExtensionSettings", "syncPresetEntries", "eventReceipt",
+                case "syncWebStorage", "syncPresetEntries", "eventReceipt",
                      "runtimeIssue", "helperProbe", "libraryLoaded", "refreshIframeHeights", "syncScriptButtons", "notice": return
                 default:
                     projection.needsReload = true
@@ -3411,14 +3436,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             if let items = dict["items"] as? [String: Any] {
                 if let projection { projection.storage = items }
                 else if !StoryTaskJSWebViewRepresentable.Coordinator.persistWebStorageFromJS(items, page: &preferencePage) {
-                    reportStorageFailure()
-                }
-            }
-
-        case "syncExtensionSettings":
-            if let raw = dict["data"] as? [String: Any] {
-                if let projection { projection.settings = raw }
-                else if !StoryTaskJSWebViewRepresentable.Coordinator.persistExtensionSettingsFromJS(raw, page: &preferencePage) {
                     reportStorageFailure()
                 }
             }
@@ -5234,13 +5251,6 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   headers: { 'Content-Type': 'application/json' }
                 });
               }
-              if (lower.indexOf('/api/settings/save') >= 0) {
-                postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
-                return new Response(JSON.stringify({ result: 'ok' }), {
-                  status: 200,
-                  headers: { 'Content-Type': 'application/json' }
-                });
-              }
               if (isMainBackendURL(urlStr)) {
                 const reqId = 'vreq_' + Date.now() + '_' + (++streamSerial) + '_' + Math.random().toString(36).slice(2, 8);
                 const signal = (init && init.signal) || (input && input.signal);
@@ -5344,14 +5354,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             }
             let currentVariables = hydrateDict(rawVariables);
             let currentGlobalVariables = hydrateDict(rawGlobalVariables);
-            const presetTaskMap = {};
-            presetTaskMap[presetName] = initialTasks;
-            const persistedExtRaw = \(persistedExtSettingsPayload);
-            const extSettings = Object.assign({}, persistedExtRaw, {
-              connectionManager: Object.assign({ enabled: true }, persistedExtRaw.connectionManager || {}, {profiles: \(savedProfilesPayload)}),
-              LittleWhiteBox: Object.assign({}, persistedExtRaw.LittleWhiteBox || {}, { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap }),
-              xiaobai_ext: Object.assign({}, persistedExtRaw.xiaobai_ext || {}, { tasksEnabled: \(tasksEnabledLiteral), presetTasks: presetTaskMap, scheduledTasks: initialTasks })
-            });
+            const extSettings = \(persistedExtSettingsPayload);
             window.extension_settings = extSettings;
             const pendingHostCalls = {};
             let nextHostCallId = 1;
@@ -5396,7 +5399,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               flushPendingStorage();
               const oai = window.__stOpenAIModule && window.__stOpenAIModule.oai_settings;
               if (oai) window.__yjSyncActivePreset(oai,postBridge);
-              postBridge({ type: 'syncExtensionSettings', data: window.__yjExtensionPreferences() });
+            }
+            function saveSettingsToHost() {
+              syncPresetEntriesToHost();
+              return runtime.savePreferences();
             }
             window.syncPresetEntriesToHost = syncPresetEntriesToHost;
             // Keep the same listener table for streaming and page imports.
@@ -5450,8 +5456,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               postBridge({ type: 'syncScriptButtons', buttons: visibleNames });
             }
             window.__stScriptModule = {
-              saveSettings: syncPresetEntriesToHost,
-              saveSettingsDebounced: syncPresetEntriesToHost,
+              saveSettings: saveSettingsToHost,
+              saveSettingsDebounced: saveSettingsToHost,
               eventSource: stEventSource,
               event_types: stEventTypes
             };
@@ -5755,8 +5761,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                   injectPrompts: hostHelper.injectPrompts,
                   uninjectPrompts: hostHelper.uninjectPrompts,
                   stopGeneration: hostHelper.stopGeneration,
-                  saveSettings: syncPresetEntriesToHost,
-                  saveSettingsDebounced: syncPresetEntriesToHost
+                  saveSettings: saveSettingsToHost,
+                  saveSettingsDebounced: saveSettingsToHost
                 };
               }
             };
@@ -5787,6 +5793,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 postBridge({...payload,callId});
               });
             const runtime = window.__yjInstall({...\(runtimeConfig),catalog:\(catalogPayload),metadata:\(metadataPayload),
+              hostPreferences:{presetName,tasksEnabled:\(tasksEnabledLiteral),profiles:\(savedProfilesPayload)},
               flushSettingsStorage:flushPendingStorage,
               acceptChatVariables:values=>{currentVariables=values;}
             }, initialTasks, \(scriptsArrayJSON), postBridge, nativePageCall, requestAgentEnvelope);
@@ -5832,6 +5839,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               try {
                 if (!bootPromise) bootPromise = window.__yjHostDOMReady.then(()=>runtime.boot())
                   .then(()=>window.__yjFlushDocumentReady?.())
+                  .then(()=>runtime.announceSettings())
                   .then(()=>stEventSource.emit(stEventTypes.APP_INITIALIZED))
                   .then(()=>stEventSource.emit(stEventTypes.APP_READY));
                 await bootPromise;
