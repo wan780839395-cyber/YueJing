@@ -8,8 +8,8 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "name": "testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
     },
     {
       "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry",
@@ -24,6 +24,14 @@
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDraftEditorPreservesUnsentChangesOnReopen"
+    },
+    {
       "name": "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
@@ -32,12 +40,28 @@
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
+      "name": "testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
       "name": "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
+      "name": "testStoryFailureSheetsReopenOnePreviewBeforeSending",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "name": "testStoryColdLaunchFromExploreAndReentry",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "name": "testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "name": "testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
     }
   ],
   "build_timeout_seconds": 900,
@@ -252,45 +276,70 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "f1887d8bb79742e1bcc0c12e9032af7523b9b5a5daed1f6403f6237f4316b49f",
+  "expanded_sha256": "ce365da0065823098a859cce7f309d04728c311458afc22183888daaa3e71ee7",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "25cfd2cd417a2fc2b4d19f873cf6329af0035bde",
+        "run_id": "49637588084",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "2204b550fc71c8e56e0066b04afe6838b983caefe92168133b170acfeb14892b",
+        "evidence_sha256": "9d933bf96f68931ec5cfc810063d02d9263bf8114afdf2be20910c77e7bce3b3",
+        "groups": {
+          "2": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99",
+          "3": "ef94e0ad5b8b99987eb9f6efb46fdeb8cf30a60d16f3251ae24ff2279016809e",
+          "4": "df5859a21ed7f5cc0a9042215df9182169cb7908ac169d86ba75c26b2cf3b47f",
+          "5": "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7",
+          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
+          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      },
+      {
+        "source": "25cfd2cd417a2fc2b4d19f873cf6329af0035bde",
+        "run_id": "49637588084",
+        "partition": "YueJingUI",
+        "artifact_sha256": "0bb1048195e710ae37e1624695612a150ac3cd92e96fe3b6c3fe44cc9e2efa0f",
+        "evidence_sha256": "a1fb55f7a4d3b157b31096c9db0af15dc5a23295fe782407fbbcc9efd3378ffd",
+        "groups": {
+          "1": "4e1bf04540ee61627acee9fad07d9a6e00a8572a50fe510b239b584b5386831a",
+          "2": "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7",
+          "3": "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204",
+          "4": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
+          "5": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
+          "6": "deb154e9fd596c65ea960180e559a443fd6a6cd31321f0d10362e529ea80d9ec",
+          "7": "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d",
+          "8": "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309",
+          "9": "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de",
+          "10": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "11": "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4",
+          "12": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
+          "13": "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7",
+          "14": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab",
+          "15": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
+          "16": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
+          "17": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
+          "18": "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6",
+          "19": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
+          "20": "5db26c62ddb1f4d8e64debbf6d71d55933a029fd23471b35f109313959034e94"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        12,
-        14,
-        15,
-        16,
-        17
+        1
       ],
       "YueJingUI": [
-        8,
-        9,
-        10,
-        11,
-        13,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
         29,
         30,
-        31,
-        32
+        35,
+        36,
+        37,
+        38
       ]
     }
   }
