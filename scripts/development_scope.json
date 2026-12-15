@@ -258,45 +258,55 @@
   ],
   "expanded_sha256": "1b8aa5c5b9a58b4afdccbbc9dc30ef92342675384ee4ab3b4e7c0ed1bd1309d7",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "c9b738372bcc1a7e57f054bad99749b783a19c46",
+        "run_id": "49488817819",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "8805ee595041457ceabcfe5fa0f5a9ad68881f8c357b5a4178191e0ad41e73fa",
+        "evidence_sha256": "4cad771896ea3ebf38062b1dc45bc185501285d2b43abe8cfe8e07453643de55",
+        "groups": {
+          "1": "d40338de7ea6c3f7d9b3675924471abcc25e395c7e0fb7d4f30139c86a8613d1",
+          "3": "8f03f337b02700f91e569df04f767947adf95019e0c8274a189a3fef9223d7fc",
+          "4": "81a1722faea7651e96f87dc8a660437477ed6109ec9b36fcd7e5fc8998d75372",
+          "5": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
+          "6": "f6c1673f4ffbe00368853feca525912ff605cb0e219fd4b12cf39aea7950f103",
+          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        12,
-        14,
-        15,
-        16,
-        17
+        2
       ],
       "YueJingUI": [
         26,
-        28,
-        13,
-        19,
+        8,
+        30,
         31,
-        32,
+        33,
         9,
-        21,
+        10,
+        11,
         22,
         23
       ],
       "YueJingUI-2": [
-        8,
         25,
         27,
+        28,
         29,
-        20,
-        30,
-        33,
-        10,
-        11,
+        32,
+        13,
         18,
+        19,
+        20,
+        21,
         24
       ]
     }

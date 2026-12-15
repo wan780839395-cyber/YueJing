@@ -771,14 +771,33 @@ final class ReadingFlowUITests: XCTestCase {
             }
             let toggle = openMiddle()
             let start = toggle.frame.midY
+            @MainActor func checkSavedSwitch(renamed: Bool, line: UInt = #line) {
+                // This row was already on screen. isHittable also requires existence.
+                // Resolving it twice in one poll can exhaust the waiter on a long list.
+                let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    toggle.isHittable
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed,
+                               "保存后原位置的条目开关应可直接点击", line: line)
+                do {
+                    // Read position, name and switch state from the same accessibility tree.
+                    let row = try toggle.snapshot()
+                    XCTAssertEqual(row.identifier, "story.preset.entry.toggle.14", line: line)
+                    XCTAssertEqual(row.frame.midY, start, accuracy: 2, line: line)
+                    XCTAssertTrue(row.isEnabled, line: line)
+                    XCTAssertEqual(row.value as? String, "0", line: line)
+                    if renamed { XCTAssertTrue(row.label.contains("R"), line: line) }
+                } catch {
+                    XCTFail("保存后无法读取原位置的条目开关：\(error)", line: line)
+                }
+            }
             XCTAssertEqual(toggle.value as? String, "1")
             let control = toggle.switches.firstMatch
             self.waitHittable(control)
             control.tap()
             let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '0' AND enabled == 1"), object: toggle)
             XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
-            self.waitHittable(toggle)
-            XCTAssertEqual(toggle.frame.midY, start, accuracy: 2)
+            checkSavedSwitch(renamed: false)
             let edit = app.buttons["story.preset.entry.edit.14"]
             self.waitHittable(edit)
             edit.tap()
@@ -792,10 +811,7 @@ final class ReadingFlowUITests: XCTestCase {
             self.waitHittable(save)
             save.tap()
             self.requireGone(name)
-            self.waitHittable(toggle)
-            XCTAssertEqual(toggle.frame.midY, start, accuracy: 2)
-            XCTAssertTrue(toggle.label.contains("R"))
-            XCTAssertEqual(toggle.value as? String, "0")
+            checkSavedSwitch(renamed: true)
             app.terminate()
             app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
             app.launch()
