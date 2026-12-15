@@ -8,6 +8,14 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
+    },
+    {
+      "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
       "name": "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
@@ -24,15 +32,7 @@
       "name": "testStoryDraftEditorPreservesUnsentChangesOnReopen"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
-    },
-    {
       "name": "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
@@ -276,7 +276,7 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "6d26f092d294432c322564a86b3eb367eb9f29cd07cfcea592ac922ed700b3dd",
+  "expanded_sha256": "ff970b11bbeb4dff8f685b2d1860fc68bf63522b0bdb8216e273c438f0281836",
   "schedule": {
     "history": [],
     "jobs": {
@@ -302,8 +302,8 @@
         22,
         23,
         24,
-        28,
-        31,
+        26,
+        30,
         32,
         34,
         35,
@@ -316,10 +316,10 @@
         19,
         20,
         25,
-        26,
         27,
+        28,
         29,
-        30,
+        31,
         33,
         37,
         38

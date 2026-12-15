@@ -1022,6 +1022,86 @@ struct StoryTavernBrowserTests {
                 closed.fulfill()
             }
         )
+        try await runClosingTask(panel, store: store, closed: closed)
+        let reopened = StoryPluginWebStorageStore(directory: directory).loadExtensionSettingsJSONData()
+        #expect(atClose == reopened)
+        let data = try #require(JSONSerialization.jsonObject(with: reopened) as? [String: Any])
+        #expect(data["orchard"] as? [String: Int] == ["a": 2, "b": 3])
+        #expect(data["neighbour"] as? [String: Bool] == ["visible": true])
+    }
+
+    // Close from the toolbar immediately after two preset taps. Both native
+    // receipts must arrive, and reopening the database must show the last tap.
+    @Test func webKitManualClosePersistsTheLastQueuedPromptChoice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = LibraryService(store: try LibraryStore(root: root))
+        let script = #"""
+        <<taskjs>>
+        const choose=(mode,body)=>{
+          const value=TavernHelper.getPreset('in_use');
+          value.extensions.weather.mode=mode;
+          value.prompts.find(row=>row.identifier==='lead').content=body;
+          return TavernHelper.replacePreset('in_use',value);
+        };
+        const first=choose('rain','Rain at noon');
+        const last=choose('mist','Mist at dusk');
+        window.webkit.messageHandlers.dismissPanel.postMessage('closing');
+        const receipts=await Promise.all([first,last]);
+        const ok=receipts.every(r=>r.saved && !r.pending) &&
+          TavernHelper.getPreset('in_use').extensions.weather.mode==='mist';
+        window.webkit.messageHandlers.testReceipt.postMessage(ok?'ok':'missing preset receipt');
+        <</taskjs>>
+        """#
+        let task = StoryPresetScheduledTask(
+            id: "synthetic-choice", name: "Weather", commands: script, interval: 1, floorType: "all",
+            triggerTiming: "manual", disabled: false, buttonActivated: false, autoEnabled: false,
+            extractRegex: "", scaffold: []
+        )
+        let original = #"""
+        {"name":"Harbor","prompts":[{"identifier":"lead","role":"system","content":"Sun at dawn"},
+          {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"lead","enabled":true},
+          {"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"weather":{"mode":"sun","packs":{"sun":{"lead":"Sun at dawn"},
+          "rain":{"lead":"Rain at noon"},"mist":{"lead":"Mist at dusk"}}}}}
+        """#
+        var parsed = try StoryPresetParser.parse(Data(original.utf8), fallbackName: "Harbor")
+        try #require(parsed.summary.canSelect)
+        parsed.scheduledTasks = [task]
+        let preset = try await service.store.saveStoryPreset(parsed)
+        let session = try await service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "港口",
+                                                   presetID: preset.summary.id)
+        let closed = XCTestExpectation(description: "Both preset choices finished before dismissal")
+        var committed: [String] = []
+        var atClose: [String] = []
+        let panel = StoryTaskJSWebViewRepresentable(
+            sessionID: session.id, task: task, version: preset, variables: [:], service: service,
+            onNotice: { _ in }, onRunningChanged: { _ in },
+            onVersionUpdated: { version in
+                if let lead = version.entries.first(where: { $0.identifier == "lead" }) {
+                    committed.append(lead.content)
+                }
+            }, onVariablesUpdated: { _ in },
+            onClose: {
+                atClose = committed
+                closed.fulfill()
+            }
+        )
+        let store = StoryPluginWebStorageStore(directory: root.appendingPathComponent("preferences"))
+        try await runClosingTask(panel, store: store, closed: closed)
+        #expect(atClose == ["Rain at noon", "Mist at dusk"])
+        #expect(atClose == committed)
+        let reopened = try LibraryStore(root: root)
+        let saved = try await reopened.storyPreset(id: preset.summary.id)
+        let weather = try #require(saved.promptExtensionsForHost["weather"] as? [String: Any])
+        #expect(weather["mode"] as? String == "mist")
+        #expect(saved.entries.first(where: { $0.identifier == "lead" })?.content == "Mist at dusk")
+        #expect(saved.entries.map(\.identifier) == ["lead", "chatHistory"])
+    }
+
+    private func runClosingTask(_ panel: StoryTaskJSWebViewRepresentable, store: StoryPluginWebStorageStore,
+                                closed: XCTestExpectation) async throws {
         let coordinator = StoryTaskJSWebViewRepresentable.Coordinator(parent: panel, preferenceStore: store)
         let dismiss = Probe(), done = Probe()
         dismiss.onReceipt = { coordinator.requestClose() }
@@ -1053,11 +1133,6 @@ struct StoryTavernBrowserTests {
         try #require(result == .completed)
         #expect(dismiss.status == "closing")
         #expect(done.status == "ok")
-        let reopened = StoryPluginWebStorageStore(directory: directory).loadExtensionSettingsJSONData()
-        #expect(atClose == reopened)
-        let data = try #require(JSONSerialization.jsonObject(with: reopened) as? [String: Any])
-        #expect(data["orchard"] as? [String: Int] == ["a": 2, "b": 3])
-        #expect(data["neighbour"] as? [String: Bool] == ["visible": true])
     }
 
     // Saving one panel must not discard another panel's options with the

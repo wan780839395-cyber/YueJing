@@ -4292,7 +4292,8 @@ enum StoryTavernBrowserRuntime {
       }
       window.__yjSyncActivePreset=(oai,send)=>{
         if(presetWrite) {
-          queuedPresetSync=()=>window.__yjSyncActivePreset(oai,send);
+          // Coalesce repeated requests without losing the receipt awaited by dismissal.
+          queuedPresetSync=Object.assign(queuedPresetSync || {},{oai,send});
           return;
         }
         const prompts=Array.isArray(oai.prompts)?oai.prompts:[];
@@ -4328,7 +4329,9 @@ enum StoryTavernBrowserRuntime {
           if(queuedPresetSync) {
             const sync=queuedPresetSync;
             queuedPresetSync=null;
-            sync();
+            window.__yjSyncActivePreset(sync.oai,sync.send);
+            // The flush can start a controller save of its own.
+            sync.receipt=presetWrite;
           }
         };
         const done=write.then(finish,finish);
@@ -5261,7 +5264,9 @@ enum StoryTavernBrowserRuntime {
       // timer, a generation or an extension's SETTINGS_UPDATED promise.
       Object.defineProperty(window,'__yjFinishPreferences',{value:async()=>{
         await Promise.resolve();
-        await Promise.all([...preferenceWrites]);
+        const sync=queuedPresetSync;
+        await Promise.all([presetWrite,...preferenceWrites]);
+        await sync?.receipt;
       }});
       // Keep module imports and getContext on the same page-owned values.
       // In particular a variable write must be visible to both APIs before

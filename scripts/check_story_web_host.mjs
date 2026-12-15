@@ -1698,7 +1698,7 @@ async function verifyPromptController(manual) {
     prompt_order:[{character_id:100001,order:[{identifier:'lead',enabled:true},{identifier:'tail',enabled:false},
       {identifier:'chatHistory',enabled:true}]}],
     extensions:{weather:{mode:'day',packs:{day:{lead:'dawn',tail:'rain'},night:{lead:'dark',tail:'stars'}},custom:{}}}};
-  const opened=async settings=>{
+  const opened=async (settings,holdPreset=false)=>{
     const messages=[];
     let accept=true;
     const page={URL,TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
@@ -1707,7 +1707,7 @@ async function verifyPromptController(manual) {
       webkit:{messageHandlers:{xbTaskBridge:{postMessage(message){
         messages.push(structuredClone(message));
         if(message.type==='syncExtensionSettings')queueMicrotask(()=>page.__stResolveHostCall(message.callId,{saved:true},null));
-        if(message.type==='savePreset')queueMicrotask(()=>page.__stResolveHostCall(message.callId,
+        if(message.type==='savePreset' && !holdPreset)queueMicrotask(()=>page.__stResolveHostCall(message.callId,
           {saved:accept,pending:false},accept?null:'Preset changed'));
       }}}}};
     page.window=page;
@@ -1799,6 +1799,36 @@ async function verifyPromptController(manual) {
     taps[1].prompts[0].content==='dawn' && flush?.prompts[0].content==='dawn' &&
     quick.helper.getPreset('in_use').extensions.weather.mode==='day',
     'two fast switches restore the previous pack on the page and in storage even when a settings flush overlaps');
+  // The toolbar can dismiss a page while the second switch is still queued
+  // in JS. Hold only native preset replies, leaving the real save path intact.
+  for(const kind of ['direct','sync','overlap','veto','later']) {
+    const panel=await opened(initial,true);
+    const original=panel.helper.getPreset('in_use');
+    const first=panel.helper.replacePreset('in_use',structuredClone(next));
+    const sync=()=>{
+      panel.ctx.chatCompletionSettings.extensions.weather.mode='cloudy';
+      return panel.ctx.saveSettings();
+    };
+    let second=kind==='direct'?panel.helper.replacePreset('in_use',original):kind==='later'?null:sync();
+    let closed=false;
+    const close=panel.page.__yjFinishPreferences().then(()=>{closed=true;});
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    const posts=()=>panel.messages.filter(m=>m.type==='savePreset');
+    const reply=(i,ok)=>panel.page.__stResolveHostCall(posts()[i].callId,{saved:ok,pending:false},ok?null:'Preset changed');
+    await tick();
+    verify(!closed && posts().length===1 && posts()[0].extensionChanges.weather.mode==='night',
+      'dismissal keeps the bridge open while the first controller save is outstanding');
+    if(kind==='later')second=sync();
+    if(kind==='overlap')second=Promise.all([second,sync()]);
+    reply(0,true);
+    await tick();
+    verify(posts().length===2 && posts()[1].extensionChanges.weather.mode===(kind==='direct'?'day':'cloudy') &&
+      closed===(kind==='later'),'wait for an already requested sync, never a future settings callback');
+    reply(1,kind!=='veto');
+    await tick();
+    verify(closed && posts().length===2,'successful and rejected replies both release dismissal without replay');
+    await Promise.all([first,second,close]);
+  }
   const editing=await opened(initial);
   const switching=editing.helper.replacePreset('in_use',structuredClone(next));
   editing.ctx.chatCompletionSettings.extensions.weather.custom={note:'newer'};
