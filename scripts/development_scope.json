@@ -421,6 +421,22 @@
           "14": "0ea1f595fb5ae2817fbfe89c9094abfe7f63a3684689bb1ff90538c1594dfa22",
           "15": "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd"
         }
+      },
+      {
+        "source": "7243f058e1b50757435eef2a4a5f3c4e2cb7745a",
+        "run_id": "49434325269",
+        "partition": "YueJingUI-2",
+        "artifact_sha256": "f7cf7b68407d70d81620fb82f22c7a12920e1f32fbda40eb799a91f4c5ca3d3b",
+        "evidence_sha256": "d262a64d36861f96f629604d38d1de79d99111fe408abfbf1a5e7bfc505bd448",
+        "groups": {
+          "1": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
+          "3": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab",
+          "4": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
+          "5": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
+          "6": "deb154e9fd596c65ea960180e559a443fd6a6cd31321f0d10362e529ea80d9ec",
+          "7": "259417afd9229fbd7f98e6b2f3ed0f29dfaf99d9af376c2644de4272f133ae74",
+          "8": "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515"
+        }
       }
     ],
     "jobs": {
@@ -428,24 +444,15 @@
         17
       ],
       "YueJingUI": [
-        53,
         23,
+        9,
+        53,
         19,
         24,
         42,
         47,
         48,
         51
-      ],
-      "YueJingUI-2": [
-        56,
-        9,
-        46,
-        39,
-        11,
-        13,
-        25,
-        44
       ]
     }
   }
