@@ -8,8 +8,8 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
+      "name": "testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
       "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry",
@@ -24,44 +24,12 @@
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryDraftEditorPreservesUnsentChangesOnReopen"
-    },
-    {
       "name": "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
-      "name": "testStoryPluginSettingsSaveOnlyTheFieldPersistedByThePluginAcrossRelaunch",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryFailureSheetsReopenOnePreviewBeforeSending",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryColdLaunchFromExploreAndReentry",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryRegenerationFollowsManualTailDuringSilenceAndRespectsReading",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
     }
   ],
   "build_timeout_seconds": 900,
@@ -276,7 +244,7 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "ce365da0065823098a859cce7f309d04728c311458afc22183888daaa3e71ee7",
+  "expanded_sha256": "ee2549bf435314be90deb4cbb047cd9ceae86d24925e2a93a9261d75a5577cdf",
   "schedule": {
     "history": [],
     "jobs": {
@@ -295,34 +263,24 @@
         17
       ],
       "YueJingUI": [
+        8,
+        9,
         10,
+        11,
         13,
+        18,
         19,
+        20,
         21,
+        22,
+        23,
         24,
         25,
         26,
         27,
         28,
-        30,
-        34,
-        35,
-        38
-      ],
-      "YueJingUI-2": [
-        8,
-        9,
-        11,
-        18,
-        20,
-        22,
-        23,
         29,
-        31,
-        32,
-        33,
-        36,
-        37
+        30
       ]
     }
   }
