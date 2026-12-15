@@ -17,7 +17,14 @@ TESTS = ROOT / 'Tests' / 'ReaderDomainTests'
 UPDATE = re.search(r'db\.execute\(sql: "(UPDATE storyPresetVersions SET name=[^"]+)"', SOURCE)[1]
 REPAIR = re.search(r'db\.execute\(sql: "(UPDATE storyPresetVersions SET snapshot=[^"]+)"', SOURCE)[1]
 FIXTURES = re.findall(r'#"""(.*?)"""#', (TESTS / 'StoryPresetRoundTripTests.swift').read_text(encoding='utf8'), re.S)
-TEMPLATES = re.findall(r'#"""(.*?)"""#', (TESTS / 'StoryPresetTemplateTests.swift').read_text(encoding='utf8'), re.S)
+TEMPLATE_SOURCE = (TESTS / 'StoryPresetTemplateTests.swift').read_text(encoding='utf8')
+
+
+def template_fixture(test=None):
+    # Bind each assertion to the Swift scenario that owns its input.
+    section = TEMPLATE_SOURCE.split(f'@Test func {test}(', 1)[1] if test else TEMPLATE_SOURCE
+    raw, = re.findall(r'#"""(.*?)"""#', section.partition('@Test')[0], re.S)
+    return json.loads(raw)
 
 
 class PresetRoundTripOffline(unittest.TestCase):
@@ -181,7 +188,9 @@ assert.equal(compile("(x)", "g")("x!", "$'", []), "!!");
         self.assertIn('task.isDue(after:', (DOMAIN / 'LibraryStore.swift').read_text(encoding='utf8'))
 
     def test_synthetic_slot_and_conflict_fixtures(self):
-        settings, mirror, edit = [json.loads(value) for value in TEMPLATES]
+        settings = template_fixture()
+        mirror = template_fixture('regexMirrorsChooseOneVersionAndPreserveBothExports')
+        edit = template_fixture('completeRegexScriptsUseBareJSFirstMatchAndExplicitEditScope')
         prompts = {row['identifier']: row for row in settings['prompts']}
         order = settings['prompt_order'][0]['order']
         self.assertTrue(order[0]['enabled'])
@@ -195,6 +204,19 @@ assert.equal(compile("(x)", "g")("x!", "$'", []), "!!");
         self.assertEqual(primary.keys() & binding.keys(), {'A'})
         self.assertNotEqual(primary['A']['disabled'], binding['A']['disabled'])
         self.assertEqual({row['runOnEdit'] for row in edit['extensions']['regex_scripts']}, {True, False})
+
+    def test_depth_and_empty_placement_inputs_are_distinct(self):
+        depth = template_fixture('prefillReservesReplyBeforeDepthAndGroupsOnlyMatchingPresetEntries')
+        absolute = [p for p in depth['prompts'] if p.get('injection_position') == 1]
+        self.assertEqual({p['injection_depth'] for p in absolute}, {0, 1})
+        self.assertEqual({p['role'] for p in absolute}, {'assistant', 'user', 'system'})
+        self.assertEqual([p['content'] for p in absolute if p.get('injection_trigger') == ['continue']], ['S2'])
+        source = template_fixture('explicitlyEmptyRegexPlacementSurvivesPermissionReloadAndCardExport')
+        rules = {r['id']: r for r in source['extensions']['regex_scripts']}
+        self.assertNotIn('placement', rules['legacy'])
+        self.assertEqual(rules['empty']['placement'], [])
+        self.assertEqual(rules['write']['placement'], [])
+        self.assertEqual(rules['active']['placement'], [1])
 
     def test_slot_and_visible_depth_integration_sources(self):
         generation = (DOMAIN / 'StoryGeneration.swift').read_text(encoding='utf8')

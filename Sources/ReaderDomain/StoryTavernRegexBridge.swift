@@ -43,6 +43,7 @@ public struct StoryTavernRegexBridge: Sendable {
                 "stages": rule.stages.map(\.rawValue), "placement": rule.placement, "trimStrings": rule.trimStrings,
                 "substituteRegex": rule.substituteRegex, "run_on_edit": rule.runOnEdit == true, "tavern": rule.isScript
             ]
+            row["empty_placement"] = rule.explicitEmptyPlacement
             row["min_depth"] = rule.minDepth
             row["max_depth"] = rule.maxDepth
             return row

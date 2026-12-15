@@ -407,6 +407,21 @@ await assert.rejects(isolated.STscript('/xbgenraw top64='+top64));
   verify(regex.getRegexedString(sample,2,{isMarkdown:true,depth:'0'})===rendered&&
     regex.getRegexedString(sample,2,{isMarkdown:true,depth:0})===sample,'only numeric message depths constrain Tavern regexes');
   verify(regex.formatAsTavernRegexedString('','ai_output','display',{depth:1})==='','an empty input cannot trigger a zero-width replacement');
+  const unplaced=fixture();
+  unplaced.TavernHelper.getLoadedPresetName=()=>'Named';
+  const empty={scope:'preset',enabled:true,stages:['display','promptHistory'],placement:[],empty_placement:true,
+    tavern:true,find_regex:'/x/g',replace_string:'changed'};
+  const inherited={scope:'preset',enabled:true,stages:['display'],placement:[],find_regex:'/old/g',replace_string:'legacy'};
+  await unplaced.__yjInstall({preset:'approved',catalog:{presetRegexOwner:'approved',
+    presetRegexes:[empty,inherited,{...inherited,stages:['source']},{...empty,placement:[2],empty_placement:false,find_regex:'/legacy/g'}]}},
+    [],[],()=>{},async()=>{}).boot();
+  const projected=unplaced.getTavernRegexes('preset');
+  verify(projected[0].enabled&&Object.values(projected[0].source).every(v=>!v)&&projected[1].source.ai_output,
+    'explicitly clearing placements does not switch off the rule or widen its displayed scope');
+  verify(unplaced.getRegexedString('x old y',2,{isMarkdown:true})==='x changed y'&&
+    unplaced.getRegexedString('x old y',1,{isMarkdown:true})==='x legacy y'&&
+    unplaced.getRegexedString('x old y',1,{isPrompt:true})==='x old y'&&
+    unplaced.getRegexedString('x old y',2)==='x old y','an implicit legacy display scope never grants source writes');
   const native=fixture();
   const nativeTask={id:'template',name:'client',scope:'preset',commands:'',autoEnabled:true};
   const host=native.__yjInstall({manual:true,session:'one'},[nativeTask],[],()=>{},async (request,progress)=>{
@@ -897,6 +912,24 @@ for(const manual of [false,true]){
   verify(!probe.ok&&!messages.some(m=>['serviceFetch','virtualExternalFetch','virtualBackendFetch'].includes(m.type)),'local APIs and status checks never reach server or model');
   await page.STscript('/pass "key=recheck | /send" | /setvar key=guard {{pipe}}');
   verify(page.getVariables('chat').guard==='key=recheck | /send'&&!messages.some(m=>m.type==='composeInput'),'pipe content cannot add arguments or commands');
+  await page.STscript('/setvar key=items [7] | /setglobalvar key=items [2] | /addvar key=items 3 | /incvar items | /decglobalvar items');
+  verify(JSON.stringify(page.getVariables('chat').items)==='[7,"3",1]'&&JSON.stringify(page.getVariables('global').items)==='[2,-1]'&&
+    context.variables.local.get('items')==='[7,"3",1]'&&context.variables.global.get('items')==='[2,-1]',
+    'slash actions preserve the two array scopes and distinguish explicit text from numeric steps');
+  const label=await page.STscript('/setvar key=label red | /incvar label | /decvar label');
+  verify(label==='red1-1'&&page.getVariables('chat').label===label,'a text variable keeps its prefix when a slash step is applied');
+  await page.STscript('/setvar key=rank 0 | /setglobalvar key=rank 03.00 | /addvar key=rank 级 | /addglobalvar key=rank 级');
+  verify(context.variables.local.get('rank')==='级' && context.variables.global.get('rank')==='3级',
+    'slash add reads numeric prefixes just like the variables module');
+  for (const type of ['chat','global']) {
+    const opts={type};
+    page.setVariable('boat','keep',opts);
+    page.setVariable('boat.deck','A',opts);
+    verify(page.getVariable('boat',opts)==='keep'&&page.getVariable('boat.deck',opts)==='A',
+      'a dotted variable cannot replace a scalar parent in '+type);
+    verify(page.deleteVariable('boat.deck',opts).delete_occurred&&page.getVariable('boat',opts)==='keep',
+      'deleting the literal name leaves the original scalar in '+type);
+  }
   await page.STscript('/pass note | /inject id=fixture position=chat depth=2');
   verify(messages.some(m=>m.type==='injectPrompts'&&m.items[0].position==='in_chat'&&m.items[0].content==='note'),'host injection pipe reaches native handler');
   const slashModule = await page.__yjImportHost('../../../slash-commands/SlashCommandArgument.js');

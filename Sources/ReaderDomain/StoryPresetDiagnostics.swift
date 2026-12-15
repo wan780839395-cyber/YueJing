@@ -55,7 +55,7 @@ public enum StoryPresetDiagnostics: Sendable {
         var cleaners: [String] = [], removers: [String] = [], cards: [String] = [], frontend: [String] = [], suspicious: [String] = []
         var thoughtTemplates: [String] = []
         var usesBridge = entries.contains(where: interactive)
-        for rule in rules where rule.enabled {
+        for rule in rules where rule.enabled && rule.explicitEmptyPlacement != true {
             let one = StoryRegexPipeline().addingPresetRules([rule])
             if one.rules.isEmpty || one.rules.contains(where: { $0.pattern.firstMatch(in: "", range: NSRange(location: 0, length: 0)) != nil }) {
                 suspicious.append(rule.name)

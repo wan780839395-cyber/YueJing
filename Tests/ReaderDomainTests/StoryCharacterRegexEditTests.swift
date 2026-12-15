@@ -124,6 +124,35 @@ struct StoryCharacterRegexEditTests {
         }
     }
 
+    // An imported row with no selected placement may travel back unchanged
+    // beside an edited rule. It must neither block that edit nor start matching.
+    @Test func untouchedEmptyPlacementSurvivesScopedEditsAndOldSnapshots() async throws {
+        let row: Object = ["findRegex": "/west/g", "replaceString": "wrong", "markdownOnly": true, "placement": [Int]()]
+        let idle = try #require(StoryTavernCardParser.regexRule(row))
+        let active = StoryRegexRule(name: "port", pattern: "/west/g", replacement: "old", enabled: true,
+                                    stages: [.display], placement: [2], scriptID: "port")
+        var card = StoryCastMember(name: "Kai").card
+        card.regexRules = [idle, active]
+        var cast = StoryCast(playerName: "Ada")
+        cast.add(.init(card: card))
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "", roleKind: .original,
+            roleName: "Ada", premise: "", opening: "", presetID: nil, createdAt: Date(), profile: cast.applying(to: .init()))
+        let edit = try #require(await Edit.capture(session))
+        var list = try rows(edit)
+        list[1]["replaceString"] = "new"
+        let changed = try edit.replacement(list, avatar: edit.avatar, revision: edit.revision)
+        #expect(changed.first == idle && changed.last?.replacement == "new")
+        #expect(StoryRegexPipeline().addingPresetRules(changed, origin: .card).displayText("west") == "new")
+        list[0].removeValue(forKey: "id")
+        let anonymous = try edit.replacement(list, avatar: edit.avatar, revision: edit.revision)
+        #expect(anonymous == changed)
+        var legacy = row
+        legacy.removeValue(forKey: "placement")
+        let snapshot = try #require(StoryTavernCardParser.regexRule(legacy))
+        #expect(StoryCardJSONWriter.sameRuleIgnoringSwitch(idle, snapshot, legacy: false))
+        #expect(!StoryCardJSONWriter.sameRuleIgnoringSwitch(active, snapshot, legacy: false))
+    }
+
     @Test func rejectMalformedScriptsWithoutChangingLiveRules() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }

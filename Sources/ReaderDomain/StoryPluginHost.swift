@@ -118,6 +118,8 @@ public struct StoryPluginContext: Sendable {
     fileprivate(set) var macroVariables: [String: String] = [:]
     var pendingVariables: [String: String] = [:]
     var removedVariables: Set<String> = []
+    // Other reply processors still receive the entire continued message.
+    var previousReplyUTF16Count = 0
     fileprivate var workers: [@Sendable () async -> StorySummaryDraft?] = []
     fileprivate var stageRules: [StoryStageRule] = []
 }
@@ -138,7 +140,8 @@ struct StoryPluginAttempt: Sendable {
     let plugins: [any StoryNativePlugin]
     var context: StoryPluginContext
 
-    mutating func afterModelReply(_ narration: String) {
+    mutating func afterModelReply(_ narration: String, continuing previous: String? = nil) {
+        context.previousReplyUTF16Count = previous?.utf16.count ?? 0
         for plugin in plugins { plugin.afterModelReply(narration, context: &context) }
     }
 }

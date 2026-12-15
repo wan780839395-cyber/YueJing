@@ -26,14 +26,22 @@ public enum StoryGlobalVariablesStore {
     }
     public static func get(_ name: String, defaults: UserDefaults = .standard) -> String? { load(defaults: defaults)[name] }
     public static func set(_ value: String?, forKey name: String, defaults: UserDefaults = .standard) {
-        let changed = lock.withLock {
+        _ = update(name, defaults) { _ in value }
+    }
+    public static func apply(_ addition: StoryVariableAddition, forKey name: String, defaults: UserDefaults = .standard) -> String {
+        update(name, defaults) { addition.applying(to: $0) } ?? ""
+    }
+    private static func update(_ name: String, _ defaults: UserDefaults, transform: (String?) -> String?) -> String? {
+        let (result, changed) = lock.withLock {
             var values = snapshot(defaults)
-            guard values[name] != value else { return false }
+            let value = transform(values[name])
+            guard values[name] != value else { return (value, false) }
             values[name] = value
             defaults.set(values, forKey: key)
-            return true
+            return (value, true)
         }
         if changed { notify(defaults) }
+        return result
     }
     public static func clear(defaults: UserDefaults = .standard) {
         let changed = lock.withLock {

@@ -388,6 +388,9 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
     public let enabled: Bool
     public let stages: [Stage]
     public let placement: [Int]
+    // Older snapshots did not distinguish an omitted placement from [].
+    // Preserve their defaults until an explicit empty selection is imported.
+    let explicitEmptyPlacement: Bool?
     public let minDepth: Int?
     public let maxDepth: Int?
     /// Absent on older partial imports. Never rewrite user edits without an explicit opt-in.
@@ -411,7 +414,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         minDepth: Int? = nil,
         maxDepth: Int? = nil,
         runOnEdit: Bool? = nil,
-        scriptID: String? = nil
+        scriptID: String? = nil,
+        explicitEmptyPlacement: Bool? = nil
     ) {
         self.name = name
         self.pattern = pattern
@@ -421,6 +425,7 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.stages = stages
         self.placement = placement
+        self.explicitEmptyPlacement = placement.isEmpty && explicitEmptyPlacement == true ? true : nil
         self.minDepth = minDepth
         self.maxDepth = maxDepth
         self.runOnEdit = runOnEdit
@@ -441,7 +446,8 @@ public struct StoryRegexRule: Codable, Equatable, Sendable {
             minDepth: try c.decodeIfPresent(Int.self, forKey: .minDepth),
             maxDepth: try c.decodeIfPresent(Int.self, forKey: .maxDepth),
             runOnEdit: try c.decodeIfPresent(Bool.self, forKey: .runOnEdit),
-            scriptID: try c.decodeIfPresent(String.self, forKey: .scriptID)
+            scriptID: try c.decodeIfPresent(String.self, forKey: .scriptID),
+            explicitEmptyPlacement: try c.decodeIfPresent(Bool.self, forKey: .explicitEmptyPlacement)
         )
     }
 }
@@ -997,7 +1003,8 @@ enum StoryPresetParser {
                          replacement: replacement, trimStrings: rule["trimStrings"]?.array?.compactMap(\.string) ?? [],
                          substituteRegex: rule["substituteRegex"]?.integer ?? 0, enabled: rule["disabled"]?.bool != true,
                          stages: stages, placement: placement, minDepth: minDepth, maxDepth: maxDepth,
-                         runOnEdit: rule["runOnEdit"]?.bool, scriptID: rule["id"]?.string)
+                         runOnEdit: rule["runOnEdit"]?.bool, scriptID: rule["id"]?.string,
+                         explicitEmptyPlacement: rule["placement"]?.array?.isEmpty)
         }
         // Treat mirrors as references to the same rule, except when their effective
         // settings diverge. Preserve the primary list's order and append unique extras.
@@ -1123,7 +1130,7 @@ enum StoryPresetSampling {
 /// Interprets declarative task templates. Imported command strings are data, not native scripts.
 public enum StoryPresetTaskRunner {
     private static let token = try! NSRegularExpression(pattern:
-        #"\{\$(worldInfo|historyN)\}|\{\{(char|user|description|personality|persona|(?:xbgetvar|getvar)::([^{}]+))\}\}"#, options: .caseInsensitive)
+        #"\{\$(worldInfo|historyN)\}|\{\{(?:char(?=description|personality|scenario))?(char|user|description|personality|scenario|persona|(?:xbgetvar|getvar)::([^{}]+))\}\}"#, options: .caseInsensitive)
 
     public static func buildMessages(for task: StoryPresetScheduledTask, session: StorySession, profile: StoryCharacterProfile,
                                      turns: [StoryTurn], worldBookEntries: [StoryWorldBookRecord],
@@ -1147,7 +1154,7 @@ public enum StoryPresetTaskRunner {
         }
         let values = ["worldinfo": info, "historyn": context, "char": character, "user": user,
                       "description": card?.description ?? profile.identity, "personality": card?.personality ?? profile.personality,
-                      "persona": session.personaText]
+                      "scenario": card?.scenario ?? "", "persona": session.personaText]
 
         var slots = task.scaffold
         if let index = task.specialIndex {

@@ -475,6 +475,25 @@ struct StoryTavernCompatibilityAlignmentTests {
         let multiGroupRefs = multiGroupBook.references(turns: [], action: "灵剑出鞘，剑气纵横")
         #expect(multiGroupRefs.ordinary.values.flatMap { $0 }.map(\.content) == ["高分多组内容"])
     }
+    // A literal dotted deletion and a restored key must not be lost or
+    // reported as simultaneous writes and removals by the local script engine.
+    @Test func scriptVariableChangesDescribeTheFinalRootsAndDiscardFailedEdits() {
+        let input = ["boat": "keep", "boat.deck": "old", "visits": "2"]
+        let script = """
+        TavernHelper.setVar('boat.deck', null);
+        TavernHelper.replaceVariables({boat:'keep'});
+        TavernHelper.replaceVariables({boat:'keep',visits:'3'});
+        """
+        let result = StoryTavernScriptRuntime.run(scriptSource: script, variables: input)
+        #expect(result.errorMessage == nil)
+        #expect(result.removedVariables == ["boat.deck"])
+        #expect(result.variableUpdates == ["visits": "3"])
+        let onlyDelete = StoryTavernScriptRuntime.run(scriptSource: "TavernHelper.setVar('boat.deck', null);", variables: input)
+        #expect(onlyDelete.removedVariables == ["boat.deck"] && onlyDelete.variableUpdates.isEmpty)
+        let failed = StoryTavernScriptRuntime.run(scriptSource: script + "\nthrow new Error('interrupted');", variables: input)
+        #expect(failed.errorMessage != nil && failed.variableUpdates.isEmpty && failed.removedVariables.isEmpty)
+    }
+
     @Test func tavernScriptRuntimeExecutesEventsVariablesAndBlocksUnsafeAPIs() throws {
         let helpers = StoryTavernScriptRuntime.run(scriptSource: "TavernHelper.updateVariablesWith(v => { v.state = 'ready' }); TavernHelper.setVar('proof', [TavernHelper.getLastMessageId(), TavernHelper.substitudeMacros('{{getvar::state}}'), TavernHelper.getLorebookEntries().length, Object.keys(TavernHelper.getVariables('global')).length].join(':'));", chatMessages: [("user", "question")], worldBookEntries: [("Entry", "Visible", [])])
         #expect(helpers.errorMessage == nil && helpers.variableUpdates["proof"] == "0:ready:1:0")

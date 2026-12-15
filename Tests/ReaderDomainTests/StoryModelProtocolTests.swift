@@ -289,6 +289,109 @@ struct StoryModelProtocolTests {
         #expect(excluded["temperature"] == nil && excluded["top_p"] == nil)
     }
 
+    // Enabling a read-only processor must not turn a valid story preview into
+    // a rejected request. An explicit, incompatible edit must still be reported.
+    @Test func unchangedBrowserDraftUsesTheSameProviderControlsAndBudgetAsPreview() throws {
+        let raw = #"""
+        {"min_p":0.05,"top_a":0.14,"repetition_penalty":1.04,"seed":0,"top_k":12,
+         "custom_include_body":{"max_tokens":4,"max_completion_tokens":41},
+         "prompts":[{"identifier":"main","role":"system","content":"Budget {{maxResponse}}"},{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "River")
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "", roleKind: .original,
+            roleName: "旅人", premise: "", opening: "", presetID: preset.summary.id, createdAt: Date(),
+            profile: StoryCast(playerName: "旅人", characterName: "船夫").applying(to: .init()))
+        for kind in [StoryModelProtocol.chat, .text, .gemini] {
+            let credential = try record(.init(kind: kind), stream: false)
+            let config = try credential.validated()
+            var options = StoryTavernConfiguration()
+            options.illustrationMode = .off
+            let direct = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset,
+                action: "渡河", configuration: config, tavern: options)
+            options.webHookRequestID = UUID()
+            let hooked = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset,
+                action: "渡河", configuration: config, tavern: options)
+            #expect(hooked.body == direct.body && hooked.messages == direct.messages)
+            #expect(hooked.contextReport.responseReserved == 41 && hooked.messages.first?.content == "Budget 41")
+            let chat = hooked.virtualChatBody ?? hooked.body
+            var fields = try object(chat)
+            #expect((fields["max_tokens"] != nil) == (kind == .chat))
+            #expect(fields["max_completion_tokens"] as? Int == 41)
+            let active = ["min_p", "repetition_penalty", "top_a"]
+            #expect(hooked.unmappedPresetControls == (kind == .gemini ? active : []))
+            #expect(active.allSatisfy { (fields[$0] != nil) == (kind != .gemini) })
+            let bridged = try StoryTavernWireAdapter(configuration: config, chat: chat)
+            let http = try StoryModelTransport.exchangeRequest(configuration: config, body: bridged.body, record: credential)
+            #expect(http.httpBody == direct.body)
+            let wire = try object(try #require(http.httpBody))
+            if kind == .gemini {
+                let settings = try #require(wire["generationConfig"] as? Object)
+                #expect(settings["maxOutputTokens"] as? Int == 41 && settings["seed"] as? Int == 0 && settings["topK"] as? Int == 12)
+                fields["min_p"] = 0.05
+                let edited = try JSONSerialization.data(withJSONObject: fields)
+                #expect(throws: StoryModelWireError.unsupportedBridge) {
+                    try StoryTavernWireAdapter(configuration: config, chat: edited)
+                }
+            } else {
+                #expect(wire["min_p"] as? Double == 0.05 && wire["top_a"] as? Double == 0.14)
+                #expect(wire["repetition_penalty"] as? Double == 1.04 && wire["seed"] as? Int == 0)
+                #expect(wire["max_tokens"] as? Int == (kind == .text ? 41 : 4))
+            }
+            // Preset body overrides take priority, then exclusions. A control
+            // explicitly excluded by the player needs no compatibility notice.
+            let modified = raw.replacingOccurrences(of: #""max_tokens":4"#,
+                with: #""min_p":0.54,"reasoning_effort":"high","max_tokens":4"#)
+                .replacingOccurrences(of: #""prompts":"#, with: #""custom_exclude_body":"top_a","prompts":"#)
+            let edited = try StoryPresetParser.parse(Data(modified.utf8), fallbackName: "Hill")
+            let next = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: edited,
+                action: "渡河", configuration: config, tavern: options)
+            let changed = try StoryTavernWireAdapter(configuration: config, chat: next.virtualChatBody ?? next.body)
+            let posted = try StoryModelTransport.exchangeRequest(configuration: config, body: changed.body, record: credential)
+            #expect(posted.httpBody == next.body)
+            let packet = try object(next.body)
+            let sent = packet["generationConfig"] as? Object ?? packet
+            #expect(sent["top_a"] == nil)
+            if kind == .gemini {
+                #expect(next.unmappedPresetControls == ["min_p", "reasoning_effort", "repetition_penalty"])
+                #expect(sent["min_p"] == nil && sent["reasoning_effort"] == nil)
+            } else {
+                #expect(next.unmappedPresetControls.isEmpty)
+                #expect(sent["min_p"] as? Double == 0.54 && sent["reasoning_effort"] as? String == "high")
+            }
+        }
+        #expect(preset.parameters["min_p"] == "0.05" && preset.parameters["top_a"] == "0.14")
+    }
+
+    // Empty OpenAI stop values must not become a scalar or null stopSequences.
+    @Test func providerStopConversionOmitsEmptyValuesButKeepsConfiguredAndLiteralStops() throws {
+        for kind in [StoryModelProtocol.chat, .text, .gemini] {
+            var settings = StoryModelProtocolSettings(kind: kind)
+            settings.includeTemplateStops = false
+            let config = try record(settings).validated()
+            let key = kind == .gemini ? "stopSequences" : "stop"
+            let empty: [Any] = [NSNull(), "", [String](), ["", ""]]
+            for value in empty {
+                let input = try body(["stop": value])
+                let sent = try StoryModelWire.encode(configuration: config, body: input)
+                let wire = try object(sent)
+                if kind == .chat {
+                    #expect(input == sent)
+                } else {
+                    let controls = wire["generationConfig"] as? Object ?? wire
+                    #expect(controls[key] == nil)
+                    #expect(try StoryTavernWireAdapter(configuration: config, chat: input).body == sent)
+                }
+            }
+            settings.stopSequences = ["END", "  "]
+            let merged = try record(settings).validated()
+            let input = try body(["stop": ["!", "", "END", "!"]])
+            let wire = try object(StoryModelWire.encode(configuration: merged, body: input))
+            let controls = wire["generationConfig"] as? Object ?? wire
+            #expect(controls[key] as? [String] == ["!", "END", "  "])
+        }
+    }
+
     @Test func manualPresetTaskUsesTheTaskProtocolAndRespectsExcludedSampling() async throws {
         let fixture = try EPUBLibraryFixture()
         defer { fixture.remove() }

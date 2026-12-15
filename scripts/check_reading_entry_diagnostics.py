@@ -257,8 +257,8 @@ def source_contracts():
         check(token in controller, 'native-bound:' + token)
     import task3_test_inventory as inventory
     declared = inventory.validate_source()
-    check(inventory.TOTAL == declared['selected'] == 1366 and declared['selected_executions'] == 1374
-          and declared['all_declared'] == 1367, 'reviewed-1366-unique-cases')
+    check(inventory.TOTAL == declared['selected'] == 1381 and declared['selected_executions'] == 1389
+          and declared['all_declared'] == 1382, 'reviewed-1381-unique-cases')
     ui = (ROOT / 'scripts/run_reading_ui_tests.py').read_text(encoding='utf-8')
     check('export_ui_evidence(out, provenance, code)' in ui, 'existing-attachment-export-retained')
     check('"exported_files": list(files.values())' in ui, 'new-json-exported-without-gate-change')

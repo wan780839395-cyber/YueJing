@@ -310,6 +310,7 @@ public struct StoryRegexPipeline: Sendable {
         var result = self
         var factory: JSValue?
         for (sourceIndex, source) in imported.enumerated() where source.enabled && !source.stages.isEmpty {
+            guard source.explicitEmptyPlacement != true else { continue }
             var body = source.pattern, syntax = "native"
             // Pass only referenced macro values. They remain literal even if they
             // contain a dollar capture or another macro. Never parse captured data.

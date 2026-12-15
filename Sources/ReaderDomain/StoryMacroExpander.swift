@@ -13,7 +13,7 @@ enum StoryMacroExpander {
         var group = "", model = "", input = "", idleDuration = ""
         var description = "", personality = "", scenario = "", mesExamples = "", charVersion = "", original = ""
         var lastGenerationTime = ""
-        var lastSwipeId: Int = 1
+        var swipe: (total: Int, selected: Int)? = (1, 1)
         var isMobile: Bool = true
         var messageSeed: Int = 0
         var pickChatID: UUID?
@@ -33,7 +33,8 @@ enum StoryMacroExpander {
     ]
 
     private static let conditionMacros: Set<String> = [
-        "user", "char", "description", "personality", "scenario", "persona", "ismobile", "input", "summary",
+        "user", "char", "description", "personality", "scenario", "chardescription", "charpersonality", "charscenario",
+        "persona", "ismobile", "input", "summary",
         "group", "groupnotmuted", "notchar", "charifnotgroup", "model", "idle_duration", "idleduration",
         "mesexamples", "mesexamplesraw", "charversion", "char_version", "original", "lastgenerationtime",
         "lastswipeid", "lastusermessage", "lastcharmessage", "lastmessage", "lastchatmessage", "lastmessageid",
@@ -142,6 +143,12 @@ enum StoryMacroExpander {
             }
         }
 
+        func add(_ addition: StoryVariableAddition, to key: String, global: Bool, emit: Bool) throws {
+            guard let value = addition.updated(readVar(key, global: global)) else { return }
+            writeVar(value, at: key, global: global)
+            if emit, let text = StoryVariablePath.text(value) { try append(text) }
+        }
+
         let tags = StoryMacroSyntax.tags(in: template)
         var index = 0
         while index < tags.count {
@@ -193,16 +200,11 @@ enum StoryMacroExpander {
                     guard let a = Double(before), let b = Double(rhs) else { try append("false"); continue }
                     let yes = op == ">" ? a > b : (op == ">=" ? a >= b : (op == "<" ? a < b : a <= b))
                     try append(String(yes))
-                default:
-                    let increment = op == "++" || op == "--"
-                    let delta = increment ? "1" : rhs
-                    if let a = Double(old ?? "0"), let b = Double(delta) {
-                        let next = a + (op.hasPrefix("-") ? -b : b)
-                        guard next.isFinite else { continue }
-                        let formatted = Int(exactly: next).map(String.init) ?? String(next)
-                        writeVar(formatted, at: key, global: global)
-                        if increment { try append(formatted) }
-                    } else if op == "+=" { writeVar(before + rhs, at: key, global: global) }
+                case "++", "--": try add(op == "++" ? .increment : .decrement, to: key, global: global, emit: true)
+                case "+=": try add(.value(rhs), to: key, global: global, emit: false)
+                case "-=":
+                    if let amount = Double(rhs) { try add(.number(-amount), to: key, global: global, emit: false) }
+                default: break
                 }
                 continue
             }
@@ -231,16 +233,16 @@ enum StoryMacroExpander {
             case "charifnotgroup":
                 let solo = context.characterNames.isEmpty ? context.group.isEmpty : context.characterNames.count == 1
                 try append(solo ? character : "")
-            case "description": try append(context.description)
-            case "personality": try append(referencedTemplate("personality", context.personality))
-            case "scenario": try append(referencedTemplate("scenario", context.scenario))
+            case "description", "chardescription": try append(context.description)
+            case "personality", "charpersonality": try append(referencedTemplate("personality", context.personality))
+            case "scenario", "charscenario": try append(referencedTemplate("scenario", context.scenario))
             case "mesexamples", "mesexamplesraw": try append(context.mesExamples)
             case "charversion", "char_version": try append(context.card?.characterVersion ?? context.charVersion)
             case "original": try append(referencedTemplate("original", context.original))
             case "banned": try append("")
             case "lastgenerationtime": try append(context.lastGenerationTime)
             case "ismobile": try append(context.isMobile ? "true" : "false")
-            case "lastswipeid": try append(String(max(1, context.lastSwipeId)))
+            case "lastswipeid": try append(context.swipe.map { String($0.total) } ?? "")
             case "user" where parts.count == 1:
                 try append(user)
             case "char" where parts.count == 1:
@@ -301,26 +303,13 @@ enum StoryMacroExpander {
             case "addvar", "addglobalvar":
                 if parts.count >= 3 && !parts[1].isEmpty {
                     let delta = parts.dropFirst(2).joined(separator: "::")
-                    let current = readVar(parts[1], global: global)
-                    let value: String
-                    if let lhs = Double(current ?? "0"), let rhs = Double(delta), lhs.isFinite, rhs.isFinite {
-                        let sum = lhs + rhs
-                        guard sum.isFinite else { continue }
-                        value = Int(exactly: sum).map(String.init) ?? String(sum)
-                    } else { value = (current ?? "") + delta }
-                    writeVar(value, at: parts[1], global: global)
+                    try add(.value(delta), to: parts[1], global: global, emit: false)
                 } else {
                     try append(rawToken)
                 }
             case "incvar", "incglobalvar", "decvar", "decglobalvar":
                 if parts.count == 2 && !parts[1].isEmpty {
-                    let step: Double = head.hasPrefix("inc") ? 1 : -1
-                    let current = Double(readVar(parts[1], global: global) ?? "0") ?? 0
-                    let next = current + step
-                    guard next.isFinite else { continue }
-                    let formatted = Int(exactly: next).map(String.init) ?? String(next)
-                    writeVar(formatted, at: parts[1], global: global)
-                    try append(formatted)
+                    try add(head.hasPrefix("inc") ? .increment : .decrement, to: parts[1], global: global, emit: true)
                 } else {
                     try append(rawToken)
                 }
@@ -356,7 +345,7 @@ enum StoryMacroExpander {
             case "maxresponse", "maxresponsetokens": try append(context.maxResponse.map(String.init) ?? "")
             case "maxprompt": try append(context.maxContext.map { String(max(0, max(0, $0) - max(0, context.maxResponse ?? 0))) } ?? "")
             case "lastgenerationtype": try append(context.generationType)
-            case "currentswipeid": try append(String(max(1, context.lastSwipeId)))
+            case "currentswipeid": try append(context.swipe.map { String($0.selected) } ?? "")
             case "allchatrange": try append("0-\(max(0, context.lastMessageId))")
             case "firstincludedmessageid": try append(String(context.firstIncludedMessageId))
             case "summary": try append(context.summary)

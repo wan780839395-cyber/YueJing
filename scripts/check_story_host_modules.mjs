@@ -566,6 +566,11 @@ check(vars.getLocalVariable('missing')==='' && !({}).forbidden,'unset, no protot
   assert.throws(()=>local.set('arr','hidden',{index:999999999}));
   check(vars.getLocalVariable('arr')==='[7,false,9]' && local.get('deep',{index:'n'})==='null','invalid writes preserve old values');
   check(vars.addLocalVariable('subtitle','a')==='a' && local.add('subtitle','b')==='ab','text appends avoid a numeric prefix');
+  vars.setLocalVariable('rank','0');
+  global.set('rank','03.00');
+  check(local.add('rank','级')==='级' && vars.getLocalVariable('rank')==='级' &&
+    vars.addGlobalVariable('rank','级')==='3级' && global.get('rank')==='3级',
+    'module and context add use Tavern numeric reads before a text suffix');
   check(vars.incrementGlobalVariable('track')===5 && vars.decrementLocalVariable('track')===2,'operator binding and scope isolation');
   check(vars.resolveVariable('track')===2 && vars.resolveVariable('literal')==='literal','local before global before literal');
   const inner={existsVariable:name=>name==='track',getVariable:()=>11};

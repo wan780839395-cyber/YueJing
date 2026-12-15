@@ -269,7 +269,8 @@ public enum StoryTavernCardParser {
             trimStrings: row["trimStrings"] as? [String] ?? [], substituteRegex: row["substituteRegex"] as? Int ?? 0,
             enabled: row["disabled"] as? Bool != true, stages: stages, placement: row["placement"] as? [Int] ?? [],
             minDepth: row["minDepth"] as? Int, maxDepth: row["maxDepth"] as? Int,
-            runOnEdit: row["runOnEdit"] as? Bool, scriptID: row["id"] as? String
+            runOnEdit: row["runOnEdit"] as? Bool, scriptID: row["id"] as? String,
+            explicitEmptyPlacement: (row["placement"] as? [Any])?.isEmpty
         )
     }
 

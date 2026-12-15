@@ -142,21 +142,24 @@ public struct StoryCharacterRegexEdit: Sendable {
             if script.markdownOnly == true { stages.append(.display) }
             if stages.isEmpty { stages = [.source] }
             let name = script.scriptName.trimmingCharacters(in: .whitespacesAndNewlines)
-            func definition(_ identifier: String?) -> StoryRegexRule {
+            // The page always sends a placement array. Match the original
+            // row before deciding whether [] came from an old default.
+            func definition(matching prior: StoryRegexRule?) -> StoryRegexRule {
                 .init(name: name.isEmpty ? "角色卡正则" : name, pattern: script.findRegex, replacement: script.replaceString,
                       trimStrings: script.trimStrings ?? [], substituteRegex: script.substituteRegex ?? 0,
                       enabled: script.disabled != true, stages: stages, placement: script.placement,
                       minDepth: script.minDepth, maxDepth: script.maxDepth, runOnEdit: script.runOnEdit,
-                      scriptID: identifier)
+                      scriptID: prior == nil ? id : prior?.scriptID,
+                      explicitEmptyPlacement: prior?.explicitEmptyPlacement)
             }
             // A script may rebuild the same anonymous definitions each time it boots.
             // Reuse only byte-identical rows at the same position, never a name match.
             if anonymous, originals.indices.contains(index), !reserved.contains(identifiers[index]),
-               try Self.digest(originals[index]) == Self.digest(definition(originals[index].scriptID)) {
+               try Self.digest(originals[index]) == Self.digest(definition(matching: originals[index])) {
                 result.append(originals[index])
                 continue
             }
-            let rule = definition(previous == nil ? id : previous?.scriptID)
+            let rule = definition(matching: previous)
             if let previous, try Self.digest(previous) == Self.digest(rule) {
                 result.append(previous)
                 continue

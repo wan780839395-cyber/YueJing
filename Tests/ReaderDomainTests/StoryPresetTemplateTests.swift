@@ -62,6 +62,41 @@ struct StoryPresetTemplateTests {
         #expect(history.last?.narration == "SECOND")
     }
 
+    // Reserve the continued reply before counting depth. Keep same-role prompt
+    // order, separate priorities and generation-specific entries on the wire.
+    @Test func prefillReservesReplyBeforeDepthAndGroupsOnlyMatchingPresetEntries() throws {
+        let raw = #"""
+        {"continue_prefill":true,"squash_system_messages":false,"prompts":[
+          {"identifier":"chatHistory","marker":true},
+          {"identifier":"depth","role":"system","content":"D","injection_position":1,"injection_depth":1},
+          {"identifier":"s1","role":"system","content":"S1","injection_position":1,"injection_depth":0},
+          {"identifier":"u","role":"user","content":"U","injection_position":1,"injection_depth":0},
+          {"identifier":"a","role":"assistant","content":"A","injection_position":1,"injection_depth":0},
+          {"identifier":"s2","role":"system","content":"S2","injection_position":1,"injection_depth":0,"injection_trigger":["continue"]},
+          {"identifier":"low","role":"system","content":"LOW","injection_position":1,"injection_depth":0,"injection_order":1},
+          {"identifier":"after","role":"system","content":"END {{lastGenerationType}}"}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true},
+          {"identifier":"depth","enabled":true},{"identifier":"s1","enabled":true},{"identifier":"u","enabled":true},
+          {"identifier":"a","enabled":true},{"identifier":"s2","enabled":true},{"identifier":"low","enabled":true},
+          {"identifier":"after","enabled":true}]}]}
+        """#
+        let parsed = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Depth")
+        let preset = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(parsed))
+        let history = [StoryTurn(id: UUID(), sequence: 1, action: "U1", narration: "A1"),
+                       StoryTurn(id: UUID(), sequence: 2, action: "U2", narration: "A2")]
+        let room = session()
+        let resumed = try prepare(preset, type: .continue, session: room, turns: history)
+        #expect(resumed.map(\.content) == ["U1", "A1", "D", "U2", "LOW", "A", "U", "S1\nS2", "END continue", "A2"])
+        #expect(resumed.suffix(6).map(\.role) == ["system", "assistant", "user", "system", "system", "assistant"])
+        let sent = try prepare(preset, type: .normal, session: room, turns: history)
+        #expect(sent.map(\.content) == ["U1", "A1", "U2", "A2", "D", "NEXT", "LOW", "A", "U", "S1", "END normal"])
+        var nudged = preset
+        nudged.chatFormat?.continuePrefill = false
+        nudged.chatFormat?.continueNudge = "MORE {{lastChatMessage}}"
+        let request = try prepare(nudged, type: .continue, session: room, turns: history)
+        #expect(request.map(\.content) == ["U1", "A1", "U2", "D", "LOW", "A", "U", "S1\nS2", "END continue", "A2", "MORE A2"])
+    }
+
     @Test func sendIfEmptyUsesOnlyChatHistoryAndNeverCommitsAPlayerAction() throws {
         let text = "  Next {{user}}  "
         let json = template.replacingOccurrences(of: #""continue_prefill":true"#,
@@ -232,6 +267,28 @@ struct StoryPresetTemplateTests {
         #expect(!impersonation.contains("SPEAK Kai") && !impersonation.contains("ASSISTANT"))
     }
 
+    // Both spellings must resolve the same speaker's fields. A read-only task
+    // format still cannot execute writes or re-interpret card content.
+    @Test func speakerAliasesResolveInPresetAndReadOnlyTaskWithoutExecutingData() throws {
+        let aliases = "{{charDescription}}|{{charPersonality}}|{{charScenario}}"
+        let content = "{{if charPersonality}}" + aliases + "{{else}}{{setvar::unused::1}}{{/if}}"
+        let source = template.replacingOccurrences(of: "AFTER {{getvar::object}}", with: content)
+        let preset = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "Speaker")
+        let card = StoryCardFields(name: "Kai", description: "Pilot", personality: "quiet", scenario: "{{char}} arrives",
+            firstMessage: "", mesExample: "", systemPrompt: "", postHistoryInstructions: "", alternateGreetings: [], regexRules: [])
+        let room = session(card: card)
+        let rows = try prepare(preset, type: .normal, session: room, turns: [])
+        #expect(rows.filter { $0.content == "Pilot|quiet|Kai arrives" }.count == 1)
+        var cast = StoryCast(playerName: "Ada")
+        cast.add(.init(card: card))
+        let task = StoryPresetScheduledTask(id: "sample", name: "test", commands: "", interval: 1,
+            floorType: "all", triggerTiming: "any_message", disabled: false, buttonActivated: false,
+            autoEnabled: false, extractRegex: "", scaffold: [.init(role: "system", text: aliases + "|{{setvar::x::1}}")])
+        let taskRows = StoryPresetTaskRunner.buildMessages(for: task, session: room, profile: cast.applying(to: .init()),
+            turns: [], worldBookEntries: [], variables: [:])
+        #expect(taskRows.map(\.content) == ["Pilot|quiet|{{char}} arrives|{{setvar::x::1}}"])
+    }
+
     @Test func slotFormatsAndExamplesSurvivePersistenceAndKeepEmptySlotsSilent() throws {
         let parsed = try StoryPresetParser.parse(Data(template.utf8), fallbackName: "Formats")
         let version = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(parsed))
@@ -322,6 +379,49 @@ struct StoryPresetTemplateTests {
         let reopened = try LibraryStore(root: fixture.managed)
         #expect(try await reopened.storyPreset(id: initial.summary.id) == selected)
         #expect(try selected.selectingRegexBinding(false).regexRules == initial.regexRules)
+    }
+
+    // Clearing all targets leaves an enabled rule inspectable. A missing field
+    // in an older import keeps its display defaults and never acquires writes.
+    @Test func explicitlyEmptyRegexPlacementSurvivesPermissionReloadAndCardExport() throws {
+        let raw = #"""
+        {"prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"regex_scripts":[
+           {"id":"empty","findRegex":"/NEXT/g","replaceString":"wrong","placement":[],"promptOnly":true,"markdownOnly":true},
+           {"id":"legacy","findRegex":"/old/g","replaceString":"shown","markdownOnly":true},
+           {"id":"write","findRegex":"/NEXT/g","replaceString":"bad","runOnEdit":true,"placement":[]},
+           {"id":"active","findRegex":"/NEXT/g","replaceString":"asked","placement":[1],"promptOnly":true}]}}
+        """#
+        let parsed = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Scopes")
+        let allowed = parsed.authorizingPresetRegex(true)
+        let restored = try JSONDecoder().decode(StoryPresetVersion.self, from: JSONEncoder().encode(allowed))
+        #expect(restored.activePresetRegexRules.count == 4 && restored.regexRules.allSatisfy(\.enabled))
+        let pipeline = StoryRegexPipeline().addingPresetRules(restored.activePresetRegexRules)
+        #expect(pipeline.displayText("old NEXT") == "shown NEXT")
+        #expect(pipeline.editedSource("NEXT", placement: .action) == "NEXT")
+        #expect(pipeline.apply(.promptHistory, to: "NEXT", placement: .narration) == "NEXT")
+        let sent = try prepare(restored, type: .normal, session: session(), turns: [])
+        #expect(sent.last?.content == "asked")
+        let revoked = try prepare(restored.authorizingPresetRegex(false), type: .normal, session: session(), turns: [])
+        #expect(revoked.last?.content == "NEXT")
+        let projected = StoryTavernRegexBridge.imported(restored.activePresetRegexRules, scope: "preset")
+        #expect(projected.first?["empty_placement"] as? Bool == true)
+        #expect(projected.dropFirst().first?["empty_placement"] == nil)
+
+        let source: [String: Any] = ["id": "empty", "findRegex": "/NEXT/g", "replaceString": "bad",
+                                     "placement": [Int](), "markdownOnly": true]
+        let rule = try #require(StoryTavernCardParser.regexRule(source))
+        var card = StoryCardFields(name: "Kai", description: "", personality: "", scenario: "", firstMessage: "",
+            mesExample: "", systemPrompt: "", postHistoryInstructions: "", alternateGreetings: [], regexRules: [rule])
+        card.setRegexEnabled(false, at: 0)
+        card.setRegexEnabled(true, at: 0)
+        let portable = StoryCardJSONWriter.portableRule(try #require(card.regexRules.first))
+        #expect(portable["placement"] as? [Int] == [])
+        let again = try #require(StoryTavernCardParser.regexRule(portable))
+        #expect(StoryRegexPipeline().addingPresetRules([again], origin: .card).displayText("NEXT") == "NEXT")
+        let legacy = try #require(restored.regexRules.first { $0.scriptID == "legacy" })
+        #expect(StoryCardJSONWriter.portableRule(legacy)["placement"] == nil)
     }
 
     @Test func completeRegexScriptsUseBareJSFirstMatchAndExplicitEditScope() throws {

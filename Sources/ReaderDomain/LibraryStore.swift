@@ -2740,10 +2740,19 @@ extension LibraryStore {
     }
 
     func storyTavernConfiguration(for id: UUID, request: StoryTavernConfiguration,
-                                  through cutoff: Int? = nil, expectedCount: Int? = nil) throws -> StoryTavernConfiguration {
+                                  through cutoff: Int? = nil, expectedCount: Int? = nil,
+                                  replySequence: Int? = nil) throws -> StoryTavernConfiguration {
         try queue.read { db in
             var config = request
             let input = try StoryTavernInputs(id, through: cutoff, of: expectedCount, in: db)
+            // The active reply is stored separately. Count the archived choices
+            // on the same read without loading their texts or state snapshots.
+            if let replySequence {
+                let archived = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM storyReplyChoices WHERE sessionID=? AND sequence=?",
+                                                arguments: [id.uuidString, replySequence]) ?? 0
+                let selected = try StoryReplyRows.selected(replySequence, sessionID: id, in: db)
+                config.replySelection = (archived + 1, selected + 1)
+            }
             let entries = input.entries.excludingAnalysis(from: request.hearingFrom), rules = input.rules, local = input.variables
             let savedActivations = input.prefix?.activations ?? [:]
             if let hooks = request.hookWrite {

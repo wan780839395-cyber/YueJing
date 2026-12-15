@@ -29,6 +29,15 @@
 
 当同编号镜像存在差异时，可在预设详情中指定优先使用酒馆主列表或 SPreset 绑定列表，另一份列表独有的规则按原顺序追加。此选择保存于本机，导出的 JSON 仍含原始两份规则。参照 [酒馆正则流程](https://github.com/SillyTavern/SillyTavern/blob/1.19.1/public/scripts/extensions/regex/engine.js#L315-L417)，带非空 `id` 或显式 `runOnEdit` 的脚本按可见消息计算深度，玩家和助手各占一条，隐藏行不计，当前待发输入算一条。无斜杠标记的完整表达式默认按 JS 首次匹配处理，显式开启编辑的写入规则可用于手动改文。现有本机规则和缺少这两项的旧式片段维持原来的幕数与裸表达式 ICU 行为。导入来源缺少 `placement`，或卡片旧片段未声明这两项脚本信息时，保留规则与原文，跳过永久改文。本机明确建立的写入规则照常生效。已存历史只做提示词处理，开场和未存的新输入按写入、提示词两个阶段处理。旧快照想使用完整脚本语义时可重导原文件。模板名、开关和正则结构识别无法证明任意插件的运行结果一致。
 
+## 纯酒馆的续接、候选与变量
+
+- **续接**　开启 `continue_prefill` 时，先取出正在续写的助手回复，再计算预设深度，最后把原回复放回末尾。使用续接提示时，先按完整历史计算深度。相同深度、顺序和角色的预设注入以换行合并，保留各条来源。参照[原版深度和角色顺序](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/openai.js#L824-L874)。
+- **重摇与切换**　`{{lastSwipeId}}` 取当前回复已有的候选总数，`{{currentSwipeId}}` 取当前选中的位置。预览新重摇时显示下一个位置，取消后不增加候选。刚输入的玩家消息没有回复候选。查询候选位置和数量无需加载其他候选的正文或状态快照。
+- **变量**　续接保留完整正文。已闭合的旧变量块不再执行，在新片段里闭合的块和新增块仍按出现顺序执行。聊天变量和全局变量各自读写。数组保留原有元素，显式追加文本和数值增减分别保留类型。按[原版变量读取与追加](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/variables.js#L24-L207)，数字字符串先转为数值，零后追加文字得到该文字。已存的带点键名优先按原名读写，新增带点名称不会覆盖同名的标量前缀。
+- **讲者与正则**　支持 `{{charDescription}}`、`{{charPersonality}}`、`{{charScenario}}`。只读任务和网页组包不把替换值再当命令执行。新导入的规则明确写了 `placement: []` 时没有生效位置，打开开关或授予许可也不会应用。省略位置的旧规则和无法区分两者的历史快照沿用原行为。参照[原版正则位置判断](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/extensions/regex/engine.js#L350-L375)。
+
+回归覆盖[宏和变量](../Tests/ReaderDomainTests/StoryPresetDirectiveTests.swift)、[提示词及授权](../Tests/ReaderDomainTests/StoryPresetTemplateTests.swift)、[角色规则编辑](../Tests/ReaderDomainTests/StoryCharacterRegexEditTests.swift)及[预览、取消、重试和重开](../Tests/ReaderDomainTests/StoryTimelineTests.swift)。
+
 ## 提示词和替换次序
 
 原生路径只在普通生成、重生成和切换候选有配对行动时，按独立末尾指令移动带本轮输入来源的玩家消息。沿用提示词过滤后的文本，移动一次，保留存档值。开启且本轮必须经过网页处理的最终请求脚本明确引用对应控制标记时，保留它识别的系统标记和字面输入占位供原处理器使用。网页出口只移除当前预设对应的完整系统控制标记，玩家和助手正文保留。没有独立实现任意脚本的推理步骤、摘要调用或自定义消息变换。

@@ -34,6 +34,21 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
         self.content = content
     }
 
+    /// Tavern groups absolute preset entries by role within one depth and
+    /// order. Its newest-first history is then reversed for the request.
+    static func groupedPresetInjections(_ rows: [Self]) -> [Self] {
+        guard rows.count > 1 else { return rows }
+        return ["assistant", "user", "system"].compactMap { role in
+            let matching = rows.filter { $0.role == role }
+            guard var message = matching.first else { return nil }
+            if matching.count > 1 {
+                message = message.withContent(matching.map(\.content).joined(separator: "\n"))
+                message.sources = matching.flatMap(\.sources)
+            }
+            return message
+        }
+    }
+
     /// Losslessly combines consecutive `system` messages with double-newline separators
     /// while preserving all `user`/`assistant` boundaries and exact message order.
     public static func mergeAdjacentSystemMessages(_ messages: [StoryModelMessage], separator: String = "\n\n") -> [StoryModelMessage] {
@@ -112,6 +127,7 @@ public enum StoryGenerationType: String, Sendable { case normal, `continue`, reg
 
 public struct StoryTavernConfiguration: Sendable {
     public var generationType: StoryGenerationType = .normal
+    var replySelection: (total: Int, selected: Int)?
     public var requestSpeakerOnly = false
     public var pluginContinuation: StoryPluginContinuation?
     /// Only a page prepared for this attempt may process its response, including tool follow-ups.
@@ -205,6 +221,7 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     let presetID: String?
     public let messages: [StoryModelMessage]
     public let parameters: [String: String]
+    public internal(set) var unmappedPresetControls: [String] = []
     public var omittedTurns: Int { contextReport.omittedSequences.count }
     public let contextReport: StoryContextReport
     public let worldBookEvidence: [StoryWorldBook.MatchEvidence]
@@ -479,6 +496,12 @@ enum StoryGenerationBuilder {
         // Re-running macros after trimming would replay random draws and writes.
         let priorContextStart = turns.contains(where: \.isHearingProjection) ? nil : visible.reversed().lazy.compactMap { $0.envelope?.lastInContextMessageID }.first
         let initialStart = openingCount > 0 ? 0 : messageCount(visible[..<recent.startIndex])
+        // The next index is provisional only for an actual Tavern swipe.
+        // Other contexts keep their own selected position.
+        var swipe = tavern.replySelection
+        if tavern.generationType == .swipe, let saved = swipe {
+            swipe = (saved.total, saved.total + 1)
+        }
         let macroContext = StoryMacroExpander.Context(
             persona: session.personaText,
             lastUserMessage: lastUser,
@@ -493,6 +516,7 @@ enum StoryGenerationBuilder {
             personality: card?.personality ?? "",
             scenario: card?.scenario ?? "",
             mesExamples: card?.mesExample ?? "",
+            swipe: pure ? swipe : (1, 1),
             pickChatID: session.id,
             outlets: hits.outlets,
             characterNames: session.activeCharacterNames,
@@ -517,12 +541,14 @@ enum StoryGenerationBuilder {
                 return ""
             }
         }
+        let reserveReply = tavern.generationType == .continue && preset?.chatFormat?.continuePrefill == true
         let brief = StorySceneBrief(session: session, turns: recent, memory: memory, action: action, regex: regex,
                                    includeCardExamples: !slots.contains(.dialogueExamples), regexMacros: regexMacros,
                                    includeCardSystem: !pure || !triggered.contains { $0.identifier == "main" },
                                    includeCardPostHistory: !pure || !triggered.contains { $0.identifier == "jailbreak" },
                                    namesInContent: preset?.chatFormat?.namesBehavior == 2, actionAlreadyStored: !action.isEmpty,
-                                   storedPlayerName: tavern.storedPlayerName, expandTemplate: { expandLossy($0) })
+                                    storedPlayerName: tavern.storedPlayerName, reservingReply: reserveReply ? lastVisible?.sequence : nil,
+                                    expandTemplate: { expandLossy($0) })
         let read = snippets.filter { !$0.spoilerGuard && !secrets.contains($0.text) }.map(\.text)
         var notes = attempt.context.promptNotes.map { StoryModelMessage(role: "system", content: $0).attributed(.plugin("提示")) }
         if pure, preset == nil, card != nil, session.interactionMode == .dialogue {
@@ -681,6 +707,7 @@ enum StoryGenerationBuilder {
         }
         if let preset {
             guard preset.summary.canSelect, preset.issues.isEmpty else { throw StoryGenerationError.unsupported }
+            var absolute: [Int: [Int: [StoryModelMessage]]] = [:]
             for entry in triggered where entry.enabled {
                 if entry.isHistory {
                     guard historyStart == nil, entry.identifier == "chatHistory" else { throw StoryGenerationError.unsupported }
@@ -724,10 +751,21 @@ enum StoryGenerationBuilder {
                     switch entry.injectionPosition {
                     case 0: messages += rows
                     case 1 where entry.injectionDepth >= 0:
-                        let slot = brief.history.count - min(entry.injectionDepth, brief.history.count)
-                        injections[slot, default: []] += rows.map { (entry.injectionOrder, $0) }
+                        if pure {
+                            absolute[entry.injectionDepth, default: [:]][entry.injectionOrder, default: []] += rows
+                        } else {
+                            let slot = brief.history.count - min(entry.injectionDepth, brief.history.count)
+                            injections[slot, default: []] += rows.map { (entry.injectionOrder, $0) }
+                        }
                     default: throw StoryGenerationError.unsupported
                     }
+                }
+            }
+            for depth in absolute.keys.sorted(by: >) {
+                let slot = brief.history.count - min(depth, brief.history.count)
+                for (order, rows) in absolute[depth, default: [:]] {
+                    let grouped = StoryModelMessage.groupedPresetInjections(rows)
+                    injections[slot, default: []] += grouped.map { (order, $0) }
                 }
             }
         } else if pure || transient {
@@ -770,16 +808,22 @@ enum StoryGenerationBuilder {
                                                      variables: &macroVariables, globalVariables: &globalVariables, context: macroContext, remainingBytes: &remainingBytes)
             if !text.isEmpty { messages.append(.init(role: role, content: text)) }
         }
-        var continuationPrefill: StoryModelMessage?
+        let continuationPrefill = brief.continuationPrefill
         switch tavern.generationType {
         case .continue:
-            if format?.continuePrefill == true, let sequence = lastVisible?.sequence,
-               let index = messages.lastIndex(where: { $0.role == "assistant" && $0.turnSequence == sequence }) {
-                continuationPrefill = messages.remove(at: index)
-                historyEnd -= 1
-            } else {
-                // A reply reserved for continuation is not its own prior reply.
-                if historyEnd > historyStart {
+            if continuationPrefill == nil {
+                // In nudge mode depth includes the newest reply. Only after
+                // injection is that reply reserved, ahead of the nudge. Keep
+                // a card's trailing instructions after the dialogue.
+                if pure, preset != nil, let sequence = lastVisible?.sequence,
+                   let index = messages[historyStart..<historyEnd].lastIndex(where: {
+                       $0.turnSequence == sequence && $0.role != "user"
+                   }) {
+                    let previous = messages.remove(at: index)
+                    historyEnd -= 1
+                    let hasTrailingCard = brief.chatEndIndex < brief.history.count
+                    messages.insert(previous, at: hasTrailingCard ? historyEnd : messages.count)
+                } else if historyEnd > historyStart {
                     let last = messages[historyEnd - 1]
                     if last.turnSequence != nil || last.sources.contains(.opening) { historyEnd -= 1 }
                 }
@@ -949,7 +993,7 @@ enum StoryGenerationBuilder {
                                                              rewinding: tavern.hookWrite?.rewinding ?? tavern.rewindingGlobals)
         return .init(id: tavern.hookWrite?.pendingUser?.id ?? UUID(), configuration: config, diceRuling: diceRuling, permitsIllustrationDirector: skipReason == nil,
                      illustrationDirectorSkipReason: skipReason, presetName: preset?.summary.name, presetID: preset?.summary.id,
-                     messages: messages, parameters: parameters,
+                     messages: messages, parameters: parameters, unmappedPresetControls: controls.unmappedPresetControls,
                      contextReport: report, worldBookEvidence: hits.evidence,
                      worldBookNames: worldBook.entries.map { $0.name ?? "" },
                      worldBookAccess: tavern.worldBookAccess?.projected(for: session),
@@ -1047,8 +1091,17 @@ extension LibraryService {
         if !session.isPureTavern, tavern.generationType != .quiet, tavern.generationType != .impersonate {
             try await recoverLocalStoryMemory(sessionID: session.id)
         }
+        // A new swipe excludes the old reply from history, but its candidate
+        // count remains visible. A newly entered player line has no swipes.
+        var replySequence: Int?
+        if session.isPureTavern {
+            let last = tavern.generationType == .swipe && replacing != nil ? rawTurns.last : (action.isEmpty ? turns.last : nil)
+            if let last, !last.isSystem, last.assistantText != nil, !last.isHearingProjection, session.hearsReplyDirectly(last) {
+                replySequence = last.sequence
+            }
+        }
         var effective = try await store.storyTavernConfiguration(for: session.id, request: tavern,
-                                                                through: turns.count, expectedCount: rawTurns.count)
+            through: turns.count, expectedCount: rawTurns.count, replySequence: replySequence)
         try tavern.hookWrite?.overlay(&effective, for: session, revision: snapshot.revision,
                                       through: turns.count, of: rawTurns.count)
         if effective.characterName == "执笔者" { effective.characterName = session.characterName }
@@ -1339,7 +1392,7 @@ extension LibraryService {
                 completed.priorGlobalVariables[name] = final.originalGlobals[name]
             }
         }
-        attempt.afterModelReply(prose)
+        attempt.afterModelReply(prose, continuing: draft.continuation?.narration)
         if !attempt.plugins.isEmpty { completed.pluginValues = attempt.context.values }
         try Task.checkCancellation()
         trace?.step(.commit)

@@ -1488,9 +1488,15 @@ enum StoryTavernBrowserRuntime {
         }
         function setVariable(key,value,opts) {
           const vars=copy(getVariables(opts));
-          const path=variablePath(vars,key),tail=path.pop();
-          let row=vars;
+          const path=variablePath(vars,key);
+          let row=vars,tail=path.pop();
           for (const part of path) {
+            // A chat or global name can literally contain dots. Preserve a
+            // scalar already stored under its prefix, just as native macros do.
+            if (own(row,part) && row[part]!=null && typeof row[part]!=='object' &&
+                !messageScope(opts) && rowFor(opts)===undefined) {
+              row=vars;tail=String(key);break;
+            }
             if (!own(row,part) || !row[part] || typeof row[part]!=='object') row[part]={};
             row=row[part];
           }
@@ -1534,19 +1540,27 @@ enum StoryTavernBrowserRuntime {
       unscoped.setGlobalVar=(key,value)=>value==null?unscoped.deleteVariable(key,'global'):unscoped.setVariable(key,value,'global');
       Object.assign(helper,unscoped);
       Object.assign(window,unscoped);
+      function variableSum(before,value) {
+        if(Array.isArray(before))return [...before,value];
+        if(typeof before==='string' && before.trimStart().startsWith('[')){
+          let list;
+          try{list=JSON.parse(before);}catch(_){}
+          if(Array.isArray(list)){list.push(value);return list;}
+        }
+        const current=Number(before),increment=Number(value);
+        if(Number.isFinite(current) && Number.isFinite(increment))return current+increment;
+        // Slash commands may read the stored string, modules get a typed value.
+        const prefix=Number.isFinite(current) && String(before).trim()!==''?current:before;
+        return String(prefix||'')+String(value);
+      }
       function variableScope(type) {
         const get=(key,args)=>typedVariable(type,key,args);
         const set=(key,value,args)=>args?.index===undefined ? unscoped.setVariable(key,value,{type}) :
           setTypedVariable(type,key,value,args);
         const add=(key,value)=>{
-          const before=get(key);
-          if(typeof before==='string' && before.trimStart().startsWith('[')){
-            let list;
-            try{list=JSON.parse(before);}catch(_){}
-            if(Array.isArray(list)){list.push(value);set(key,JSON.stringify(list));return list;}
-          }
-          return set(key,Number.isFinite(Number(value)) && Number.isFinite(Number(before))?
-            Number(before)+Number(value):String(before||'')+String(value));
+          const next=variableSum(get(key),value);
+          if(Array.isArray(next)){set(key,JSON.stringify(next));return next;}
+          return set(key,next);
         };
         const inc=key=>add(key,1),dec=key=>add(key,-1);
         const del=key=>unscoped.deleteVariable(key,{type}).delete_occurred;
@@ -2362,8 +2376,8 @@ enum StoryTavernBrowserRuntime {
             const scope = {type:verb.includes('global') ? 'global' : 'chat'};
             const vars = helper.getVariables(scope), prev=vars[prop] ?? '';
             if (verb.startsWith('get')) {pipe=stringify(prev);continue;}
-            if (verb.startsWith('inc') || verb.startsWith('dec')) pipe=String((Number(prev)||0)+(verb.startsWith('inc')?1:-1));
-            else if (verb.startsWith('add')) pipe=isFinite(Number(prev))&&isFinite(Number(value)) ? String(Number(prev)+Number(value)) : String(prev)+value;
+            if (verb.startsWith('inc') || verb.startsWith('dec')) pipe=stringify(variableSum(prev,verb.startsWith('inc')?1:-1));
+            else if (verb.startsWith('add')) pipe=stringify(variableSum(prev,value));
             else pipe=value;
             if (verb.startsWith('flush')) {delete vars[prop];pipe='';} else vars[prop]=pipe;
             helper.replaceVariables(vars,scope);
@@ -4354,8 +4368,14 @@ enum StoryTavernBrowserRuntime {
       });
       const regexRows=()=>[...nativeRegexes,...(hasPresetRegex()?presetCatalog.presetRegexes || []:[]),
         ...(hasBoundCharacterSelection()?characterRegexes:[])];
+      function regexPlacements(row) {
+        if (row.empty_placement) return [];
+        if (row.stages.includes('source') && (row.scope==='character' || row.scope==='preset') &&
+            (!row.placement?.length || (row.scope==='character' && row.tavern===false))) return [];
+        return row.placement?.length ? row.placement : [1,2];
+      }
       function presentRegex(row) {
-        const where=row.placement?.length ? row.placement : [1,2];
+        const where=regexPlacements(row);
         const source=Object.fromEntries(Object.entries(sourceIDs).map(([name,id])=>[name,where.includes(id)]));
         const destination={display:row.stages.includes('display'),prompt:row.stages.includes('promptHistory')};
         return {...copy(row),source,destination,scriptName:row.script_name,findRegex:row.find_regex,
@@ -4429,7 +4449,7 @@ enum StoryTavernBrowserRuntime {
         const overridden=new Set();
         for (const row of regexRows()) {
           if (!row.enabled || !row.stages.includes(stage) || (opts?.isEdit && !row.run_on_edit)) continue;
-          if (!(row.placement?.length ? row.placement : [1,2]).includes(where)) continue;
+          if (!regexPlacements(row).includes(where)) continue;
           if (Number.isFinite(depth) && row.min_depth!=null && row.min_depth>=0 && depth<row.min_depth) continue;
           if (Number.isFinite(depth) && row.max_depth!=null && row.max_depth>=0 && depth>row.max_depth) continue;
           try {
@@ -5926,8 +5946,8 @@ enum StoryTavernBrowserRuntime {
         const variables={char:input.name2 || currentCharacterName(),user:live.name1 || '',description:input.charDescription,
           personality:input.charPersonality,scenario:input.scenario,persona:powerUser.persona_description,
           lastchatmessage:type==='continue'?String(input.cyclePrompt??'').trim():input.cyclePrompt};
-        const expand=(value,original='')=>String(value??'').replace(/\{\{(user|char|persona|description|scenario|personality|lastChatMessage|original)\}\}/gi,
-          (_,key)=>key.toLowerCase()==='original'?original:String(variables[key.toLowerCase()]??''));
+        const expand=(value,original='')=>String(value??'').replace(/\{\{(user|char|persona|(?:char)?(?:description|scenario|personality)|lastChatMessage|original)\}\}/gi,
+          (_,key)=>key.toLowerCase()==='original'?original:String(variables[key.toLowerCase().replace(/^char(?=.)/,'')]??''));
         const world=value=>value && state.wi_format?String(state.wi_format).replace(/\{0\}/g,()=>String(value)):value;
         const slots={charDescription:input.charDescription,
           charPersonality:input.charPersonality && state.personality_format?expand(state.personality_format):input.charPersonality,

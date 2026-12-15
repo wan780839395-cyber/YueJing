@@ -91,6 +91,14 @@ enum StoryModelWireError: LocalizedError, Equatable {
 enum StoryModelWire {
     typealias Object = [String: Any]
 
+    // The native preview and its editable chat projection must describe the
+    // same GenerateContent controls. Only the provider conversion renames them.
+    static let geminiFields = [
+        "temperature": "temperature", "top_p": "topP", "top_k": "topK", "seed": "seed",
+        "max_tokens": "maxOutputTokens", "max_completion_tokens": "maxOutputTokens",
+        "stop": "stopSequences", "frequency_penalty": "frequencyPenalty", "presence_penalty": "presencePenalty"
+    ]
+
     /// The preview and all secondary calls share this conversion. An already frozen body
     /// is returned byte-for-byte, including the original ordering and escaping.
     static func encode(configuration: StoryModelConfiguration, body: Data) throws -> Data {
@@ -119,6 +127,7 @@ enum StoryModelWire {
         if settings.kind == .chat, let existing = payload["stop"] as? [String],
            existing.elementsEqual(stops, by: { $0.utf8.elementsEqual($1.utf8) }) { return body }
         if !stops.isEmpty { payload["stop"] = stops }
+        else if settings.kind != .chat { payload.removeValue(forKey: "stop") }
         if settings.kind == .chat {
             return try packed(payload)
         }
@@ -231,12 +240,8 @@ enum StoryModelWire {
         var payload: Object = ["contents": contents]
         if !leading.isEmpty { payload["systemInstruction"] = ["parts": leading] }
         var generation: Object = [:]
-        for (key, target) in [
-            ("temperature", "temperature"), ("top_p", "topP"), ("top_k", "topK"),
-            ("max_tokens", "maxOutputTokens"), ("max_completion_tokens", "maxOutputTokens"),
-            ("stop", "stopSequences"), ("frequency_penalty", "frequencyPenalty"),
-            ("presence_penalty", "presencePenalty"), ("seed", "seed")
-        ] {
+        for (key, target) in geminiFields {
+            if key == "max_tokens" && fields["max_completion_tokens"] != nil { continue }
             if let value = fields[key] { generation[target] = value }
         }
         if let format = fields["response_format"] as? Object {

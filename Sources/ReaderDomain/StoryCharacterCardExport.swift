@@ -211,6 +211,11 @@ struct StoryCardJSONWriter {
     static func sameRuleIgnoringSwitch(_ parsed: StoryRegexRule, _ edited: StoryRegexRule, legacy: Bool) -> Bool {
         var copy = portableRule(parsed)
         copy["disabled"] = !edited.enabled
+        // Even snapshots that already know the bound tail can predate the
+        // distinction between [] and omission. Keep the verified source row.
+        if parsed.explicitEmptyPlacement == true, edited.explicitEmptyPlacement == nil, edited.placement.isEmpty {
+            copy.removeValue(forKey: "placement")
+        }
         if legacy && edited.scriptID == nil { copy.removeValue(forKey: "id") }
         if legacy && edited.runOnEdit == nil { copy.removeValue(forKey: "runOnEdit") }
         guard let expected = try? JSONSerialization.data(withJSONObject: copy, options: .sortedKeys),
@@ -224,9 +229,10 @@ struct StoryCardJSONWriter {
         var result: Object = [
             "scriptName": rule.name, "findRegex": rule.pattern, "replaceString": rule.replacement,
             "trimStrings": rule.trimStrings, "substituteRegex": rule.substituteRegex,
-            "disabled": !rule.enabled, "placement": rule.placement,
+            "disabled": !rule.enabled,
             "promptOnly": rule.stages.contains(.promptHistory), "markdownOnly": rule.stages.contains(.display)
         ]
+        if !rule.placement.isEmpty || rule.explicitEmptyPlacement == true { result["placement"] = rule.placement }
         result["id"] = rule.scriptID
         result["runOnEdit"] = rule.runOnEdit
         result["minDepth"] = rule.minDepth

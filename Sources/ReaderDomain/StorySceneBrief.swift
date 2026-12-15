@@ -145,12 +145,13 @@ public struct StorySceneBrief: Sendable {
     /// Depths still use the original complete history, including that instruction.
     let chatEndIndex: Int
     let history: [StoryModelMessage]
+    let continuationPrefill: StoryModelMessage?
     let regex: StoryRegexPipeline
     init(session: StorySession, turns: ArraySlice<StoryTurn>, memory: StorySceneMemory, action: String,
          regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, regexMacros: [String: String] = [:],
          includeCardSystem: Bool = true, includeCardPostHistory: Bool = true,
          namesInContent: Bool = false, actionAlreadyStored: Bool = false, storedPlayerName: String? = nil,
-         expandTemplate: (String) -> String = { $0 }) {
+         reservingReply: Int? = nil, expandTemplate: (String) -> String = { $0 }) {
         let card = session.speakerCard
         let activeRegex = baseRegex.addingSpeakerRules(for: session, macros: regexMacros)
         regex = activeRegex
@@ -235,6 +236,14 @@ public struct StorySceneBrief: Sendable {
                 let text = narrator ? prompt : named(prompt, name: turn.speakerName, current: session.characterName)
                 messages.append(StoryModelMessage(role: narrator ? "system" : "assistant", content: text).attributed(.turn(turn.sequence)))
             }
+        }
+        // Keep the full history for regex depths and evidence. An assistant
+        // prefill is reserved before any card, preset or extension injection.
+        if let reservingReply, let last = messages.last,
+           last.role == "assistant", last.turnSequence == reservingReply {
+            continuationPrefill = messages.removeLast()
+        } else {
+            continuationPrefill = nil
         }
         var actionSlot = messages.count
         if !action.isEmpty || actionAlreadyStored {

@@ -141,6 +141,81 @@ struct StoryTimelineTests {
         #expect(restored.narration == initial.narration && restored.id != initial.id)
     }
 
+    // Preview, an interrupted send and a retry must leave one charge per completed block.
+    @Test func continuedReplyCommitsOnlyNewOperationsAndRestoresBothCandidates() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let room = try await create(f)
+        let old = #"靠岸🚢<plot-log>[{"bump":{"fare":2}},{"push":{"bag":"票"}}]</plot-log><state>{"port":"#
+        let first = try await f.service.prepareStoryGeneration(session: room, expectedCount: 0,
+            action: "登船", configuration: configuration())
+        let saved = try await f.service.runConfirmedStoryGeneration(first) { _, _ in old }
+        let before = ["fare": "2", "bag": #"["票"]"#]
+        #expect(try await f.store.exportStoryVariables(sessionID: room.id).values == before)
+
+        var options = StoryTavernConfiguration()
+        options.generationType = .continue
+        func preview() async throws -> StoryGenerationDraft {
+            try await f.service.prepareStoryGeneration(session: room, expectedCount: 1,
+                action: "", configuration: configuration(), tavern: options)
+        }
+        let cancelled = try await preview()
+        await #expect(throws: CancellationError.self) {
+            try await f.service.runConfirmedStoryGeneration(cancelled) { _, _ in throw CancellationError() }
+        }
+        let failed = try await preview()
+        await #expect(throws: URLError.self) {
+            try await f.service.runConfirmedStoryGeneration(failed) { _, _ in throw URLError(.timedOut) }
+        }
+        let retry = try await preview()
+        #expect(retry.messages == failed.messages && retry.messages == cancelled.messages)
+        #expect(try await f.store.storyTurns(sessionID: room.id) == [saved])
+        #expect(try await f.store.exportStoryVariables(sessionID: room.id).values == before)
+        let tail = #""西"} </state>下船<plot-log>{"bump":{"fare":1}}</plot-log>"#
+        let joined = try await f.service.runConfirmedStoryGeneration(retry) { _, body in
+            #expect(body == retry.body)
+            return tail
+        }
+        #expect(joined.narration == old + tail)
+        let reopened = try LibraryStore(root: f.managed)
+        let after = ["fare": "3", "bag": #"["票"]"#, "port": "西"]
+        #expect(try await reopened.exportStoryVariables(sessionID: room.id).values == after)
+        let choices = try await reopened.storyReplyCandidates(sessionID: room.id, expected: joined)
+        #expect(choices.map(\.narration) == [old, old + tail])
+        let restored = try await f.service.selectStoryReply(0, sessionID: room.id, expected: joined)
+        #expect(restored.narration == old)
+        #expect(try await f.store.exportStoryVariables(sessionID: room.id).values == before)
+        _ = try await f.service.selectStoryReply(1, sessionID: room.id, expected: restored)
+        #expect(try await f.store.exportStoryVariables(sessionID: room.id).values == after)
+    }
+
+    // A tool can recreate a deleted variable. The reply must then see the tool value.
+    @Test func replyReadsToolWriteAfterMacroRemoval() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let json = #"""
+        {"prompts":[{"identifier":"main","content":"起点{{deletevar::n}}"},{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try await f.store.saveStoryPreset(StoryPresetParser.parse(Data(json.utf8), fallbackName: "计数"))
+        let room = try await f.service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "",
+            presetID: preset.summary.id, profile: StoryCast(isPureTavern: true).applying(to: .init()))
+        try await f.store.importStoryVariables(.init(sessionID: room.id, values: ["n": "4"]))
+        var options = StoryTavernConfiguration()
+        options.toolModeEnabled = true
+        let draft = try await f.service.prepareStoryGeneration(session: room, expectedCount: 0, action: "出发",
+            configuration: configuration(), preset: preset, tavern: options)
+        #expect(draft.pluginAttempt.context.removedVariables.contains("n"))
+        #expect(try await f.store.exportStoryVariables(sessionID: room.id).values["n"] == "4")
+        _ = try await f.service.runConfirmedStoryGeneration(draft, analysisCompletion: { _, _ in "" }) { _, _, tools in
+            let setter = try #require(tools.first(where: { $0.name == "set_branch_variable" }))
+            _ = try await setter.handle(Data(#"{"key":"n","value":"8"}"#.utf8))
+            return #"<plot-log>{"bump":{"n":1}}</plot-log>"#
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        #expect(try await reopened.exportStoryVariables(sessionID: room.id).values["n"] == "9")
+    }
+
     @Test func branchToolPreviewUsesAnIsolatedCopyAndCanceledActionsDoNotPublish() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
@@ -167,6 +242,51 @@ struct StoryTimelineTests {
         #expect(try await f.store.storyTurns(sessionID: session.id).isEmpty)
         #expect(try await f.store.exportStoryVariables(sessionID: session.id).values.isEmpty)
         #expect(try await f.store.storyWorldBookEntries(sessionID: session.id).isEmpty)
+    }
+
+    // Reopening and selecting an older reply changes its position, not the
+    // total. An abandoned swipe cannot allocate a candidate or charge a visit.
+    @Test func swipeAndContinuationUseTheSavedSelectionWithoutReadingAlternateText() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let json = #"""
+        {"continue_prefill":true,"prompts":[
+          {"identifier":"main","content":"{{lastGenerationType}} [{{lastSwipeId}}/{{currentSwipeId}}] {{incvar::visits}}"},
+          {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try await f.store.saveStoryPreset(StoryPresetParser.parse(Data(json.utf8), fallbackName: "候选"))
+        let room = try await f.service.startStory(book: nil, roleKind: .original, roleName: "旅人", premise: "",
+            presetID: preset.summary.id, profile: StoryCast(playerName: "旅人", characterName: "向导").applying(to: .init()))
+        func preview(_ type: StoryGenerationType, _ turn: StoryTurn? = nil) async throws -> StoryGenerationDraft {
+            var options = StoryTavernConfiguration()
+            options.generationType = type
+            options.illustrationMode = .off
+            return try await f.service.prepareStoryGeneration(session: room, expectedCount: turn == nil ? 0 : 1,
+                action: type == .continue ? "" : "问路", configuration: configuration(), preset: preset,
+                tavern: options, replacingLatestTurnID: type == .swipe ? turn?.id : nil)
+        }
+        let first = try await preview(.normal)
+        #expect(first.messages.first?.content == "normal [/] 1")
+        let original = try await f.service.runConfirmedStoryGeneration(first) { _, _ in "东路" }
+        let swipe = try await preview(.swipe, original)
+        #expect(swipe.messages.first?.content == "swipe [1/2] 1")
+        let alternate = try await f.service.runConfirmedStoryGeneration(swipe) { _, _ in "西路" }
+        let selected = try await preview(.continue, alternate)
+        #expect(selected.messages.first?.content == "continue [2/2] 2")
+        let earlier = try await f.service.selectStoryReply(0, sessionID: room.id, expected: alternate)
+        let abandoned = try await preview(.swipe, earlier)
+        #expect(abandoned.messages.first?.content == "swipe [2/3] 1")
+        await #expect(throws: CancellationError.self) {
+            try await f.service.runConfirmedStoryGeneration(abandoned) { _, _ in throw CancellationError() }
+        }
+        let resumed = try await preview(.continue, earlier)
+        #expect(resumed.messages.first?.content == "continue [2/1] 2")
+        #expect(resumed.messages.last?.content == "东路" && !resumed.messages.contains { $0.content.contains("西路") })
+        let reopened = try LibraryStore(root: f.managed)
+        let choices = try await reopened.storyReplyCandidates(sessionID: room.id, expected: earlier)
+        #expect(choices.map(\.narration) == ["东路", "西路"])
+        #expect(try await reopened.exportStoryVariables(sessionID: room.id).values["visits"] == "1")
     }
 
     @Test func swipeRestoresExactValuesAndOldPreviewsNeverRegainValidity() async throws {

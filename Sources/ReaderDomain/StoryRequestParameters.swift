@@ -47,6 +47,7 @@ public struct StoryTavernTokenLimits: Equatable, Sendable {
 struct StoryRequestParameters {
     private let values: [String: Any]
     private let removed: Set<String>
+    let unmappedPresetControls: [String]
     let maxContext: Int?
     var promptBudget: Int? {
         maxContext.map { max(0, $0 - max(0, maxResponse ?? 0)) }
@@ -69,9 +70,7 @@ struct StoryRequestParameters {
         let kind = runtime.protocolSettings.kind
         if let preset { body.merge(try preset.inheritedSampling(for: kind)) { _, value in value } }
         let format = preset?.chatFormat
-        // The OpenAI preset field has no direct GenerateContent equivalent.
-        // Keep the intermediate chat body in sync with the native preview.
-        if kind != .gemini, let effort = format?.reasoningEffort, !["auto", "none", "off", ""].contains(effort.lowercased()) {
+        if let effort = format?.reasoningEffort, !["auto", "none", "off", ""].contains(effort.lowercased()) {
             body["reasoning_effort"] = effort
         }
         if let raw = format?.customIncludeBodyJSON,
@@ -86,6 +85,16 @@ struct StoryRequestParameters {
         }
         let excluded = Set(format?.customExcludeBodyKeys ?? []).subtracting(["messages", "model"])
         for key in excluded { body.removeValue(forKey: key) }
+        // Text and Gemini already resolve both aliases to one output field.
+        // Resolve at the same point as the budget, before starting any hook.
+        if kind != .chat, body["max_completion_tokens"] != nil { body.removeValue(forKey: "max_tokens") }
+        // Resolve the preset's overrides and exclusions first. A control the
+        // native encoder cannot represent must not reappear as a page edit.
+        // Explicit plugin edits are still validated by the wire adapter.
+        unmappedPresetControls = kind == .gemini ? body.keys.filter {
+            Self.isScalarControl($0) && StoryModelWire.geminiFields[$0] == nil
+        }.sorted() : []
+        for key in unmappedPresetControls { body.removeValue(forKey: key) }
         guard JSONSerialization.isValidJSONObject(body) else { throw StoryGenerationError.unsupported }
         values = body
         removed = excluded
@@ -104,18 +113,18 @@ struct StoryRequestParameters {
         for key in removed { payload.removeValue(forKey: key) }
     }
 
+    private static func isScalarControl(_ key: String) -> Bool {
+        StoryPresetSampling.supports(key) || key == "max_completion_tokens" || key == "reasoning_effort"
+    }
+
     /// Describe only scalar controls actually carried by this wire protocol.
     func preview(for kind: StoryModelProtocol) -> [String: String] {
-        let gemini: [String: String] = ["max_tokens": "maxOutputTokens", "max_completion_tokens": "maxOutputTokens",
-            "temperature": "temperature", "top_k": "topK", "top_p": "topP", "seed": "seed",
-            "presence_penalty": "presencePenalty", "frequency_penalty": "frequencyPenalty"]
         var result: [String: String] = [:]
         for (key, value) in values {
-            guard StoryPresetSampling.supports(key) || key == "max_completion_tokens" || key == "reasoning_effort" else { continue }
+            guard Self.isScalarControl(key) else { continue }
             let target: String
-            if kind != .chat && key == "max_tokens" && values["max_completion_tokens"] != nil { continue }
             if kind == .gemini {
-                guard let alias = gemini[key] else { continue }
+                guard let alias = StoryModelWire.geminiFields[key] else { continue }
                 target = alias
             } else {
                 target = kind == .text && key == "max_completion_tokens" ? "max_tokens" : key

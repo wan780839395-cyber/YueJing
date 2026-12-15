@@ -165,6 +165,12 @@ check(manager.messages.some(m=>m.content==='Voice of Anne for Lee') &&
 await assert.rejects(Generate('quiet',{force_chid:'another'},true),/speaker/);checks++;
 await assert.rejects(Generate('normal'),/theater/);checks++;
 check(!timeline.some(([type])=>type==='settings' || type==='end'),'dry-run skips delivery and model settings');
+// A preset can use the long or short names in the same template. Values have
+// already been prepared by the caller and must not execute as a second template.
+const [aliases]=await prepare({...input,charPersonality:'calm',scenario:'{{char}} arrives',
+  systemPromptOverride:'{{original}} / {{charDescription}}|{{charPersonality}}|{{charScenario}} / {{description}}|{{personality}}|{{scenario}}'},true);
+check(aliases.filter(row=>row.content==='Voice of Anne for Lee / guide|calm|{{char}} arrives / guide|calm|{{char}} arrives').length===1,
+  'a single speaker supplies both names without reparsing the replacement');
 check(!post.some(row=>['generateRaw','virtualBackendFetch','serviceFetch','agentToolRequest'].includes(row.type)),
   'assembly never starts transport');
 console.log('OFFLINE_CHAT_PREPARATION checks='+checks+' native=0 network=0');

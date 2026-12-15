@@ -150,7 +150,6 @@ public enum StoryTavernScriptRuntime {
         var currentLS = localStorage
         var removedLSKeys = Set<String>()
         var globals = host.globalVariables ?? [:]
-        var removedKeys = Set<String>()
         var injectedMap: [String: StoryHostPromptInjection] = [:]
         var removedPromptIDs = Set<String>()
         var orderedInjectKeys: [String] = []
@@ -371,16 +370,9 @@ public enum StoryTavernScriptRuntime {
             let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !k.isEmpty else { return }
             if let converted = jsValueToStored(val) {
-                if let root = StoryVariablePath.write(converted.anyObj, at: k, in: &currentVars) {
-                    removedKeys.remove(root)
-                }
+                _ = StoryVariablePath.write(converted.anyObj, at: k, in: &currentVars)
             } else {
-                if k.contains("."), let root = StoryVariablePath.write(nil, at: k, in: &currentVars) {
-                    _ = root
-                } else {
-                    currentVars.removeValue(forKey: k)
-                    removedKeys.insert(k)
-                }
+                _ = StoryVariablePath.write(nil, at: k, in: &currentVars)
             }
         }
         let getVariablesBlock: @convention(block) () -> [String: Any] = {
@@ -390,22 +382,17 @@ public enum StoryTavernScriptRuntime {
             for (k, v) in dict {
                 let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.isEmpty else { continue }
-                if let root = StoryVariablePath.write(v, at: key, in: &currentVars) {
-                    removedKeys.remove(root)
-                } else {
+                if StoryVariablePath.write(v, at: key, in: &currentVars) == nil {
                     currentVars[key] = swiftAnyToStored(v)
-                    removedKeys.remove(key)
                 }
             }
         }
         let replaceVarsBlock: @convention(block) ([String: Any]) -> Void = { dict in
-            let oldKeys = Set(currentVars.keys)
             var next: [String: String] = [:]
             for (k, v) in dict {
                 let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !key.isEmpty { next[key] = swiftAnyToStored(v) }
             }
-            removedKeys.formUnion(oldKeys.subtracting(next.keys))
             currentVars = next
         }
 
@@ -642,7 +629,9 @@ public enum StoryTavernScriptRuntime {
             }
             return StoryTavernScriptResult(
                 variableUpdates: currentVars.filter { variables[$0.key] != $0.value },
-                removedVariables: removedKeys,
+                // Compare the final roots so deleting a literal dotted key
+                // and reintroducing a key during replaceVariables both work.
+                removedVariables: Set(variables.keys.filter { currentVars[$0] == nil }),
                 localStorageUpdates: currentLS.filter { localStorage[$0.key] != $0.value },
                 removedLocalStorageKeys: removedLSKeys,
                 injectedPrompts: injections.map(\.content),

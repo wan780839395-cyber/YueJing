@@ -2138,6 +2138,11 @@ struct StoryGenerationConfirmSheet: View {
                     StoryModelWirePreview(draft: draft, appearance: appearance)
                     StoryGenerationDetailsView(draft: draft, appearance: appearance)
                     messagesPreviewSection
+                    if !draft.unmappedPresetControls.isEmpty {
+                        Text("阅境直连 Gemini 时暂不发送 \(draft.unmappedPresetControls.joined(separator: "、"))。预设原值已保留。")
+                            .font(.footnote)
+                            .foregroundStyle(appearance.secondary)
+                    }
                     if !draft.parameters.isEmpty {
                         parametersSection
                     }

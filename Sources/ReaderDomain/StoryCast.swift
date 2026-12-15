@@ -83,7 +83,7 @@ public extension StoryCardFields {
                                   trimStrings: rule.trimStrings, substituteRegex: rule.substituteRegex,
                                   enabled: enabled, stages: rule.stages, placement: rule.placement,
                                   minDepth: rule.minDepth, maxDepth: rule.maxDepth, runOnEdit: rule.runOnEdit,
-                                  scriptID: rule.scriptID)
+                                  scriptID: rule.scriptID, explicitEmptyPlacement: rule.explicitEmptyPlacement)
     }
 
     var promptName: String {

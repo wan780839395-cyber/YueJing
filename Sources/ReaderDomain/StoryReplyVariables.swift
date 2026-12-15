@@ -5,8 +5,10 @@ enum StoryReplyVariables {
     static let blocks = try! NSRegularExpression(pattern: #"(?s)<(YJ_VARS|state|plot-log)>(.*?)</\1>"#)
 
     static func stage(_ narration: String, context: inout StoryPluginContext) {
-        var current = context.macroVariables.merging(context.pendingVariables) { _, new in new }
+        var current = context.macroVariables
         for key in context.removedVariables { current.removeValue(forKey: key) }
+        // A later tool or hook may have recreated a key removed by a prompt macro.
+        current.merge(context.pendingVariables) { _, new in new }
         func write(_ key: String, _ value: Any?) {
             guard let root = StoryVariablePath.write(value, at: key, in: &current) else { return }
             context.pendingVariables[root] = current[root]
@@ -37,7 +39,9 @@ enum StoryReplyVariables {
             }
         }
         let text = narration as NSString
-        for match in blocks.matches(in: narration, range: NSRange(location: 0, length: text.length)) {
+        // A tag begun before the continuation may only now have its closing tag.
+        for match in blocks.matches(in: narration, range: NSRange(location: 0, length: text.length))
+            where NSMaxRange(match.range) > context.previousReplyUTF16Count {
             let tag = text.substring(with: match.range(at: 1)), raw = text.substring(with: match.range(at: 2))
             if tag == "YJ_VARS" {
                 // Preserve legacy assignment semantics, including literal keys containing dots.

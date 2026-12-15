@@ -7177,38 +7177,13 @@ struct StorySessionTheaterView: View {
             return request.acknowledgesVariableWrite ? "ok" : value
 
         case .addVariable(let key, let delta):
-            return await mutateBranchVariable(key: key) { existing in
-                let cur = (existing ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let add = delta.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let lhs = Double(cur.isEmpty ? "0" : cur), let rhs = Double(add) {
-                    let sum = lhs + rhs
-                    if sum.rounded() == sum, sum.isFinite, abs(sum) < 1e15 {
-                        return String(Int64(sum))
-                    }
-                    return String(sum)
-                }
-                return (existing ?? "") + delta
-            }
+            return await mutateBranchVariable(key: key) { StoryVariableAddition.value(delta).applying(to: $0) }
 
         case .incVariable(let key):
-            return await mutateBranchVariable(key: key) { existing in
-                let cur = (existing ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let val = (Double(cur.isEmpty ? "0" : cur) ?? 0) + 1
-                if val.rounded() == val, val.isFinite, abs(val) < 1e15 {
-                    return String(Int64(val))
-                }
-                return String(val)
-            }
+            return await mutateBranchVariable(key: key) { StoryVariableAddition.increment.applying(to: $0) }
 
         case .decVariable(let key):
-            return await mutateBranchVariable(key: key) { existing in
-                let cur = (existing ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let val = (Double(cur.isEmpty ? "0" : cur) ?? 0) - 1
-                if val.rounded() == val, val.isFinite, abs(val) < 1e15 {
-                    return String(Int64(val))
-                }
-                return String(val)
-            }
+            return await mutateBranchVariable(key: key) { StoryVariableAddition.decrement.applying(to: $0) }
 
         case .getChatMessages(let range):
             return StoryTavernChatProjection.json(turns: projectedChatTurns, name1: effectiveSession.playerName,
@@ -7269,31 +7244,13 @@ struct StorySessionTheaterView: View {
             return trimmed
 
         case .addGlobalVariable(let key, let delta):
-            let cur = (StoryGlobalVariablesStore.get(key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let add = delta.trimmingCharacters(in: .whitespacesAndNewlines)
-            let next: String
-            if let lhs = Double(cur.isEmpty ? "0" : cur), let rhs = Double(add) {
-                let sum = lhs + rhs
-                next = (sum.rounded() == sum && abs(sum) < 1e15) ? String(Int64(sum)) : String(sum)
-            } else {
-                next = (StoryGlobalVariablesStore.get(key) ?? "") + delta
-            }
-            StoryGlobalVariablesStore.set(next, forKey: key)
-            return next
+            return StoryGlobalVariablesStore.apply(.value(delta), forKey: key)
 
         case .incGlobalVariable(let key):
-            let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
-            let val = cur + 1
-            let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-            StoryGlobalVariablesStore.set(next, forKey: key)
-            return next
+            return StoryGlobalVariablesStore.apply(.increment, forKey: key)
 
         case .decGlobalVariable(let key):
-            let cur = Double(StoryGlobalVariablesStore.get(key) ?? "0") ?? 0
-            let val = cur - 1
-            let next = (val.rounded() == val && abs(val) < 1e15) ? String(Int64(val)) : String(val)
-            StoryGlobalVariablesStore.set(next, forKey: key)
-            return next
+            return StoryGlobalVariablesStore.apply(.decrement, forKey: key)
 
         case .setLorebook(let title, let content):
             guard let service = model.service else { return "" }
