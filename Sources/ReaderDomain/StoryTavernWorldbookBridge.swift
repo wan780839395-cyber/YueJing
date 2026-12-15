@@ -323,11 +323,13 @@ public struct StoryTavernWorldbookBridge: Sendable {
             let base = old.map { projection($0, uid: uid, index: 0) } ?? [:]
             var item = payload.filter { key, value in
                 guard let existing = base[key] as? NSObject else { return true }
-                return !existing.isEqual(value)
+                // Compare both JSON containers as Foundation objects. A Swift
+                // dictionary read back from a page may carry different element types.
+                return !existing.isEqual(value as AnyObject)
             }
             for (alias, key) in Self.aliases where item[key] == nil {
                 guard let value = item[alias] else { continue }
-                if let existing = base[key] as? NSObject, existing.isEqual(value) { continue }
+                if let existing = base[key] as? NSObject, existing.isEqual(value as AnyObject) { continue }
                 item[key] = value
             }
             guard let content = (item["content"] as? String) ?? old?.content else { throw Failure.invalid }
@@ -352,7 +354,7 @@ public struct StoryTavernWorldbookBridge: Sendable {
             row.content = content
             // Multiple APIs use different field names. Prefer the changed alias.
             for key in ["key", "keys", "keywords"] {
-                if let words = item[key] as? [String], words != row.keywords { row.keywords = words; break }
+                if let words = StoryWorldBookEntry.tavernTerms(item[key]), words != row.keywords { row.keywords = words; break }
             }
             for key in ["comment", "name"] {
                 if let label = item[key] as? String, label != (t.label ?? "") { t.label = label; break }
@@ -365,7 +367,7 @@ public struct StoryTavernWorldbookBridge: Sendable {
             row.constant = item["constant"] as? Bool ?? row.constant
             if let depth = item["scanDepth"] as? Int { row.scanDepth = max(0, depth) }
             try Self.placement(item, base: base, row: &row, triggers: &t)
-            t.secondaryKeywords = item["keysecondary"] as? [String] ?? t.secondaryKeywords
+            t.secondaryKeywords = StoryWorldBookEntry.tavernTerms(item["keysecondary"]) ?? t.secondaryKeywords
             t.selective = item["selective"] as? Bool ?? t.selective
             t.selectiveLogic = item["selectiveLogic"] as? Int ?? t.selectiveLogic
             t.probability = item["probability"] as? Int ?? t.probability
@@ -463,10 +465,10 @@ public struct StoryTavernWorldbookBridge: Sendable {
             t.scoringGroups = groups.isEmpty ? nil : groups
             t.scoringGroup = groups.first
         }
-        if let values = edits["triggers"] as? [String] { t.generationTypes = values }
+        if let values = StoryWorldBookEntry.tavernTerms(edits["triggers"]) { t.generationTypes = values }
         if let filter = edits["characterFilter"] as? [String: Any] {
-            t.filterNames = filter["names"] as? [String]
-            t.filterTags = filter["tags"] as? [String]
+            t.filterNames = StoryWorldBookEntry.tavernTerms(filter["names"])
+            t.filterTags = StoryWorldBookEntry.tavernTerms(filter["tags"])
             t.excludeFilter = filter["isExclude"] as? Bool ?? filter["is_exclude"] as? Bool
         } else if edits["characterFilter"] is NSNull {
             t.filterNames = nil

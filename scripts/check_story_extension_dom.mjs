@@ -138,6 +138,16 @@ check($('#chat').children('.mes').first().attr('is_user')==='true'&&$('.mes').la
   'message identity and both visible sides are available without avatar URLs');
 check($('.mes_text').first().text()==='<b>text</b>'&&$('.mes_text').last().text()==='as heard'&&
   $('.mes_text').get().every(el=>el.hidden)&&toolbar.hidden,'message text is inert, hidden and only projected content appears');
+const attachment={turn_id:'cover',name:'Speaker',mes:'',extra:{image:'cover.png'}};
+const pause={turn_id:'pause',name:'Player',is_user:true,mes:'  '};
+host.__yjSyncChatDOM([player,answer,attachment,pause,privateRow]);
+check(chat.children.length===4&&$('.mes').get()[2].getAttribute('mesid')==='2'&&
+  $('.mes').last().attr('mesid')==='3'&&$('.mes').last().hasClass('last_mes')&&
+  $('.mes_text').last().text()==='  '&&$('.mes_text').get().every(el=>el.hidden),
+  'image-only and blank floors retain their selectors and last-message tools without rendering the attachment');
+host.__yjSyncChatDOM(context.chat);
+check(chat.children.length===2&&$('.mes').last().attr('mesid')==='1'&&$('.mes').last().hasClass('last_mes'),
+  'replacing a projection removes the previous empty floors and moves last-message tools back');
 check($('#function_calling').prop('checked')===true&&$('#function_calling').prop('disabled')===true&&
   $('#settings_preset_openai').val()==='Local preset'&&!$('#custom_prompt_post_processing').length,
   'read-only preferences omit settings the page does not have');
@@ -169,8 +179,13 @@ check($('#yj-message-label').text()==='#0 Player'&&$('.mes').last().attr('data-y
 host.__yjSyncChatDOM([{...player,mes:'changed'},answer]);
 check($('.mes_buttons').first().children().get(0)===a[0]&&$('.mes_text').first().text()==='changed',
   'later edits retain installed controls');
+let siblingReads=0;
+const unaffected={...answer,get mes(){siblingReads++;return answer.mes;}};
+host.__yjSyncChatDOM([{...player,mes:'next'},unaffected],0);
+check(siblingReads===0&&$('.mes_buttons').first().children().get(0)===a[0]&&$('.mes_text').first().text()==='next'&&
+  $('#yj-message-label').text()==='#0 Player','a single text update leaves the other rows and chosen tools in place');
 const previousText=$('.mes_text').last()[0];
-host.__yjSyncChatDOM([player,{...answer,swipe_id:2,mes:'replacement'}]);
+host.__yjSyncChatDOM([player,{...answer,swipe_id:2,mes:'replacement'}],1);
 check(!chat.contains(b[0])&&previousText.textContent===''&&$('.mes_text').last().text()==='replacement',
   'swipe retires the old nodes and text');
 host.__yjSyncChatDOM([privateRow]);

@@ -348,6 +348,37 @@ struct StoryTavernWorldbookAPITests {
         #expect(throws: Bridge.Failure.self) { try bridge.changes([fields], name: "Book") }
     }
 
+    @Test func webEditsRespectMixedActivationListsAndTheOriginalOwner() throws {
+        let id = UUID()
+        let row = StoryWorldBookRecord(sessionID: id, content: "signal", groupName: "Harbor")
+        let bridge = Bridge(records: [row], sessionID: id)
+        var fields = try #require(bridge.entries("Harbor").first)
+        fields["key"] = ["Boat", NSNull()] as [Any]
+        fields["keysecondary"] = [NSNull(), "Bell"] as [Any]
+        fields["selective"] = true
+        fields["triggers"] = ["normal", NSNull()] as [Any]
+        fields["characterFilter"] = ["names": ["Anne", NSNull()] as [Any], "tags": [NSNull(), "River"] as [Any]]
+        let changes = try bridge.changes([webKitRoundTrip(fields)], name: "Harbor")
+        let updated = try #require(changes.rows.first)
+        #expect(updated.id == row.id && updated.sessionID == id.uuidString && changes.originals == [row])
+        let book = StoryWorldBook(entries: [updated.entry])
+        var cast = StoryCast(playerName: "Lee", characterName: "Anne")
+        cast.members[0].card.tags = ["River"]
+        func hits(_ action: String, _ type: StoryGenerationType = .normal) -> [Int] {
+            let room = StorySession(id: id, bookID: "", versionID: "", bookTitle: "", roleKind: .original,
+                                    roleName: "Lee", premise: "", opening: "", presetID: nil, createdAt: Date(),
+                                    profile: cast.applying(to: .init()))
+            return book.references(turns: [], action: action, context: .init(session: room, generationType: type)).activationOrder
+        }
+        #expect(hits("Boat").isEmpty && hits("Boat Bell") == [0])
+        #expect(hits("Boat Bell", .swipe).isEmpty)
+        cast.members[0].card.tags = ["Hill"]
+        #expect(hits("Boat Bell").isEmpty)
+        let fresh = Bridge(records: [updated], sessionID: id)
+        let echo = try #require(fresh.entries("Harbor").first)
+        #expect(try fresh.changes([webKitRoundTrip(echo)], name: "Harbor").rows.isEmpty)
+    }
+
     @Test func normalizedActivationPersistsNullableTimersAndClearsOnlyExplicitFilters() throws {
         let id = UUID()
         var row = StoryWorldBookRecord(sessionID: id, content: "note", groupName: "Chat")

@@ -69,6 +69,14 @@ public struct StoryTurn: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
+    /// An imported message can consist entirely of an attachment or whitespace.
+    /// Preserve its exact text when only the other side or metadata changes.
+    public static func acceptsMessageText(_ text: String, replacing original: String?) -> Bool {
+        if text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil { return true }
+        guard let original else { return false }
+        return text.utf8.elementsEqual(original.utf8)
+    }
+
     init(id: UUID, sequence: Int, action: String, narration: String, modelName: String? = nil,
          envelope: StoryMessageEnvelope? = nil, hearingDigest: String? = nil) {
         self.hearingDigest = hearingDigest

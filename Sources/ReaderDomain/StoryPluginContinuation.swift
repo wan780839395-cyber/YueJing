@@ -99,9 +99,18 @@ struct StoryPluginReplyFields {
         }
     }
 
-    private func replacing(in bytes: Data?) throws -> Data? {
+    private func replacing(in bytes: Data?, preservingOpaqueSlot: Bool = false) throws -> Data? {
         guard review != nil else { return bytes }
-        var raw = try bytes.map { try StoryChatJSONL.object($0) } ?? [:]
+        var raw: Object
+        if preservingOpaqueSlot, let bytes {
+            // A valid non-object swipe_info item belongs to the author. The
+            // active reply holds the edit. Corrupt JSON still fails the edit.
+            guard let row = try JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed]) as? Object
+            else { return bytes }
+            raw = row
+        } else {
+            raw = try StoryChatJSONL.object(bytes)
+        }
         guard raw["extra"] == nil || raw["extra"] is Object else { throw StoryTurnError.invalidAction }
         var fields = raw["extra"] as? Object ?? [:]
         let publicFields = StoryTavernHostData.sanitized(fields)
@@ -126,7 +135,9 @@ struct StoryPluginReplyFields {
             envelope.originalUser = try replacing(in: envelope.originalUser)
         } else {
             envelope.originalReply = try replacing(in: envelope.originalReply)
-            if let swipe = envelope.originalSwipe { envelope.originalSwipe = try replacing(in: swipe) }
+            if let swipe = envelope.originalSwipe {
+                envelope.originalSwipe = try replacing(in: swipe, preservingOpaqueSlot: true)
+            }
         }
         return envelope
     }

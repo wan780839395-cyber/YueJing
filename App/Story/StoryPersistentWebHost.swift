@@ -5534,7 +5534,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                       if (nextText !== null) {
                         initialChat[id].mes = nextText;
                         initialChat[id].message = nextText;
-                        window.__yjSyncChatDOM?.(initialChat);
+                        window.__yjSyncChatDOM?.(initialChat,id);
                         if (initialChat[id].turn_id) {
                           updates.push({
                             turn_id: String(initialChat[id].turn_id),

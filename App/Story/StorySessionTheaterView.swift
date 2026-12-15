@@ -8197,8 +8197,8 @@ private struct StoryTurnEditSheet: View {
     }
 
     private var canSave: Bool {
-        !isSaving && (turn.assistantText == nil || !narrationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            && (turn.userText == nil || !actionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !isSaving && (turn.assistantText == nil || StoryTurn.acceptsMessageText(narrationText, replacing: turn.assistantText))
+            && (turn.userText == nil || StoryTurn.acceptsMessageText(actionText, replacing: turn.userText))
     }
 
     var body: some View {

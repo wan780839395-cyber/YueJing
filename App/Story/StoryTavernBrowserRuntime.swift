@@ -595,6 +595,7 @@ enum StoryTavernBrowserRuntime {
         case "cardFields": "角色卡插件数据未能读取或保存，请核对原卡、讲者与字段权限"
         case "state": "脚本变量保存失败"
         case "messageState": "消息变量未保存，消息可能已被其他页面修改。"
+        case "messageText": "不能把已有消息改成空白。这组修改未保存，请保留原文或填写新内容。"
         case "hearing": "该幕包含当前成员未亲历的消息，脚本不能改写原话或消息变量。"
         case "metadata": "聊天扩展数据未保存，可能已被其他页面修改。请核对当前内容后再操作。"
         case "storage": "插件设置未保存。可能有其他页面改了同一项，或存储不可用。已保留原数据，请重新打开后核对。"
@@ -1005,14 +1006,18 @@ enum StoryTavernBrowserRuntime {
       const messageKey = row => row?.turn_id && !row.is_system && row.sequence!==0
         ? String(row.turn_id) + (row.is_user?':user':':assistant') : null;
       const messageByKey = key => key ? (getContext().chat || []).find(row=>messageKey(row)===key) : undefined;
-      function messageAt(opts) {
-        const rows=getContext().chat || [];
+      function messageIndex(opts,count) {
         const raw=opts?.message_id ?? opts?.id ?? 'latest';
         const token=String(raw).trim().toLowerCase();
-        if (token==='latest' || token==='last') return rows[rows.length-1];
+        if (token==='latest' || token==='last') return count-1;
         if (!/^-?\d+$/.test(token)) return undefined;
         const id=Number(token);
-        return Number.isSafeInteger(id) ? rows[id<0 ? rows.length+id : id] : undefined;
+        return Number.isSafeInteger(id) ? (id<0 ? count+id : id) : undefined;
+      }
+      function messageAt(opts) {
+        const rows=getContext().chat || [];
+        const index=messageIndex(opts,rows.length);
+        return index==null ? undefined : rows[index];
       }
       const messageData = row => !readOnlyMessage(row) && !row?.is_system && dictionary(row?.data) ? copy(row.data) : {};
       // A chat row exposes the active swipe only. The accessor keeps direct
@@ -1082,8 +1087,9 @@ enum StoryTavernBrowserRuntime {
         transcriptEpoch++;
         transcriptBase=(getContext().chat || []).map(captureLine);
       }
-      function noteDeliveredText(row,text) {
-        const before=transcriptBase.find(base=>base.row===row);
+      function noteDeliveredText(row,text,index) {
+        const candidate=transcriptBase[index];
+        const before=candidate?.row===row?candidate:transcriptBase.find(base=>base.row===row);
         if(before)before.text=text;
       }
       function transcriptText(row,base) {
@@ -1112,6 +1118,9 @@ enum StoryTavernBrowserRuntime {
           throw new Error('Save chat variables separately before editing messages');
         return changes;
       }
+      // Match the store's CharacterSet.whitespacesAndNewlines. JS trim
+      // instead removes a BOM and misses next-line and zero-width space.
+      const hasMessageText=value=>/[^\p{White_Space}\u200B]/u.test(value);
       function storedLine(row,base) {
         if(!row || readOnlyMessage(row) || row.is_system || row.is_hidden || row.role==='system')
           throw new Error('Cannot publish a hidden message');
@@ -1126,7 +1135,7 @@ enum StoryTavernBrowserRuntime {
         if(row.data!=null && activeData!=null && !sameJSON(row.data,activeData))
           throw new Error('Conflicting message variables');
         const data=row.data ?? activeData ?? {};
-        if(typeof text!=='string' || !text.trim() || typeof name!=='string' || !name.trim() ||
+        if(typeof text!=='string' || (!hasMessageText(text) && text!==base?.text) || typeof name!=='string' || !name.trim() ||
            !dictionary(row.extra ?? {}) || !dictionary(data))throw new Error('Expected a named text message');
         const date=typeof row.send_date==='string'?row.send_date:undefined;
         const numericDate=Number.isFinite(row.send_date)?row.send_date:undefined;
@@ -1186,7 +1195,8 @@ enum StoryTavernBrowserRuntime {
             row.data=copy(messageBases.get(row) || {});
             if(Array.isArray(row.swipes) && typeof row.swipes[base.swipe]==='string')
               row.swipes[base.swipe]=base.text;
-            if(row.swipe_info?.[base.swipe])row.swipe_info[base.swipe].extra=copy(base.extra);
+            const slot=row.swipe_info?.[base.swipe];
+            if(dictionary(slot))slot.extra=copy(base.extra);
           }
           rows.push(row);
         }
@@ -1324,7 +1334,8 @@ enum StoryTavernBrowserRuntime {
             Object.assign(live,value);
             tip.id=value.turn_id;
             if(Array.isArray(live.swipes))live.swipes[tip.swipe]=live.mes;
-            if(live.swipe_info?.[tip.swipe])live.swipe_info[tip.swipe].extra=copy(live.extra || {});
+            const slot=live.swipe_info?.[tip.swipe];
+            if(dictionary(slot))slot.extra=copy(live.extra || {});
             return bindMessage(live);
           }
           return bindMessage(value);
@@ -1338,6 +1349,14 @@ enum StoryTavernBrowserRuntime {
       for (const row of getContext().chat || []) bindMessage(row);
       captureTranscript();
       function lockPending() {pendingEditable=false;}
+      function requirePendingText(row,value) {
+        // The pending workspace uses Character.isWhitespace.
+        if (!pendingEditable || row!==pendingRow || messageByKey(messageKey(row))!==row ||
+            typeof value!=='string' || !/\P{White_Space}/u.test(value)) {
+          report('pendingText','message');
+          throw new Error('Pending input is read-only or empty');
+        }
+      }
       function stagePending(incoming,editable) {
         pendingEditable=!!editable;
         if (!incoming?.turn_id || !incoming.is_user || incoming.is_system || !incoming.sequence) {
@@ -1359,11 +1378,7 @@ enum StoryTavernBrowserRuntime {
         const set=value=>{
           if (value===text) return;
           if (readOnlyMessage(row)) {report('hearing','message');return;}
-          if (!pendingEditable || row!==pendingRow || messageByKey(messageKey(row))!==row ||
-              typeof value!=='string' || !value.trim()) {
-            report('pendingText','message');
-            throw new Error('Pending input is read-only or empty');
-          }
+          requirePendingText(row,value);
           text=value;
           window.__yjSyncChatDOM?.(chat);
           post({type:'setChatMessages',updates:[{turn_id:row.turn_id,is_user:true,message:value}]});
@@ -3238,10 +3253,13 @@ enum StoryTavernBrowserRuntime {
       };
       helper.getChatMessages=window.getChatMessages=getChatMessages;
       if (typeof original.setChatMessages==='function') helper.setChatMessages=window.setChatMessages=items=>{
-        const textEdits=[];
+        const textEdits=[],otherEdits=[];
+        const chat=getContext().chat || [];
         for (const item of Array.isArray(items)?items:[]) {
           if (item?.message_id==null) continue;
-          const row=messageAt(item);
+          const index=messageIndex(item,chat.length);
+          if (index==null || index<0 || index>=chat.length) continue;
+          const row=chat[index];
           if (readOnlyMessage(row) || readOnlyMessage(item)) {report('hearing','message');continue;}
           if (readOnlyHistory && !pendingUser(row)) rejectRewindEdit();
           if (!messageKey(row) || (item.turn_id && item.turn_id!==row.turn_id) ||
@@ -3249,16 +3267,29 @@ enum StoryTavernBrowserRuntime {
               (typeof item.is_user==='boolean' && item.is_user!==!!row.is_user)) continue;
           const values=item.data ?? item.variables?.[row.swipe_id];
           const value=item.message ?? item.mes;
-          if (typeof value==='string' && value!==(row.mes ?? row.message)) {
-            if (pendingUser(row)) row.mes=value;
-            else textEdits.push({message_id:getContext().chat.indexOf(row),message:value});
+          const pending=typeof value==='string' && pendingUser(row);
+          if (pending) {
+            // Preflight before earlier writes. The direct setter still owns
+            // the live check because a pending row can be replaced or sealed.
+            if (otherEdits.length && value!==row.mes) requirePendingText(row,value);
+          } else if (typeof value==='string' && value!==(row.mes ?? row.message)) {
+            if (!hasMessageText(value)) {
+              report('messageText','message');
+              throw new Error('An existing message cannot be empty');
+            }
+            textEdits.push({message_id:index,message:value});
           }
-          if (dictionary(values)) writeMessage(row,values);
+          const data=dictionary(values)?values:null;
+          if (pending || data) otherEdits.push({row,pending,value,data});
+        }
+        for (const {row,pending,value,data} of otherEdits) {
+          if (pending) row.mes=value;
+          if (data) writeMessage(row,data);
         }
         const result=original.setChatMessages(textEdits);
         for(const edit of textEdits) {
           const row=getContext().chat[edit.message_id];
-          if(row?.mes===edit.message)noteDeliveredText(row,edit.message);
+          if(row?.mes===edit.message)noteDeliveredText(row,edit.message,edit.message_id);
         }
         return result;
       };

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import CryptoKit
 import ZIPFoundation
@@ -215,8 +216,11 @@ public enum StoryTavernCardParser {
         let extObj = (root["extensions"] as? [String: Any] ?? [:])
             .merging(nested["extensions"] as? [String: Any] ?? [:]) { old, new in new is NSNull ? old : new }
         let binding = (extObj["SPreset"] as? [String: Any])?["RegexBinding"] as? [String: Any]
-        let regular = (extObj["regex_scripts"] as? [[String: Any]] ?? []).compactMap(regexRule)
-        let bound = (binding?["regexes"] as? [[String: Any]] ?? []).compactMap(regexRule)
+        func rules(_ value: Any?) -> [StoryRegexRule] {
+            (value as? [Any] ?? []).compactMap { ($0 as? [String: Any]).flatMap(regexRule) }
+        }
+        let regular = rules(extObj["regex_scripts"])
+        let bound = rules(binding?["regexes"])
         let depthPrompt = (extObj["depth_prompt"] as? [String: Any]).flatMap { row -> StoryCardDepthPrompt? in
             guard let prompt = row["prompt"] as? String, !prompt.isEmpty else { return nil }
             let role = row["role"] as? String ?? "system"
@@ -263,14 +267,21 @@ public enum StoryTavernCardParser {
         if row["markdownOnly"] as? Bool == true { stages.append(.display) }
         if stages.isEmpty { stages.append(.source) }
         let rawName = (row["scriptName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // A mixed array still restricts the script to its numeric placements.
+        // JSON booleans must not bridge to placement 1 (player input).
+        let positions = (row["placement"] as? [Any])?.compactMap { value -> Int? in
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return number as? Int
+        }
         return StoryRegexRule(
             name: rawName.isEmpty ? "角色卡正则" : rawName,
             pattern: pattern, replacement: replacement,
-            trimStrings: row["trimStrings"] as? [String] ?? [], substituteRegex: row["substituteRegex"] as? Int ?? 0,
-            enabled: row["disabled"] as? Bool != true, stages: stages, placement: row["placement"] as? [Int] ?? [],
+            trimStrings: (row["trimStrings"] as? [Any] ?? []).compactMap { $0 as? String },
+            substituteRegex: row["substituteRegex"] as? Int ?? 0,
+            enabled: row["disabled"] as? Bool != true, stages: stages, placement: positions ?? [],
             minDepth: row["minDepth"] as? Int, maxDepth: row["maxDepth"] as? Int,
             runOnEdit: row["runOnEdit"] as? Bool, scriptID: row["id"] as? String,
-            explicitEmptyPlacement: (row["placement"] as? [Any])?.isEmpty
+            explicitEmptyPlacement: positions?.isEmpty
         )
     }
 

@@ -128,9 +128,10 @@ public struct StoryCharacterCardPack: Sendable {
                          conflicts: conflicts, hasReservedID: reserved.contains(id), scriptID: id, row: data)
         }
         let book = body["character_book"] as? Object ?? source.root["character_book"] as? Object
-        let entries = book?["entries"] as? [Object] ?? []
-        targets = entries.enumerated().compactMap { index, row in
-            guard let content = row["content"] as? String else { return nil }
+        let entries = book?["entries"] as? [Any] ?? []
+        // A target addresses the author's physical row, including gaps between usable entries.
+        targets = entries.enumerated().compactMap { index, value in
+            guard let row = value as? Object, let content = row["content"] as? String else { return nil }
             let label = row["comment"] as? String ?? row["name"] as? String ?? ""
             return BookTarget(id: index, label: label, content: content,
                               enabled: row["enabled"] as? Bool != false && row["disable"] as? Bool != true)
@@ -191,11 +192,12 @@ public struct StoryCharacterCardPack: Sendable {
         if let index = selection.proseTarget {
             guard let prose, let target = targets.first(where: { $0.id == index }),
                   var book = try Self.editableCopy(body["character_book"], mirror: nested ? root["character_book"] : nil),
-                  var rows = book["entries"] as? [Object], rows.indices.contains(index),
-                  rows[index]["content"] as? String == target.content else { throw Failure.incompatible }
+                  var rows = book["entries"] as? [Any], rows.indices.contains(index),
+                  var row = rows[index] as? Object, row["content"] as? String == target.content else { throw Failure.incompatible }
             let separator = target.content.isEmpty ? "" : "\n\n"
             let newText = target.content + separator + prose
-            rows[index]["content"] = newText
+            row["content"] = newText
+            rows[index] = row
             updatedText = newText
             if target.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { extraEntry = 1 }
             book["entries"] = rows
@@ -224,8 +226,8 @@ public struct StoryCharacterCardPack: Sendable {
         }
         if let index = selection.proseTarget, let updatedText {
             let verifiedBody = verified.root["data"] as? Object ?? verified.root
-            guard let book = verifiedBody["character_book"] as? Object, let rows = book["entries"] as? [Object],
-                  rows.indices.contains(index), rows[index]["content"] as? String == updatedText else {
+            guard let book = verifiedBody["character_book"] as? Object, let rows = book["entries"] as? [Any],
+                  rows.indices.contains(index), (rows[index] as? Object)?["content"] as? String == updatedText else {
                 throw Failure.incompatible
             }
         }

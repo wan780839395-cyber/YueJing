@@ -241,6 +241,37 @@ struct StoryCharacterCardPackTests {
         await #expect(throws: Pack.Failure.incompatible) { try await archive.buildPack(pack, selection: settings) }
     }
 
+    // A gap in the author's table must not shift a selected world-book destination.
+    @Test func mixedEmbeddedBookPatchesOnlyTheChosenPhysicalRow() async throws {
+        let root = location()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = StoryCharacterCardArchive(root: root)
+        let raw = Data(#"""
+        {"name":"巡夜人","character_book":{"entries":[null,{"content":"原条目","enabled":false},
+          "gap",{"content":"灯下","keys":["夜"],"vendor":{"style":8}}]}}
+        """#.utf8)
+        let card = try await archive.importCard(raw)
+        let id = try #require(card.sourceID)
+        #expect(card.worldBookEntries.map(\.enabled) == [false, true])
+        let pack = try await archive.inspectPack(cardID: id, html: html(["meta": Object(), "proseSpec": "新段落"]))
+        #expect(pack.targets.map(\.id) == [1, 3])
+        var selection = Pack.Selection()
+        selection.proseTarget = 3
+        let result = try await archive.buildPack(pack, selection: selection)
+        let saved = try await archive.saveNewVersion(result)
+        #expect(saved.worldBookEntries.map(\.content) == ["原条目", "灯下\n\n新段落"])
+        #expect(saved.worldBookEntries.last?.keywords == ["夜"])
+        let output = try #require(try JSONSerialization.jsonObject(with: result.file.data) as? Object)
+        let body = try #require(output["data"] as? Object)
+        let book = try #require(body["character_book"] as? Object)
+        let rows = try #require(book["entries"] as? [Any])
+        try #require(rows.count == 4)
+        #expect(rows[0] is NSNull && rows[2] as? String == "gap")
+        #expect((rows[1] as? Object)?["enabled"] as? Bool == false)
+        #expect((rows[3] as? Object)?["vendor"] as? [String: Int] == ["style": 8])
+        #expect(try await archive.original(id: id) == raw)
+    }
+
     @Test func missingOrStaleSourcesCannotPublishAChangedBuild() async throws {
         let root = location()
         defer { try? FileManager.default.removeItem(at: root) }

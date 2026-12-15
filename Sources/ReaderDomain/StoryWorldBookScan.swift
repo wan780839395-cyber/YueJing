@@ -3,7 +3,7 @@ import Foundation
 extension StoryWorldBook {
     public struct ScanContext: Sendable {
         var user = "", character = "", opening = "", openingName = ""
-        var names: [String] = [], tags: [String] = []
+        private var names: Set<String> = [], tags: Set<String> = []
         var persona = "", description = "", personality = "", scenario = "", note = "", creatorNotes = ""
         var generationType: StoryGenerationType
         var identity: ActiveIdentity?
@@ -32,10 +32,11 @@ extension StoryWorldBook {
             character = session.characterName
             opening = session.displayOpening ?? ""
             openingName = session.openingSpeakerName
-            names = session.activeCharacterNames
-            if !character.isEmpty { names.append(character) }
-            if let name = card?.name, !name.isEmpty { names.append(name) }
-            tags = card?.tags ?? []
+            // A character filter follows the current card. Other present members
+            // still belong to the group, but cannot match on the speaker's behalf.
+            if !character.isEmpty { names.insert(character) }
+            if let name = card?.name, !name.isEmpty { names.insert(name) }
+            tags = Set((card?.tags ?? []).filter { !$0.isEmpty })
             persona = session.personaText
             description = card?.description ?? ""
             personality = card?.personality ?? ""
@@ -55,9 +56,11 @@ extension StoryWorldBook {
             if let types = triggers.generationTypes, !types.isEmpty,
                !types.contains(where: { $0.lowercased() == generationType.rawValue }) { return false }
             let filters = triggers.filterNames ?? [], tagFilters = triggers.filterTags ?? []
-            if filters.isEmpty && tagFilters.isEmpty { return true }
-            let found = !Set(filters).isDisjoint(with: names) || !Set(tagFilters).isDisjoint(with: tags)
-            return triggers.excludeFilter == true ? !found : found
+            if triggers.excludeFilter == true {
+                return names.isDisjoint(with: filters) && tags.isDisjoint(with: tagFilters)
+            }
+            return (filters.isEmpty || !names.isDisjoint(with: filters))
+                && (tagFilters.isEmpty || !tags.isDisjoint(with: tagFilters))
         }
 
         func sources(_ triggers: Triggers) -> [ScanFragment] {

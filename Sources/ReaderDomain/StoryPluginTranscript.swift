@@ -147,9 +147,9 @@ public struct StoryPluginTranscriptReview: Sendable {
             return fields
         }
 
-        func description() throws -> String {
+        func description(preserving previous: String? = nil) throws -> String {
             guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  StoryTurn.acceptsMessageText(text, replacing: previous),
                   date == nil || numericDate == nil else { throw StoryTurnError.invalidAction }
             var parts = [user ? "玩家 · " + name : "角色 · " + name, text]
             if let date { parts.append("发送时间\n" + date) }
@@ -263,7 +263,7 @@ public struct StoryPluginTranscriptReview: Sendable {
                     }
                 }
                 preview.append("修改末尾消息，原来的内容\n" + name + "\n" + previous)
-                preview.append("修改后\n" + (try line.description()))
+                preview.append("修改后\n" + (try line.description(preserving: previous)))
                 change = .revise(last, line, updated)
             }
         }

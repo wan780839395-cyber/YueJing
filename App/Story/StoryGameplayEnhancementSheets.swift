@@ -6073,7 +6073,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                           if (nextText !== null) {
                             initialChat[id].mes = nextText;
                             initialChat[id].message = nextText;
-                            window.__yjSyncChatDOM?.(initialChat);
+                            window.__yjSyncChatDOM?.(initialChat,id);
                             if (initialChat[id].turn_id) {
                               updates.push({
                                 turn_id: String(initialChat[id].turn_id),
@@ -7502,10 +7502,27 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 showSetting('function_calling',context.isToolCallingSupported?.(),true);
                 showSetting('custom_prompt_post_processing',window.__stOpenAIModule?.oai_settings?.custom_prompt_post_processing);
               }
-              window.__yjSyncChatDOM=rows=>{
+              const rowKey=(row,i)=>JSON.stringify([row.turn_id ?? i,!!row.is_user,!!row.is_hearing_projection,row.swipe_id ?? 0]);
+              function showText(record,value){
+                if(record.value===value)return;
+                record.text.textContent=value;
+                record.value=value;
+              }
+              window.__yjSyncChatDOM=(rows,edited)=>{
                 const chat=document.getElementById?.('chat');
                 if(!chat?.insertBefore || !document.createElement || !Array.isArray(rows))return;
                 mount(chat);
+                // The text setter already knows the changed floor. Update it
+                // before its event, retaining buttons and the listener's DOM.
+                const changed=Number.isInteger(edited)?rows[edited]:null;
+                if(changed && projected.size===rows.length && !changed.is_system && !changed.is_hidden && !changed.hidden){
+                  const record=projected.get(rowKey(changed,edited));
+                  const value=changed.mes ?? changed.message;
+                  if(record?.index===edited && record.el.parentElement===chat && typeof value==='string'){
+                    showText(record,value);
+                    return;
+                  }
+                }
                 syncSettings();
                 const api=window.SillyTavern?.getContext?.();
                 const keep=new Set();
@@ -7514,14 +7531,15 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                   const row=rows[i];
                   if(!row || row.is_system || row.is_hidden || row.hidden)continue;
                   const value=row.mes ?? row.message;
-                  if(typeof value!=='string' || !value.trim())continue;
+                  // Existing blank or attachment-only rows still own a mesid.
+                  if(typeof value!=='string')continue;
                   const user=!!row.is_user, who=String(row.name ?? '');
-                  const key=JSON.stringify([row.turn_id ?? i,user,!!row.is_hearing_projection,row.swipe_id ?? 0]);
+                  const key=rowKey(row,i);
                   if(keep.has(key))continue;
                   keep.add(key);
                   let record=projected.get(key);
                   if(!record){record=makeRow();projected.set(key,record);}
-                  const {el,image,number,name,text}=record;
+                  const {el,image,number,name}=record;
                   if(record.index!==i){
                     el.setAttribute('mesid',String(i));
                     el.setAttribute('is_user',String(user));
@@ -7539,10 +7557,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     const icon=api.getThumbnailUrl(user?'persona':'avatar',row.original_avatar);
                     if(icon && record.icon!==icon) {image.setAttribute('src',icon);record.icon=icon;}
                   }
-                  if(record.value!==value){
-                    text.textContent=value;
-                    record.value=value;
-                  }
+                  showText(record,value);
                   const target=previous?previous.nextElementSibling:chat.firstElementChild;
                   if(el!==target)chat.insertBefore(el,target || null);
                   previous=el;

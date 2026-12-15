@@ -263,6 +263,94 @@ struct StoryTavernBrowserTests {
     check(sent.length===4 && page.min_p===0.13 && page.openai_max_tokens===96,'one per call, no preset mutation');
     """#
 
+    // Address an image and a whitespace-only user line through the real host.
+    // Neither a stale page nor a guessed side may write the other reply.
+    @Test func webKitPersistsVariablesOnAttachmentAndBlankFloorsWithoutShiftingTheReply() async throws {
+        let defaults = UserDefaults.standard
+        let keys = [StoryCustomScheduledTaskStore.masterEnabledKey, StoryPluginBridgeSettings.allowExternalNetworkKey,
+                    "story.globalPresetID", "story.globalPresetDisabled"]
+        let prior = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer { for (key, value) in prior { defaults.set(value, forKey: key) } }
+        defaults.set(true, forKey: StoryCustomScheduledTaskStore.masterEnabledKey)
+        defaults.set(false, forKey: "story.globalPresetDisabled")
+        StoryPluginBridgeSettings.setAllowExternalNetwork(false)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = LibraryService(store: try LibraryStore(root: root))
+        let file = root.appendingPathComponent("floors.json")
+        try Data(#"""
+        {"name":"Floors","prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{"SPreset":{"FinalRequestProcessing":{"enabled":true,"script":"return request;"}}}}
+        """#.utf8).write(to: file)
+        let preset = try await service.importStoryPreset(from: file)
+        defaults.set(preset.summary.id, forKey: "story.globalPresetID")
+        let input = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"Lee","character_name":"Anne"}
+        {"name":"Anne","mes":"","extra":{"image":"lamp.png","token":"private-key"}}
+        {"name":"Anne","mes":"hidden-note","is_system":true}
+        {"name":"Lee","is_user":true,"mes":"   "}
+        {"name":"Anne","mes":"waiting","variables":[{"reply":1}]}
+        """#.utf8))
+        let room = try await service.store.importStoryChat(input, title: "Floors")
+        let before = try await service.store.storyTurns(sessionID: room.id)
+        try #require(before.count == 3)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let host = StoryPersistentWebHost(sessionID: room.id)
+        defer { host.teardown() }
+        host.attach(to: controller.view, interactive: true)
+        await host.prewarmIfNeeded(session: room, presetID: preset.summary.id, service: service)
+        let script = #"""
+        const ctx=SillyTavern.getContext(), rows=getChatMessages('0-last');
+        if(rows.length!==3 || rows[0].extra.image!=='lamp.png' || rows[0].message!=='' ||
+           rows[1].message!=='   ' || !rows[1].is_user || rows[2].message!=='waiting' ||
+           JSON.stringify(rows).includes('private-key') || JSON.stringify(rows).includes('hidden-note'))return 'projection';
+        let refused=false;
+        try {
+          setChatMessages([{message_id:0,data:{partial:true}},{message_id:2,message:'   ',data:{bad:1}}]);
+        } catch { refused=true; }
+        if(!refused || !await ctx.saveChat() || ctx.chat[2].mes!=='waiting' ||
+           ctx.chat[0].data.partial || ctx.chat[2].data.bad)return 'partial';
+        setChatMessages([{message_id:0,message:'',data:{lamp:true}},
+                         {message_id:1,message:'   ',data:{player:2}}]);
+        if(!await ctx.saveChat())return 'rejected';
+        return getChatMessages('0-last').map(m=>Object.keys(m.data).join()).join('|');
+        """#
+        let result = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+            host.webView.__callAsyncJavaScript(script, arguments: [:], inFrame: nil, in: .page) { value, error in
+                if let error { reply.resume(throwing: error) }
+                else { reply.resume(returning: value as? String ?? "") }
+            }
+        }
+        #expect(result == "lamp|player|reply")
+        func write(_ turn: StoryTurn, user: Bool) throws -> StoryHostMessageWrite {
+            try #require(StoryHostMessageWrite(["callId": "old", "turn_id": turn.id.uuidString, "is_user": user,
+                                               "previous": [String: Any](), "variables": ["late": 1]]))
+        }
+        let late = try write(before[0], user: false)
+        let receipt = try await late.save(expected: before[0], sessionID: room.id, service: service)
+        #expect(!receipt.saved && receipt.turn.messageVariables(isUser: false)["lamp"] as? Bool == true)
+        for (turn, user) in [(before[0], true), (before[1], false)] {
+            do {
+                _ = try await write(turn, user: user).save(expected: turn, sessionID: room.id, service: service)
+                Issue.record("An absent or private side accepted the write")
+            } catch StoryTurnError.staleCount {}
+        }
+        let reopened = try LibraryStore(root: root)
+        let saved = try await reopened.storyTurns(sessionID: room.id)
+        #expect(saved.map(\.id) == before.map(\.id))
+        try #require(saved.count == 3)
+        #expect(saved[0].messageVariables(isUser: false)["lamp"] as? Bool == true && saved[1] == before[1])
+        #expect(saved[2].messageVariables(isUser: true)["player"] as? Int == 2)
+        #expect(saved[2].messageVariablesJSON(isUser: false) == before[2].messageVariablesJSON(isUser: false))
+    }
+
     // A real resident page, its message handler and the same SQLite store as
     // the theater. No imported helper or model endpoint participates.
     @Test func webKitSwitchesPromptPacksThroughBothAliasesAndReloadsTheActualRequest() async throws {

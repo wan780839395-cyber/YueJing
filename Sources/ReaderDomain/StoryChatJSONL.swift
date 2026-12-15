@@ -49,6 +49,7 @@ public struct StoryChatImport: Sendable {
 
 public enum StoryChatJSONL {
     typealias Object = [String: Any]
+    static let swipeFields = ["extra", "send_date", "gen_started", "gen_finished"]
 
     static func bytes(_ row: Object) throws -> Data {
         try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -244,6 +245,7 @@ enum StoryChatRows {
                 try db.execute(sql: "INSERT INTO storyTurnFrames(sessionID,sequence,selected) VALUES(?,?,?)",
                                arguments: [id.uuidString, sequence, selected])
             }
+            let baseReply = reply?.carriesSwipeList == true ? try StoryChatJSONL.object(reply?.bytes) : [:]
             for (ordinal, text) in variants.enumerated() {
                 var envelope = StoryMessageEnvelope(kind: kind, player: user ? first.name : nil,
                     speaker: reply?.name, speakerID: speaker, originalUser: user ? first.bytes : nil,
@@ -272,13 +274,13 @@ enum StoryChatRows {
                 }
                 if let reply, reply.carriesSwipeList {
                     envelope.swipeIndex = ordinal
-                    var object = try StoryChatJSONL.object(reply.bytes)
+                    var object = baseReply
                     object["swipe_id"] = ordinal
                     object["mes"] = text
                     if ordinal != selected {
                         // The active row's image, reasoning and generation details
                         // do not belong to another swipe with missing metadata.
-                        for key in ["extra", "send_date", "gen_started", "gen_finished"] { object.removeValue(forKey: key) }
+                        for key in StoryChatJSONL.swipeFields { object.removeValue(forKey: key) }
                     }
                     if reply.info.indices.contains(ordinal) {
                         envelope.originalSwipe = reply.info[ordinal]
@@ -287,7 +289,7 @@ enum StoryChatRows {
                             // A later edit may only update mes/extra on the active line.
                             // Keep that state when this line becomes a background swipe,
                             // without discarding fields known only to the original swipe.
-                            for key in ["extra", "send_date", "gen_started", "gen_finished"] {
+                            for key in StoryChatJSONL.swipeFields {
                                 if ordinal == selected, let latest = object[key] {
                                     if key == "extra", let newer = latest as? Object, let older = details[key] as? Object {
                                         details[key] = older.merging(newer) { _, current in current }
@@ -298,6 +300,9 @@ enum StoryChatRows {
                                 if let value = details[key] { object[key] = value }
                             }
                             if ordinal == selected { envelope.originalSwipe = try StoryChatJSONL.bytes(details) }
+                        } else if ordinal != selected, let saved = reply.contexts[ordinal]?.swipeFields {
+                            let fields = try StoryChatJSONL.object(saved)
+                            for key in StoryChatJSONL.swipeFields { object[key] = fields[key] }
                         }
                     }
                     if ordinal == 0, reply.info.count > variants.count {
@@ -417,7 +422,9 @@ enum StoryChatRows {
             if let model = turn.modelName { extra["model"] = model }
             reply["extra"] = extra
             let choices = try StoryReplyRows.alternatives(turn.sequence, sessionID: id, in: db)
-            let hasSwipes = !choices.isEmpty || info?.originalSwipe != nil || reply["swipe_id"] != nil
+            // A lone swipe_id is not a candidate list. Leave its opaque fields
+            // in the original row until there really are multiple replies.
+            let hasSwipes = !choices.isEmpty || info?.originalSwipe != nil || info?.swipeIndex != nil
             let selected = hasSwipes ? try StoryReplyRows.selected(turn.sequence, sessionID: id, in: db) : 0
             var all = choices.map { ($0.0, $0.1.turn) }
             all.append((selected, turn))
@@ -436,16 +443,28 @@ enum StoryChatRows {
             if hasSwipes {
                 reply["swipe_id"] = all.firstIndex { $0.0 == selected } ?? 0
                 reply["swipes"] = all.map { $0.1.narration }
-                var metadata = try all.map { _, item -> Any in
+                var separateFields: [Int: Object] = [:]
+                var metadata = try all.enumerated().map { index, candidate -> Any in
+                    let (slot, item) = candidate
+                    let itemRow = try StoryChatJSONL.object(item.envelope?.originalReply)
                     var original: Object = [:]
                     if let bytes = item.envelope?.originalSwipe {
                         let raw = try JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed])
-                        guard let fields = raw as? Object else { return raw }
+                        guard let fields = raw as? Object else {
+                            // An opaque slot cannot carry a dictionary as well. Keep
+                            // the author's value and bind the inactive row's own
+                            // fields to the same verified swipe as its action.
+                            if slot != selected {
+                                let fields = itemRow.filter { StoryChatJSONL.swipeFields.contains($0.key) }
+                                if !fields.isEmpty { separateFields[index] = fields }
+                            }
+                            return raw
+                        }
                         original = fields
                     }
-                    let itemRow = try StoryChatJSONL.object(item.envelope?.originalReply)
-                    if original["send_date"] == nil { original["send_date"] = itemRow["send_date"] ?? date.string(from: item.envelope?.timestamp ?? session.createdAt) }
-                    if original["extra"] == nil { original["extra"] = itemRow["extra"] ?? Object() }
+                    for key in StoryChatJSONL.swipeFields where original[key] == nil { original[key] = itemRow[key] }
+                    if original["send_date"] == nil { original["send_date"] = date.string(from: item.envelope?.timestamp ?? session.createdAt) }
+                    if original["extra"] == nil { original["extra"] = Object() }
                     if let model = item.modelName, var extra = original["extra"] as? Object {
                         extra["model"] = model
                         original["extra"] = extra
@@ -456,7 +475,7 @@ enum StoryChatRows {
                     metadata.append(try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]))
                 }
                 reply["swipe_info"] = metadata
-                let contexts = try StoryChatSwipeContext.encode(all, selected: selected, session: session)
+                let contexts = try StoryChatSwipeContext.encode(all, selected: selected, session: session, separateFields: separateFields)
                 if !contexts.isEmpty, reply[StoryChatSwipeContext.key] == nil {
                     reply[StoryChatSwipeContext.key] = contexts
                 }

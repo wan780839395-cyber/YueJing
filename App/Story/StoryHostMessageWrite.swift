@@ -30,7 +30,7 @@ struct StoryHostMessageWrite: Sendable {
     private func valid(_ turn: StoryTurn) -> Bool {
         let text = isUser ? turn.userText : turn.assistantText
         return turn.id == turnID && turn.sequence > 0 && !turn.isSystem && !turn.isHearingProjection
-            && text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            && text != nil
     }
 
     /// Called inside the surface's text-edit queue. Read the current expected

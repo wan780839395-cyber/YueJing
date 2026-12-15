@@ -52,7 +52,8 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
     /// The session greeting occupies the same zero-based position in the
     /// browser, JSONL and the prompt. Never persist this synthetic turn.
     public static func includingOpening(_ turns: [StoryTurn], session: StorySession) -> [StoryTurn] {
-        guard turns.first?.sequence != 0, let opening = session.displayOpening, hasText(opening) else { return turns }
+        guard turns.first?.sequence != 0, let opening = session.displayOpening,
+              opening.contains(where: { !$0.isWhitespace }) else { return turns }
         let envelope = StoryMessageEnvelope(kind: .assistant, speaker: session.openingSpeakerName,
                                             speakerID: session.profile?.cast?.openingSpeakerID, timestamp: session.createdAt)
         let greeting = StoryTurn(id: session.id, sequence: 0, action: "", narration: opening, envelope: envelope)
@@ -60,16 +61,22 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
     }
 
     public static func lastMessageID(in turns: [StoryTurn]) -> Int {
-        turns.reduce(-1) { $0 + visibleCount($1) }
+        messageCount(in: turns) - 1
+    }
+
+    // A missing side is nil. A present side can have only an attachment, or
+    // blank text and swipe metadata. It still owns a slot in chat and macros.
+    static func messageCount(in turns: some Sequence<StoryTurn>) -> Int {
+        turns.reduce(0) { $0 + visibleCount($1) }
     }
 
     public static func messageID(for id: UUID, in turns: [StoryTurn], isUser: Bool) -> Int? {
         var next = 0
         for turn in turns where !turn.isSystem {
             if turn.id == id {
-                if isUser { return hasText(turn.userText) ? next : nil }
-                guard hasText(turn.assistantText) else { return nil }
-                return hasText(turn.userText) ? next + 1 : next
+                if isUser { return turn.userText != nil ? next : nil }
+                guard turn.assistantText != nil else { return nil }
+                return turn.userText != nil ? next + 1 : next
             }
             next += visibleCount(turn)
         }
@@ -90,7 +97,7 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
         for turn in turns where !turn.isSystem {
             if next > selected.upperBound { break }
             func append(_ text: String?, name: String, user: Bool) {
-                guard let text, hasText(text) else { return }
+                guard let text else { return }
                 defer { next += 1 }
                 guard selected.contains(next) else { return }
                 let readOnly = turn.isHearingProjection
@@ -172,10 +179,6 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
 
     private static func visibleCount(_ turn: StoryTurn) -> Int {
         guard !turn.isSystem else { return 0 }
-        return (hasText(turn.userText) ? 1 : 0) + (hasText(turn.assistantText) ? 1 : 0)
-    }
-
-    private static func hasText(_ value: String?) -> Bool {
-        value?.contains(where: { !$0.isWhitespace }) == true
+        return (turn.userText == nil ? 0 : 1) + (turn.assistantText == nil ? 0 : 1)
     }
 }

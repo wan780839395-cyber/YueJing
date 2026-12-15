@@ -66,7 +66,9 @@ final class StoryWorldKeywordMatcher {
         guard entry.selective else { return match }
         var total = 0, hits = 0
         for (index, key) in entry.secondaryKeywords.enumerated() {
-            if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            // ST counts an empty slot as a non-match, including for AND ALL.
+            // Handwritten and legacy native books ignore empty keywords.
+            if entry.triggers.messageDepth != true && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             total += 1
             guard let range = matchRange(key, in: text, using: entry.triggers) else { continue }
             hits += 1

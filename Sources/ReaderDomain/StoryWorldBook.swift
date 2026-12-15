@@ -137,6 +137,12 @@ public struct StoryWorldBook: Sendable {
 public typealias StoryWorldBookEntry = StoryWorldBook.Entry
 
 public extension StoryWorldBookEntry {
+    // A missing list and a list containing a non-matching slot differ in ST.
+    // Keep offsets for evidence, AND ALL, and explicit character/type filters.
+    internal static func tavernTerms(_ raw: Any?) -> [String]? {
+        (raw as? [Any])?.map { $0 as? String ?? "" }
+    }
+
     private static func token(_ raw: Any?) -> String? {
         if let number = raw as? Int { return String(number) }
         return (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -160,9 +166,10 @@ public extension StoryWorldBookEntry {
         let book = root?["entries"] == nil ? embedded : root
         let group = groupName ?? book?["name"] as? String
         let rows: [[String: Any]]
-        if let array = book?["entries"] as? [[String: Any]] {
-            rows = array
-        } else if let dictionary = book?["entries"] as? [String: [String: Any]] {
+        if let array = book?["entries"] as? [Any] {
+            rows = array.compactMap { $0 as? [String: Any] }
+        } else if let values = book?["entries"] as? [String: Any] {
+            let dictionary = values.compactMapValues { $0 as? [String: Any] }
             // JSON objects have no declaration order. Use a stable tie-break for equal priorities.
             let indexed = dictionary.values.allSatisfy { $0["displayIndex"] is Int }
             rows = dictionary.sorted {
@@ -180,8 +187,8 @@ public extension StoryWorldBookEntry {
         return rows.compactMap { row -> StoryWorldBookEntry? in
             guard let content = row["content"] as? String,
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let keys = row["key"] as? [String] ?? row["keys"] as? [String] ?? []
-            let secondary = row["keysecondary"] as? [String] ?? row["secondary_keys"] as? [String] ?? []
+            let keys = tavernTerms(row["key"]) ?? tavernTerms(row["keys"]) ?? []
+            let secondary = tavernTerms(row["keysecondary"]) ?? tavernTerms(row["secondary_keys"]) ?? []
             let ext = row["extensions"] as? [String: Any]
             let local = ext?[StoryWorldBookJSON.extensionKey] as? [String: Any]
             func value(_ camel: String, _ snake: String) -> Any? {
@@ -224,7 +231,7 @@ public extension StoryWorldBookEntry {
             triggers.useGroupScoring = value("useGroupScoring", "use_group_scoring") as? Bool ?? false
             triggers.ignoreBudget = value("ignoreBudget", "ignore_budget") as? Bool
             triggers.bookTokenBudget = local?["tokenBudget"] as? Int ?? book?["token_budget"] as? Int ?? book?["tokenBudget"] as? Int
-            triggers.generationTypes = value("triggers", "generation_types") as? [String]
+            triggers.generationTypes = tavernTerms(value("triggers", "generation_types"))
             triggers.label = row["comment"] as? String ?? row["name"] as? String
             triggers.sourceBook = book?["name"] as? String ?? groupName
             let sourceID = row["uid"] ?? row["id"]
@@ -253,8 +260,8 @@ public extension StoryWorldBookEntry {
                 triggers.sourceCard = cardData?["name"] as? String ?? root?["name"] as? String
             }
             let characterFilter = value("characterFilter", "character_filter") as? [String: Any]
-            triggers.filterNames = characterFilter?["names"] as? [String]
-            triggers.filterTags = characterFilter?["tags"] as? [String]
+            triggers.filterNames = tavernTerms(characterFilter?["names"])
+            triggers.filterTags = tavernTerms(characterFilter?["tags"])
             triggers.excludeFilter = characterFilter?["isExclude"] as? Bool ?? characterFilter?["is_exclude"] as? Bool
             triggers.matchPersona = value("matchPersonaDescription", "match_persona_description") as? Bool
             triggers.matchDescription = value("matchCharacterDescription", "match_character_description") as? Bool

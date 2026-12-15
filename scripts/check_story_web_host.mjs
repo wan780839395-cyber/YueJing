@@ -598,6 +598,18 @@ for(const manual of [false,true]){
   const snapshot=rows=>rows.map(m=>({...m,data:structuredClone(messageState.get(sideKey(m))||{})}));
   page.__yjReplaceChat(snapshot([greeting,player,speaker]));
   const activeContext=page.SillyTavern.getContext(),swipe=activeContext.chat[2];
+  const beforeEmptyEdit=messages.length;
+  for(const blank of ['', '   ', '\n\u0085\u200B']) {
+    assert.throws(()=>page.setChatMessages([
+      {message_id:1,message:'other draft',data:{partial:1}},
+      {message_id:-1,message:blank,data:{partial:2}}
+    ]),/empty/);
+  }
+  verify(activeContext.chat[1].mes==='question'&&swipe.mes==='answer'&&
+    activeContext.chat[1].data.side==='player'&&swipe.data.side==='speaker'&&
+    messages.slice(beforeEmptyEdit).some(m=>m.kind==='messageText')&&
+    !messages.slice(beforeEmptyEdit).some(m=>m.type==='setChatMessages'||m.type==='replaceMessageVariables'),
+    'a refused text edit leaves both the page and the entire batch of native writes untouched');
   const openai=await page.__yjImportHost('/scripts/openai.js');
   const presetManager=activeContext.getPresetManager();
   const editedPrompts=()=>messages.filter(m=>m.type==='extensionPromptEdit');
@@ -685,7 +697,15 @@ for(const manual of [false,true]){
   messageState.set(sideKey(player),{other:true});
   verify(page.getChatMessages(1)[0].message==='updated'&&page.getVariables(varsAt(1)).other&&
     !page.getVariables(varsAt(2)).other,'cross-panel update targets a single message side');
-  page.setChatMessage({message:'rewrite',data:{after:true}},1);
+  const syncBeforeEdit=page.__yjSyncChatDOM, projectedEdits=[];
+  page.__yjSyncChatDOM=(rows,index)=>{
+    projectedEdits.push([index,rows[index]?.mes]);
+    return syncBeforeEdit?.(rows,index);
+  };
+  try { page.setChatMessage({message:'rewrite',data:{after:true}},1); }
+  finally { page.__yjSyncChatDOM=syncBeforeEdit; }
+  verify(projectedEdits.length===1&&projectedEdits[0][0]===1&&projectedEdits[0][1]==='rewrite',
+    'both text setters project the edited floor once with the new value before returning');
   await drain();
   verify(messageState.get(sideKey(player)).after===true&&messages.some(m=>m.type==='setChatMessages'&&
     m.updates[0]?.turn_id===pair&&m.updates[0].is_user&&m.updates[0].message==='rewrite'),
@@ -2313,10 +2333,22 @@ async function verifyHostSaveScopes(manual) {
     const incoming={turn_id:'proposal',sequence:2,is_user:true,name:'User',role:'user',mes:'input',message:'input',data:{start:1}};
     const {page:p,stage:s,messages:log}=await bootProjection(rewinding,incoming,processor);
     const context=p.getContext(), order=[], newest=()=>p.getChatMessages(-1)[0].message;
-    let emptyRefused=false;
+    let emptyRefused=false,partialBatchRejected=false;
     verify(newest()===(rewinding?'input':'previous')&&context.chatMetadata.catgod_oracle.value==='earlier',
       'fresh projection presents the existing user on reroll only, with frame-specific metadata');
     function edit(){
+      const first=log.length;
+      const original=newest();
+      let refused=0;
+      for(const blank of ['  ','\u0085']){
+        try {
+          p.setChatMessages([{message_id:-1,data:{partial:true}},{message_id:-1,message:blank}]);
+        } catch (error) {
+          if(/empty/.test(error.message))refused++;
+        }
+      }
+      partialBatchRejected=refused===2&&newest()===original&&!context.chat.at(-1).data.partial&&
+        !log.slice(first).some(m=>m.type==='replaceMessageVariables'||m.type==='setChatMessages');
       try {p.setChatMessage('  ',-1);}catch {emptyRefused=true;}
       p.setChatMessage({message:'staged',data:{before:'yes'}},-1);
       context.chatMetadata.note_prompt='updated';
@@ -2340,6 +2372,7 @@ async function verifyHostSaveScopes(manual) {
     const pre={phase:'pre_generation',generationType:rewinding?'regenerate':'normal',chatJSON:JSON.stringify(s.chat),
       pendingUserJSON:JSON.stringify([s.pending]),sendsUserEvent:!rewinding,variables:s.variables,globalVariables:s.global,metadata:s.metadata};
     await p.__stDispatchHostPhase(JSON.stringify(pre),'pre');
+    verify(partialBatchRejected,'refusing an empty pending action does not stage a partial variable write');
     const opening=rewinding?'start:input,commands:staged':'start:previous,commands:previous,sent:1:input,rendered:1:staged';
     verify(order.join()===opening && s.pending.mes==='staged' && s.pending.data.before==='yes' &&
       JSON.parse(s.metadata.json).note_prompt==='updated' && context.chat.length===2 &&
@@ -2359,6 +2392,12 @@ async function verifyHostSaveScopes(manual) {
       !log.some(m=>m.type==='inlineEvent'&&m.event==='world_info_activated'||JSON.stringify(m).includes('world payload')),
       'only the real hit list is awaited and the payload is absent from inline events and diagnostics');
     assert.throws(()=>p.setChatMessage('late',-1),/read-only/);
+    const beforeLockedBatch=log.length;
+    assert.throws(()=>p.setChatMessages([
+      {message_id:-1,data:{partial:true}},{message_id:-1,message:'late'}
+    ]),/read-only/);
+    verify(!context.chat.at(-1).data.partial&&!log.slice(beforeLockedBatch).some(m=>m.type==='replaceMessageVariables'),
+      'a frozen action cannot leave the first half of a batch in the generation workspace');
     assert.throws(()=>{context.chat.at(-1).mes='late';},/read-only/);
     verify(s.pending.mes==='staged'&&newest()==='staged'&&log.filter(m=>m.type==='setChatMessages').length===1&&
       log.some(m=>m.kind==='pendingText'),'post-scan text edits fail before touching native or the live chat');
@@ -2825,6 +2864,24 @@ for(const group of [false,true]) {
     revision='committed-'+(++counter);
     answer(m,receipt(true));
   }
+  // Only a real, existing row can retain blank text when reviewing an extra edit.
+  records=[{turn_id:'picture',sequence:1,name:'Test',role:'assistant',is_user:false,is_system:false,
+    mes:'',message:'',extra:{image:'cover.png'},data:{},swipe_id:0}];
+  page.__yjReplaceChat(structuredClone(records));
+  chat[0].extra.roll=4;
+  const updateImage=ctx.saveChat();
+  const payload=JSON.parse(outstanding.body);
+  verify(payload.turn==='picture'&&payload.kind==='revise'&&payload.previous===''&&
+    payload.lines[0].text===''&&JSON.parse(payload.lines[0].extra).roll===4,
+    'an existing attachment can reach review without manufacturing a text placeholder');
+  resolve(false);
+  await assert.rejects(updateImage,/denied/);
+  verify(chat.length===1&&chat[0].extra.image==='cover.png'&&!('roll' in chat[0].extra),
+    'declining an attachment edit keeps the original floor');
+  await assert.rejects(page.createChatMessages([{name:'Test',role:'assistant',message:'  '}]),/text message/);
+  verify(!outstanding&&chat.length===1,'a new blank line was not dispatched');
+  records=[];
+  page.__yjReplaceChat([]);
   const inserted={name:'Notice',is_user:false,is_system:false,mes:'new item',swipe_id:0,
     swipes:['new item'],extra:{item:{key:'reference'}}};
   chat.push(inserted);
@@ -2848,9 +2905,11 @@ for(const group of [false,true]) {
   const wrong=await post(route,group?{id:'not-local'}:{...target,avatar_url:'other.png'});
   verify(wrong.status===403 && reads===1,'cross-branch and wrong-avatar reads never dispatch');
   ctx.chatMetadata.proposal='declined';
+  inserted.swipe_info=['opaque'];
   const declined=st.saveChat();resolve(false);
   await assert.rejects(declined,/denied/);
-  verify(!ctx.chatMetadata.proposal && inserted.mes==='new item' && inserted.extra.item.key==='reference' &&
+  verify(chat.length===1 && chat[0]===inserted && inserted.swipe_info[0]==='opaque' &&
+    !ctx.chatMetadata.proposal && inserted.mes==='new item' && inserted.extra.item.key==='reference' &&
     !st.isChatSaving,'cancellation rolls back proposed metadata and namespaced message fields');
   inserted.mes='published revision';inserted.extra.item.key='published';
   const revisionSave=st.saveChatConditional();
@@ -2858,7 +2917,8 @@ for(const group of [false,true]) {
     'revision uses stored identity rather than mutable array index');
   resolve();
   verify(await revisionSave && records[0].mes==='published revision' && inserted.swipes[0]===inserted.mes &&
-    inserted.message===inserted.mes && inserted.extra.item.key==='published','direct revision acknowledged with current swipe');
+    inserted.swipe_info[0]==='opaque' && inserted.message===inserted.mes && inserted.extra.item.key==='published',
+    'direct revision acknowledged with current swipe and a preserved author slot');
   const removed=[];
   ctx.eventSource.on(ctx.event_types.MESSAGE_DELETED,id=>removed.push(id));
   await st.deleteLastMessage();

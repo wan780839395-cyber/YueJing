@@ -31,7 +31,7 @@ public enum StoryCharacterCardExportError: LocalizedError, Equatable, Sendable {
         switch self {
         case .invalidName: return "请先填写角色名。"
         case .sourceUnavailable: return "无法读取或校验原卡。可以关闭「保留原卡扩展」，仅用当前人物资料导出。"
-        case .incompatibleRules: return "本局正则和原卡无法逐条对应。请关闭「保留原卡扩展」，改用本局规则导出。"
+        case .incompatibleRules: return "本局正则和原卡无法逐条对应，未生成文件。原卡和本局都已保留。若只需要本局资料和规则，可以关闭「保留原卡扩展」再导出。"
         case .invalidOutput: return "导出内容无法重新读成相同的角色资料，未生成文件。"
         }
     }
@@ -132,7 +132,12 @@ struct StoryCardJSONWriter {
 
         var outer = root["extensions"] as? Object ?? [:]
         var inner = body["extensions"] as? Object ?? [:]
-        if base != nil {
+        if let base {
+            // An older import could skip an entire mixed binding. A later
+            // regular rule can have the same ID, name and body as its first row.
+            if let bound = fields.boundRegexCount, bound != base.boundRegexCount {
+                throw StoryCharacterCardExportError.incompatibleRules
+            }
             try updateSwitches(fields.regexRules, legacy: fields.boundRegexCount == nil, outer: &outer, inner: &inner)
             if root["extensions"] is Object { root["extensions"] = outer }
             // ST reads data.extensions. Older cards also put some fields only at the root.
@@ -174,9 +179,9 @@ struct StoryCardJSONWriter {
     /// Duplicate names and script IDs are possible, so a lookup by either could toggle the wrong rule.
     private func updateSwitches(_ rules: [StoryRegexRule], legacy: Bool, outer: inout Object, inner: inout Object) throws {
         var next = 0
-        func patched(_ rows: [Object]) throws -> [Object] {
+        func patched(_ rows: [Any]) throws -> [Any] {
             try rows.map { row in
-                guard let parsed = StoryTavernCardParser.regexRule(row) else { return row }
+                guard var copy = row as? Object, let parsed = StoryTavernCardParser.regexRule(copy) else { return row }
                 guard rules.indices.contains(next) else { throw StoryCharacterCardExportError.incompatibleRules }
                 let edited = rules[next]
                 next += 1
@@ -184,7 +189,6 @@ struct StoryCardJSONWriter {
                     throw StoryCharacterCardExportError.incompatibleRules
                 }
                 guard parsed.enabled != edited.enabled else { return row }
-                var copy = row
                 copy["disabled"] = !edited.enabled
                 return copy
             }
@@ -193,10 +197,10 @@ struct StoryCardJSONWriter {
             let atRoot = inner[key] == nil || inner[key] is NSNull
             let value = atRoot ? outer[key] : inner[key]
             let updated: Any
-            if key == "regex_scripts", let rows = value as? [Object] {
+            if key == "regex_scripts", let rows = value as? [Any] {
                 updated = try patched(rows)
             } else if key == "SPreset", var settings = value as? Object,
-                      var binding = settings["RegexBinding"] as? Object, let rows = binding["regexes"] as? [Object] {
+                      var binding = settings["RegexBinding"] as? Object, let rows = binding["regexes"] as? [Any] {
                 binding["regexes"] = try patched(rows)
                 settings["RegexBinding"] = binding
                 updated = settings

@@ -131,6 +131,137 @@ struct StoryCharacterCardExportTests {
         #expect(try StoryTavernCardParser.parse(data: portable.data).regexRules == fields.regexRules)
     }
 
+    // Editing a switch must not discard its neighbours or reactivate rules missing from an old session.
+    @Test func mixedCardRowsKeepSwitchesAndExtensionSlotsAcrossReimport() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let archive = StoryCharacterCardArchive(root: f.root.appendingPathComponent("cards"))
+        let raw = Data(#"""
+        {"extensions":{"regex_scripts":[null,{"id":"a","findRegex":"a","replaceString":"b","vendor":5},
+          "separator",{"id":"a","findRegex":"a","replaceString":"c","disabled":true}]},
+         "data":{"name":"渡口","first_mes":" ","alternate_greetings":["","{{char}}等候{{user}}。"],
+          "extensions":{"SPreset":{"RegexBinding":{"regexes":[false,{"findRegex":""},
+            {"id":"a","findRegex":"e","replaceString":"f","disabled":true,"placement":[2],"other":[1,2]}]}}}}}
+        """#.utf8)
+        let imported = try await archive.importCard(raw)
+        let id = try #require(imported.sourceID)
+        var fields = imported.fields
+        #expect(imported.sessionOpening == "{{char}}等候{{user}}。")
+        #expect(fields.greetings(group: false).map(\.id) == ["alt-1"])
+        try #require(fields.regexRules.map(\.enabled) == [true, false, false])
+        #expect(fields.boundRegexCount == 1)
+        fields.setRegexEnabled(false, at: 0)
+        fields.setRegexEnabled(true, at: 2)
+        let file = try await archive.exportEditedCard(fields)
+        let copy = try await archive.importCard(file.data)
+        #expect(copy.regexRules == fields.regexRules && copy.fields.boundRegexCount == 1)
+        #expect(copy.regexRules.map(\.enabled) == [false, false, true])
+        let root = try object(file.data)
+        let body = try #require(root["data"] as? Object)
+        let ext = try #require(body["extensions"] as? Object)
+        let regular = try #require(ext["regex_scripts"] as? [Any])
+        try #require(regular.count == 4)
+        #expect(regular[0] is NSNull && regular[2] as? String == "separator")
+        #expect((regular[1] as? Object)?["vendor"] as? Int == 5)
+        let preset = try #require(ext["SPreset"] as? Object)
+        let binding = try #require(preset["RegexBinding"] as? Object)
+        let bound = try #require(binding["regexes"] as? [Any])
+        try #require(bound.count == 3)
+        #expect(bound[0] as? Bool == false && (bound[1] as? Object)?["findRegex"] as? String == "")
+        #expect((bound[2] as? Object)?["other"] as? [Int] == [1, 2])
+
+        var previous = imported.fields
+        previous.regexRules = []
+        previous.boundRegexCount = 0
+        await #expect(throws: StoryCharacterCardExportError.incompatibleRules) {
+            try await archive.exportEditedCard(previous)
+        }
+        let local = try await archive.exportEditedCard(previous, preservingOriginal: false)
+        #expect(try StoryTavernCardParser.parse(data: local.data).regexRules.isEmpty)
+        #expect(try await archive.original(id: id) == raw)
+    }
+
+    // The usable placement numbers control execution. Invalid elements are
+    // still part of the original file, never an implicit user-input grant.
+    @Test func partialPlacementListsStayScopedWhileTheirOriginalSlotsRoundTrip() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let archive = StoryCharacterCardArchive(root: f.root.appendingPathComponent("cards"))
+        let raw = Data(#"""
+        {"name":"青","extensions":{"regex_scripts":[
+          {"id":"one","findRegex":"/R/g","replaceString":"1","placement":[null,2],"markdownOnly":true},
+          {"id":"two","findRegex":"/S/g","replaceString":"2","placement":[null,true,"2"],"markdownOnly":true}]}}
+        """#.utf8)
+        let original = try await archive.importCard(raw)
+        let output = try await archive.exportEditedCard(original.fields)
+        let rules = try StoryTavernCardParser.parse(data: output.data).regexRules
+        #expect(rules == original.regexRules)
+        #expect(rules.first?.placement == [2] && rules.last?.explicitEmptyPlacement == true)
+        let pipeline = StoryRegexPipeline().addingPresetRules(rules, origin: .card)
+        #expect(pipeline.apply(.display, to: "RS", placement: .action) == "RS")
+        #expect(pipeline.apply(.display, to: "RS", placement: .narration) == "1S")
+        let root = try StoryChatJSONL.object(output.data)
+        let data = try #require(root["data"] as? [String: Any])
+        let ext = try #require(data["extensions"] as? [String: Any])
+        let rows = try #require(ext["regex_scripts"] as? [[String: Any]])
+        let placements = try #require(rows.last?["placement"] as? [Any])
+        try #require(placements.count == 3)
+        #expect(placements[0] is NSNull && placements[1] as? Bool == true && placements[2] as? String == "2")
+    }
+
+    @Test func oldRegularRuleCannotTakeTheSwitchOfAnIdenticalRecoveredBinding() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let archive = StoryCharacterCardArchive(root: f.root.appendingPathComponent("cards"))
+        let raw = Data(#"""
+        {"name":"旧卡","extensions":{"regex_scripts":[
+          {"id":"same","scriptName":"A","findRegex":"x","replaceString":"y","disabled":true}],
+          "SPreset":{"RegexBinding":{"regexes":[null,
+            {"id":"same","scriptName":"A","findRegex":"x","replaceString":"y","disabled":true}]}}}}
+        """#.utf8)
+        let original = try await archive.importCard(raw)
+        let id = try #require(original.sourceID)
+        var saved = original.fields
+        let regular = try #require(saved.regexRules.first)
+        // Before the parser upgrade, only the regular list reached the session.
+        saved.boundRegexCount = 0
+        saved.regexRules = [regular]
+        await #expect(throws: StoryCharacterCardExportError.incompatibleRules) {
+            try await archive.exportEditedCard(saved)
+        }
+        saved.regexRules.append(regular)
+        saved.setRegexEnabled(true, at: 1)
+        let reopened = try JSONDecoder().decode(StoryCardFields.self, from: JSONEncoder().encode(saved))
+        await #expect(throws: StoryCharacterCardExportError.incompatibleRules) {
+            try await archive.exportEditedCard(reopened)
+        }
+        let local = try await archive.exportEditedCard(reopened, preservingOriginal: false)
+        let portable = try StoryTavernCardParser.parse(data: local.data)
+        #expect(portable.fields.boundRegexCount == 0 && portable.regexRules.map(\.enabled) == [false, true])
+        #expect(try await archive.original(id: id) == raw)
+
+        // The inverse old snapshot has only the bound row. Neither a known
+        // split nor an archive predating that count can identify both switches.
+        let inverse = Data(#"""
+        {"name":"旧卡","extensions":{"regex_scripts":["gap",
+          {"id":"same","scriptName":"A","findRegex":"x","replaceString":"y","disabled":true}],
+          "SPreset":{"RegexBinding":{"regexes":[
+            {"id":"same","scriptName":"A","findRegex":"x","replaceString":"y","disabled":true}]}}}}
+        """#.utf8)
+        let other = try await archive.importCard(inverse)
+        let otherID = try #require(other.sourceID)
+        var boundOnly = other.fields
+        boundOnly.regexRules = [try #require(other.regexRules.last)]
+        boundOnly.setRegexEnabled(true, at: 0)
+        for count in [1, nil] as [Int?] {
+            boundOnly.boundRegexCount = count
+            await #expect(throws: StoryCharacterCardExportError.incompatibleRules) {
+                try await archive.exportEditedCard(boundOnly)
+            }
+        }
+        #expect(try await archive.original(id: otherID) == inverse)
+    }
+
     @Test func helperExportRequiresOptInAndStripsRecognizedCredentials() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }

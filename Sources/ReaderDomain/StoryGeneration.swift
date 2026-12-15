@@ -480,22 +480,17 @@ enum StoryGenerationBuilder {
             return "\(seconds / 86400)d"
         }()
         let openingCount = (session.displayOpening ?? "").isEmpty ? 0 : 1
-        func messageCount(_ collection: ArraySlice<StoryTurn>) -> Int {
-            var count = 0
-            for turn in collection where !turn.isSystem {
-                if turn.userText != nil { count += 1 }
-                if turn.assistantText != nil { count += 1 }
-            }
-            return count
-        }
         let lastVisible = visible.last
         let lastUser = action.isEmpty ? turns.last(where: { !$0.isSystem && $0.userText != nil })?.userText ?? "" : action
         let lastReply = turns.last(where: { !$0.isSystem && $0.assistantText != nil })?.assistantText ?? session.displayOpening ?? session.opening
-        let messageTotal = openingCount + messageCount(turns[...]) + (action.isEmpty ? 0 : 1)
+        let messageTotal = openingCount + StoryTavernChatProjection.messageCount(in: visible) + (action.isEmpty ? 0 : 1)
         // This macro reads chat metadata from the previous completed request.
         // Re-running macros after trimming would replay random draws and writes.
-        let priorContextStart = turns.contains(where: \.isHearingProjection) ? nil : visible.reversed().lazy.compactMap { $0.envelope?.lastInContextMessageID }.first
-        let initialStart = openingCount > 0 ? 0 : messageCount(visible[..<recent.startIndex])
+        // JSONL stores the chat header's already-projected index on the final
+        // physical turn, which may be a hidden note. Never use it across a hearing change.
+        let priorContextStart = turns.contains(where: \.isHearingProjection) ? nil
+            : turns.reversed().lazy.compactMap { $0.envelope?.lastInContextMessageID }.first
+        let initialStart = openingCount > 0 ? 0 : StoryTavernChatProjection.messageCount(in: visible[..<recent.startIndex])
         // The next index is provisional only for an actual Tavern swipe.
         // Other contexts keep their own selected position.
         var swipe = tavern.replySelection
@@ -930,7 +925,7 @@ enum StoryGenerationBuilder {
             if openingCount == 0 {
                 let removed = Set(trimmed)
                 let first = recent.firstIndex { !removed.contains($0.sequence) } ?? recent.endIndex
-                report.firstIncludedMessageID = messageCount(visible[..<first])
+                report.firstIncludedMessageID = StoryTavernChatProjection.messageCount(in: visible[..<first])
             }
             if requiresFit && report.exceedsEstimate { throw StoryGenerationError.budget }
             payload["messages"] = messages.map { ["role": $0.role, "content": $0.content] }

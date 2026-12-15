@@ -883,6 +883,106 @@ struct StoryTimelineTests {
         #expect(try await f.store.storyTurns(sessionID: room.id).isEmpty)
     }
 
+    // An attachment and an empty player line still take up their own floors.
+    // A private note must affect neither the visible IDs nor the previous context boundary.
+    @Test func attachmentFloorsAgreeAcrossReopenQuickReplyInlinePageAndNextRequest() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let file = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"旅人","character_name":"舟","chat_metadata":{"lastInContextMessageId":2}}
+        {"name":"舟","mes":"","extra":{"image":"light.png","token":"private-key"}}
+        {"name":"舟","mes":"hidden-middle","is_system":true}
+        {"name":"旅人","is_user":true,"mes":"   ","variables":[{"step":8}]}
+        {"name":"舟","mes":"靠岸"}
+        {"name":"舟","mes":"hidden-tail","is_system":true}
+        """#.utf8))
+        let room = try await f.store.importStoryChat(file, title: "灯")
+        let reopened = try LibraryStore(root: f.managed)
+        let turns = try await reopened.storyTurns(sessionID: room.id)
+        try #require(turns.count == 4)
+        let chat = StoryTavernChatProjection.heardIncludingOpening(turns, session: room)
+        let projection = StoryTavernChatProjection(turns: chat, name1: room.playerName, name2: room.characterName)
+        let context = projection.preparedContext()
+        let json = context.contextJSON(sequence: turns[2].sequence)
+        let page = try StoryChatJSONL.object(Data(json.utf8))
+        let rows = try #require(page["chat"] as? [[String: Any]])
+        #expect(page["current"] as? Int == 2)
+        #expect(rows.compactMap { $0["message_id"] as? Int } == [0, 1, 2])
+        #expect(rows.compactMap { $0["mes"] as? String } == ["", "   ", "靠岸"])
+        #expect(!json.contains("hidden-") && !json.contains("private-key"))
+        try #require(rows.count == 3)
+        #expect((rows[0]["extra"] as? [String: Any])?["image"] as? String == "light.png")
+        #expect((rows[1]["data"] as? [String: Any])?["step"] as? Int == 8)
+        #expect(StoryTavernChatProjection.messageID(for: turns[0].id, in: chat, isUser: true) == nil)
+        #expect(StoryTavernChatProjection.messageID(for: turns[1].id, in: chat, isUser: false) == nil)
+        #expect(StoryTavernChatProjection.messageID(for: turns[2].id, in: chat, isUser: true) == 1)
+        #expect(StoryTavernChatProjection.messageID(for: turns[2].id, in: chat, isUser: false) == 2)
+        let command = Data(#"{"qrList":[{"label":"定位","message":"/setinput {{lastMessageId}}"}]}"#.utf8)
+        let quick = try #require(StoryQuickAction.importSillyTavernQuickRepliesJSON(command).first)
+        let plan = try StoryQuickReplyProgram.preview(quick, session: room, turns: turns, draft: "", variables: [:], globals: [:])
+        #expect(plan.draft == "2")
+        let preset = try StoryPresetParser.parse(Data(#"""
+        {"prompts":[{"identifier":"ids","content":"floor={{lastMessageId}};first={{firstIncludedMessageId}}"},
+          {"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,
+          "order":[{"identifier":"ids","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}
+        """#.utf8), fallbackName: "层号")
+        let draft = try StoryGenerationBuilder.prepare(session: room, turns: turns, preset: preset, action: "上岸",
+                                                       configuration: configuration(), tavern: .init())
+        let body = try StoryChatJSONL.object(draft.body)
+        let sent = try #require(body["messages"] as? [[String: Any]]).compactMap { $0["content"] as? String }
+        #expect(sent.contains("floor=3;first=1") && sent.contains("靠岸") && sent.last == "上岸")
+        #expect(!sent.joined().contains("hidden-"))
+        let saved = try await reopened.exportStoryChat(sessionID: room.id)
+        let original = try StoryChatJSONL.inspect(saved)
+        #expect(original.messages.map(\.text) == file.messages.map(\.text))
+        #expect(original.messages.map(\.hidden) == file.messages.map(\.hidden))
+    }
+
+    // The editor must allow correcting either side of an imported pair without
+    // requiring the player to invent a caption for the opposite attachment.
+    @Test func editingOneSidePreservesTheOtherBlankSideAndItsAttachmentOnReopen() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let source = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"旅人","character_name":"舟"}
+        {"name":"旅人","is_user":true,"mes":"   ","extra":{"image":"map.png"},"variables":[{"step":8}]}
+        {"name":"舟","mes":"靠岸"}
+        {"name":"旅人","is_user":true,"mes":"上岸"}
+        {"name":"舟","mes":"","extra":{"image":"boat.png"},"variables":[{"wait":1}]}
+        """#.utf8))
+        let room = try await f.store.importStoryChat(source, title: "渡口")
+        let before = try await f.store.storyTurns(sessionID: room.id)
+        try #require(before.count == 2)
+        #expect(StoryTurn.acceptsMessageText("   ", replacing: before[0].userText))
+        #expect(StoryTurn.acceptsMessageText("", replacing: before[1].assistantText))
+        #expect(!StoryTurn.acceptsMessageText(" ", replacing: before[0].userText))
+        #expect(!StoryTurn.acceptsMessageText("", replacing: before[0].assistantText))
+        #expect(!StoryTurn.acceptsMessageText("\n", replacing: nil))
+        let first = try await f.service.editStoryTurn(sessionID: room.id, turnID: before[0].id,
+                                                       action: nil, narration: "靠岸了", expected: before[0])
+        let second = try await f.service.editStoryTurn(sessionID: room.id, turnID: before[1].id,
+                                                        action: "上岸看看", narration: nil, expected: before[1])
+        await #expect(throws: StoryTurnError.staleCount) {
+            try await f.service.editStoryTurn(sessionID: room.id, turnID: before[0].id,
+                                              action: nil, narration: "迟到的修改", expected: before[0])
+        }
+        await #expect(throws: StoryTurnError.invalidAction) {
+            try await f.service.editStoryTurn(sessionID: room.id, turnID: second.id,
+                                              action: " ", narration: nil, expected: second)
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        let turns = try await reopened.storyTurns(sessionID: room.id)
+        #expect(turns == [first, second])
+        #expect(first.messageVariables(isUser: true)["step"] as? Int == 8)
+        #expect(second.messageVariables(isUser: false)["wait"] as? Int == 1)
+        let rows = try StoryChatJSONL.inspect(try await reopened.exportStoryChat(sessionID: room.id)).messages
+        #expect(rows.map(\.text) == ["   ", "靠岸了", "上岸看看", ""])
+        let player = try StoryChatJSONL.object(rows.first?.bytes)
+        let reply = try StoryChatJSONL.object(rows.last?.bytes)
+        #expect((player["extra"] as? [String: Any])?["image"] as? String == "map.png")
+        #expect((reply["extra"] as? [String: Any])?["image"] as? String == "boat.png")
+    }
+
     @Test func pluginOwnedMacroShadowsWithoutOverwritingTheUserVariableOnReopen() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
@@ -1991,6 +2091,85 @@ struct StoryTimelineTests {
         let next = try await f.service.prepareStoryGeneration(session: room, expectedCount: 1, action: reply.action,
             configuration: configuration(), preset: nil, replacingLatestTurnID: reply.id)
         #expect(next.currentPlayerInput == "石桥")
+    }
+
+    // Changing candidates in a child branch must neither move the active
+    // image to its sibling nor discard it when the original slot is opaque.
+    @Test func incompleteSwipeInfoKeepsMediaOnItsCandidateAcrossForkAndArchive() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        for suffix in ["", ",null", #","future""#] {
+            let source = Data(#"""
+            {"user_name":"舟","character_name":"青"}
+            {"name":"舟","is_user":true,"mes":"开灯","variables":[{"shared":9}]}
+            {"name":"青","mes":"亮","swipe_id":1,"swipes":["暗","亮"],"swipe_info":[{"extra":{"image":"dark.png"}}\#(suffix)],"extra":{"image":"bright.png","vendor":8},"send_date":"today","gen_started":"start","gen_finished":"end","variables":[{"v":0},{"v":1},{"tail":5}]}
+            """#.utf8)
+            let file = try StoryChatJSONL.inspect(source)
+            let room = try await f.store.importStoryChat(file, title: "灯")
+            let parent = try #require(try await f.store.storyTurns(sessionID: room.id).last)
+            let fork = try await f.service.forkStory(sessionID: room.id, after: 1, expectedCount: 1)
+            let reopened = try LibraryStore(root: f.managed)
+            let child = try #require(try await reopened.storyTurns(sessionID: fork.id).last)
+            let dark = try await f.service.selectStoryReply(0, sessionID: fork.id, expected: child)
+            #expect(dark.narration == "暗" && dark.messageVariables(isUser: false)["v"] as? Int == 0)
+            let saved = try await reopened.exportStoryChat(sessionID: fork.id)
+            let archive = try StoryChatJSONL.inspect(saved)
+            let reply = try #require(archive.messages.last)
+            let row = try StoryChatJSONL.object(reply.bytes)
+            #expect((row["extra"] as? [String: Any])?["image"] as? String == "dark.png")
+            #expect(row["gen_started"] == nil && row["gen_finished"] == nil)
+            #expect(reply.selected == 0 && reply.swipes == ["暗", "亮"])
+            if !suffix.isEmpty {
+                #expect(reply.info.last == file.messages.last?.info.last)
+                #expect(reply.contexts[1] != nil)
+                // An external editor may replace the sibling text but leave
+                // our optional context in place. Never reattach the old image.
+                let line = try #require(saved.split(separator: UInt8(10)).last)
+                var updated = try StoryChatJSONL.object(Data(line))
+                let contexts = updated[StoryChatSwipeContext.key] as? [String: [String: Any]]
+                let fields = contexts?["1"]?["swipe_fields"] as? [String: Any]
+                #expect((fields?["extra"] as? [String: Any])?["image"] as? String == "bright.png")
+                updated["swipes"] = ["暗", "别的回复"]
+                let changed = try StoryChatJSONL.inspect(StoryChatJSONL.bytes(updated))
+                let changedReply = try #require(changed.messages.last)
+                #expect(changedReply.selected == 0 && changedReply.swipes == ["暗", "别的回复"])
+                #expect(changedReply.contexts[1] == nil && changedReply.info.last == reply.info.last)
+            }
+            let tail = try StoryChatJSONL.object(reply.variables?.last)
+            #expect(tail["tail"] as? Int == 5)
+            for mode in [StoryChatExportMode.visibleDialogue, .withHearing] {
+                let text = String(decoding: try await reopened.exportStoryChat(sessionID: fork.id, mode: mode), as: UTF8.self)
+                #expect(!text.contains("bright.png") && !text.contains("swipe_fields") && !text.contains("vendor"))
+            }
+            let copy = try await reopened.importStoryChat(archive, title: "回读")
+            let current = try #require(try await reopened.storyTurns(sessionID: copy.id).last)
+            let restored = try await f.service.selectStoryReply(1, sessionID: copy.id, expected: current)
+            let bright = try StoryChatJSONL.object(restored.envelope?.originalReply)
+            let fields = try #require(bright["extra"] as? [String: Any])
+            #expect(fields["image"] as? String == "bright.png" && fields["vendor"] as? Int == 8)
+            #expect(bright["send_date"] as? String == "today")
+            #expect(bright["gen_started"] as? String == "start" && bright["gen_finished"] as? String == "end")
+            #expect(restored.messageVariables(isUser: false)["v"] as? Int == 1)
+            #expect(restored.messageVariables(isUser: true)["shared"] as? Int == 9)
+            #expect(try await reopened.storyTurns(sessionID: room.id).last == parent)
+            #expect(try await reopened.storyTurns(sessionID: fork.id).last == dark)
+        }
+    }
+
+    @Test func loneSwipeIDDoesNotReplaceAuthorMetadataWithASyntheticList() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let source = try StoryChatJSONL.inspect(Data(#"""
+        {"name":"舟","mes":"灯","swipe_id":0,"swipe_info":[{"opaque":9,"extra":{"image":"lamp.png"}}]}
+        """#.utf8))
+        let room = try await f.store.importStoryChat(source, title: "灯")
+        let data = try await f.store.exportStoryChat(sessionID: room.id)
+        let saved = try StoryChatJSONL.inspect(data)
+        let row = try StoryChatJSONL.object(saved.messages.last?.bytes)
+        #expect(row["swipe_id"] as? Int == 0 && row["swipes"] == nil)
+        let metadata = try #require(row["swipe_info"] as? [[String: Any]])
+        #expect(metadata.count == 1 && metadata.first?["opaque"] as? Int == 9)
+        #expect((metadata.first?["extra"] as? [String: Any])?["image"] as? String == "lamp.png")
     }
 
     @Test func newerRowMetadataSurvivesSelectingAnotherSwipeAndReimporting() async throws {

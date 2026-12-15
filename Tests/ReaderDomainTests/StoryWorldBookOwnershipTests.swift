@@ -59,6 +59,112 @@ struct StoryWorldBookOwnershipTests {
         #expect(allOutsideOwner)
     }
 
+    // Choosing a different speaker changes the active filters, even while both members remain present.
+    @Test func characterAndTagFiltersFollowOneSpeakerFromImportToRequest() throws {
+        let raw = Data(#"""
+        {"entries":{"note":"reserved",
+          "a":{"displayIndex":2,"content":"tide-a","constant":true,"characterFilter":{"names":["舟"],"tags":["海","潮"]}},
+          "b":{"displayIndex":1,"content":"tide-b","constant":true,"characterFilter":{"names":["岚"],"tags":["山"]}},
+          "c":{"displayIndex":3,"content":"mixed","constant":true,"characterFilter":{"names":["岚"],"tags":["海"]}},
+          "d":{"displayIndex":4,"content":"only-a","constant":true,"characterFilter":{"names":["舟"]}},
+          "e":{"displayIndex":5,"content":"not-b","constant":true,"characterFilter":{"names":["岚"],"isExclude":true}},
+          "f":{"displayIndex":6,"content":"excluded","constant":true,"characterFilter":{"names":["岚"],"tags":["海"],"isExclude":true}},
+          "g":{"displayIndex":7,"content":"shared","constant":true},"reserved":null}}
+        """#.utf8)
+        let entries = try StoryTavernCardParser.parseStandaloneWorldBook(data: raw)
+        #expect(entries.compactMap(\.triggers.sourceEntryID) == ["b", "a", "c", "d", "e", "f", "g"])
+        var cast = StoryCast(playerName: "客", characterName: "舟")
+        cast.members[0].card.tags = ["海"]
+        cast.add(.init(name: "岚"))
+        cast.members[1].card.tags = ["山"]
+        let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid")), model: "test")
+        var options = StoryTavernConfiguration()
+        options.illustrationMode = .off
+        options.worldBook = StoryWorldBook(entries: entries)
+        func check(_ expected: Set<String>) throws {
+            let room = session(cast)
+            let hits = options.worldBook.references(turns: [], action: "问路", context: .init(session: room))
+            #expect(Set(hits.activationOrder.map { entries[$0].content }) == expected)
+            let draft = try StoryGenerationBuilder.prepare(session: room, turns: [], preset: nil, action: "问路",
+                                                           configuration: config, tavern: options)
+            struct Wire: Decodable { let messages: [StoryModelMessage] }
+            let text = try JSONDecoder().decode(Wire.self, from: draft.body).messages.map(\.content).joined(separator: "\n")
+            #expect(Set(entries.map(\.content).filter { text.contains($0) }) == expected)
+        }
+        try check(["tide-a", "only-a", "not-b", "shared"])
+        cast.speakerID = cast.members[1].id
+        try check(["tide-b", "shared"])
+        cast.members[1].card.name = "舟"
+        try check(["only-a", "not-b", "excluded", "shared"])
+    }
+
+    // A partially populated condition list must not turn a scoped book into a global match.
+    @Test func mixedConditionSlotsKeepTheirMeaningThroughImportAndNextRequest() throws {
+        let data = Data(#"""
+        {"entries":[
+          {"content":"wrong-person","constant":true,"characterFilter":{"names":[null,"Other"]}},
+          {"content":"wrong-tag","constant":true,"characterFilter":{"tags":["Mountain",false]}},
+          {"content":"retry-only","constant":true,"triggers":["swipe",null]},
+          {"content":"excluded","constant":true,"characterFilter":{"names":[null,"River"],"isExclude":true}},
+          {"content":"unmatched","constant":true,"characterFilter":{"names":[null]}},
+          {"content":"speaker","constant":true,"characterFilter":{"tags":[null,"Lake"],"names":["River",null]}},
+          {"content":"primary","key":["Boat",null]},
+          {"content":"secondary","keys":["Boat"],"secondary_keys":[null,"Bell"],"selective":true},
+          {"content":"all-keys","key":["Boat"],"keysecondary":["Bell",null],"selective":true,"selectiveLogic":3}]}
+        """#.utf8)
+        let entries = try StoryTavernCardParser.parseStandaloneWorldBook(data: data)
+        var cast = StoryCast(playerName: "Guest", characterName: "River")
+        cast.members[0].card.tags = ["Lake"]
+        let room = session(cast)
+        var options = StoryTavernConfiguration()
+        options.illustrationMode = .off
+        options.worldBook = StoryWorldBook(entries: entries)
+        let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid")), model: "test")
+        for action in ["Boat", "Boat Bell"] {
+            let draft = try StoryGenerationBuilder.prepare(session: room, turns: [], preset: nil, action: action,
+                                                           configuration: config, tavern: options)
+            struct Wire: Decodable { let messages: [StoryModelMessage] }
+            let text = try JSONDecoder().decode(Wire.self, from: draft.body).messages.map(\.content).joined(separator: "\n")
+            let expected: Set<String> = action == "Boat" ? ["speaker", "primary"] : ["speaker", "primary", "secondary"]
+            #expect(Set(entries.map(\.content).filter { text.contains($0) }) == expected)
+        }
+        let trial = options.worldBook.references(turns: [], action: "Boat", context: .init(session: room, generationType: .swipe))
+        #expect(Set(trial.activationOrder.map { entries[$0].content }) == ["speaker", "primary", "retry-only"])
+    }
+
+    // Card-local rows with the same author ID and same name must not cross speakers or revive an opted-out book.
+    @Test func alternateOpeningAndSameNamedEmbeddedBooksSurviveChangingSpeaker() throws {
+        func card(_ book: String) throws -> StoryTavernCard {
+            let raw = #"{"name":"舟","first_mes":" ","alternate_greetings":["{{user}}遇见{{char}}。"],"character_book":{"entries":[null,{"id":7,"keys":["遇见"],"content":"\#(book)"}]}}"#
+            return try StoryTavernCardParser.parse(data: Data(raw.utf8))
+        }
+        let first = try card("first-only")
+        var cast = StoryCast(playerName: "过客")
+        cast.add(.init(card: first.fields))
+        cast.add(.init(card: try card("second-only").fields))
+        cast.add(.init(card: try card("omitted").fields, includeWorldBook: false))
+        let opening = try #require(cast.greetings.first)
+        cast.rememberOpeningIdentities()
+        let entries = try cast.applying(to: .init()).initialCardEntries()
+        #expect(entries.map(\.content) == ["first-only", "second-only"])
+        let id = UUID()
+        let records = entries.map { StoryWorldBookRecord(entry: $0, sessionID: id) }
+        let saved = try JSONDecoder().decode([StoryWorldBookRecord].self, from: JSONEncoder().encode(records))
+        let book = StoryWorldBook(entries: saved.map(\.entry))
+        cast.discardCreationBooks()
+        cast = try JSONDecoder().decode(StoryCast.self, from: JSONEncoder().encode(cast))
+        for index in cast.members.indices {
+            cast.speakerID = cast.members[index].id
+            var room = session(cast, id: id)
+            room.customOpening = opening.text
+            #expect(room.displayOpening == "过客遇见舟。")
+            let hits = book.references(turns: [], action: "等候", context: .init(session: room))
+            #expect(hits.activationOrder == (index < 2 ? [index] : []))
+            #expect(book.references(turns: [], action: "遇见", context: .init(session: session(cast))).activationOrder.isEmpty)
+            #expect(try cast.applying(to: .init()).initialCardEntries().isEmpty)
+        }
+    }
+
     @Test func legacySourceLabelsDoNotBindAndConflictingOwnersFailClosed() throws {
         let cast = StoryCast(characterName: "Someone else")
         let current = session(cast)

@@ -19,9 +19,10 @@ struct StoryChatSwipeContext: Sendable {
     let action: String
     let originalUser: Data?
     let userVariables: Data?
+    var swipeFields: Data?
 
     static func encode(_ candidates: [(Int, StoryTurn)], selected: Int, session: StorySession,
-                       textOnly: Bool = false) throws -> Object {
+                       textOnly: Bool = false, separateFields: [Int: Object] = [:]) throws -> Object {
         guard let tip = candidates.first(where: { $0.0 == selected })?.1, textOnly || !tip.isSystem else { return [:] }
         var variants: Object = [:]
         for (index, element) in candidates.enumerated() {
@@ -29,11 +30,13 @@ struct StoryChatSwipeContext: Sendable {
             guard slot != selected, textOnly || !turn.isSystem,
                   turn.messageKind == .pair || turn.messageKind == .assistant || turn.messageKind == .narrator else { continue }
             let anotherPlayer = turn.userText != nil && !turn.sharesPlayerMessage(with: tip)
-            guard anotherPlayer || turn.messageKind != tip.messageKind || turn.speakerName != tip.speakerName else { continue }
+            let fields = textOnly ? nil : separateFields[index]
+            guard fields != nil || anotherPlayer || turn.messageKind != tip.messageKind || turn.speakerName != tip.speakerName else { continue }
             var row: Object = [
                 "kind": turn.messageKind.rawValue, "speaker": turn.speakerName ?? session.characterName,
                 "sha256": fingerprint(turn.narration)
             ]
+            row["swipe_fields"] = fields
             if let action = turn.userText {
                 var user = try StoryChatJSONL.object(textOnly ? nil : turn.envelope?.originalUser)
                 user["name"] = turn.playerName ?? session.playerName
@@ -72,6 +75,9 @@ struct StoryChatSwipeContext: Sendable {
                                       originalUser: shares ? nil : try StoryChatJSONL.bytes(user), userVariables: variables)
             } else if kind == .assistant || kind == .narrator {
                 result[index] = .init(kind: kind, speaker: name, player: nil, action: "", originalUser: nil, userVariables: nil)
+            }
+            if let fields = row["swipe_fields"] as? Object {
+                result[index]?.swipeFields = try StoryChatJSONL.bytes(fields.filter { StoryChatJSONL.swipeFields.contains($0.key) })
             }
         }
         return result

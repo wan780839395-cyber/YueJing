@@ -292,6 +292,95 @@ struct StoryPluginTranscriptTests {
         }
     }
 
+    // A dice result can be reviewed on the active reply even when the author
+    // uses a custom slot. It must stay off the sibling and private fields.
+    @Test func approvedEditsAndContinuationKeepOpaqueSlotsAndPrivateFieldsSeparate() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let source = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"Lee","character_name":"Anne"}
+        {"name":"Anne","mes":"A","swipes":["A","B"],"swipe_id":0,"swipe_info":["future",{"extra":{"other":8}}],"extra":{"image":"a.png","password":"local-only"}}
+        """#.utf8))
+        let room = try await f.store.importStoryChat(source, title: "Notes")
+        let original = try #require(try await f.store.storyTurns(sessionID: room.id).last)
+        let extra = #"{"image":"a.png","roll":7}"#
+        let input = try StoryChatJSONL.bytes(["turn": original.id.uuidString, "swipe": 0,
+                                              "previous": "A", "text": "A+", "extra": extra])
+        let proposal = String(decoding: input, as: UTF8.self)
+        let overlay = try StoryPluginContinuation(session: room, last: original, proposed: proposal)
+        #expect(overlay.review?.contains("roll") == true && overlay.review?.contains("local-only") == false)
+        #expect(overlay.projected.envelope?.originalSwipe == original.envelope?.originalSwipe)
+        let pending = try await review(f, room, lines: [line("A+", extra: extra)], last: original)
+        #expect(pending.message.contains("roll") && !pending.message.contains("local-only"))
+        #expect(try await f.store.storyTurns(sessionID: room.id).last == original)
+        let receipt = try await f.service.commitPluginTranscript(pending)
+        let edited = try #require(receipt.turns.last)
+        #expect(edited.narration == "A+" && !receipt.chatJSON.contains("local-only"))
+        #expect(edited.envelope?.originalReply == overlay.projected.envelope?.originalReply)
+        let other = try await f.service.selectStoryReply(1, sessionID: room.id, expected: edited)
+        let sibling = try StoryChatJSONL.object(other.envelope?.originalReply)
+        let values = try #require(sibling["extra"] as? [String: Any])
+        #expect(values["other"] as? Int == 8 && values["roll"] == nil && values["image"] == nil)
+        #expect(throws: StoryTurnError.staleCount) { try overlay.projecting([other], in: room) }
+        await #expect(throws: StoryTurnError.staleCount) { try await f.service.commitPluginTranscript(pending) }
+        let data = try await f.store.exportStoryChat(sessionID: room.id)
+        let file = try StoryChatJSONL.inspect(data)
+        #expect(file.messages.last?.info.first == original.envelope?.originalSwipe)
+        let again = try await f.store.importStoryChat(file, title: "Reload")
+        let active = try #require(try await f.store.storyTurns(sessionID: again.id).last)
+        let back = try await f.service.selectStoryReply(0, sessionID: again.id, expected: active)
+        let row = try StoryChatJSONL.object(back.envelope?.originalReply)
+        let fields = try #require(row["extra"] as? [String: Any])
+        #expect(fields["roll"] as? Int == 7 && fields["password"] as? String == "local-only")
+        #expect(back.narration == "A+" && back.envelope?.originalSwipe == original.envelope?.originalSwipe)
+    }
+
+    @Test func attachmentOnlyRevisionKeepsTheExactLineAndStillRequiresReview() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let source = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"Lee","character_name":"Anne"}
+        {"name":"Anne","mes":"","extra":{"image":"light.png","password":"private-value"}}
+        """#.utf8))
+        let room = try await f.store.importStoryChat(source, title: "Photo")
+        let photo = try #require(try await f.store.storyTurns(sessionID: room.id).last)
+        let extra = #"{"image":"light.png","roll":5}"#
+        await #expect(throws: StoryTurnError.invalidAction) {
+            try await review(f, room, lines: [line("", extra: extra)])
+        }
+        await #expect(throws: StoryTurnError.invalidAction) {
+            try await review(f, room, lines: [line("   ", extra: extra)], last: photo)
+        }
+        let proposal = try await review(f, room, lines: [line("", extra: extra)], last: photo)
+        #expect(proposal.message.contains("roll") && !proposal.message.contains("private-value"))
+        #expect(try await f.store.storyTurns(sessionID: room.id) == [photo])
+        let receipt = try await f.service.commitPluginTranscript(proposal)
+        #expect(receipt.chatJSON.contains("roll") && !receipt.chatJSON.contains("private-value"))
+        let reopened = try LibraryStore(root: f.managed)
+        let restored = try #require(try await reopened.storyTurns(sessionID: room.id).last)
+        #expect(restored.narration.isEmpty && restored.id == photo.id)
+        let row = try StoryChatJSONL.object(restored.envelope?.originalReply)
+        let fields = try #require(row["extra"] as? [String: Any])
+        #expect(fields["image"] as? String == "light.png" && fields["roll"] as? Int == 5)
+        #expect(fields["password"] as? String == "private-value")
+    }
+
+    @Test func onlyValidOpaqueSwipeValuesCanSurviveAReviewedExtraChange() throws {
+        func change(_ bytes: String) throws -> StoryMessageEnvelope {
+            let reply = StoryTurn(id: UUID(), sequence: 1, action: "", narration: "A",
+                                  envelope: .init(kind: .assistant, originalSwipe: Data(bytes.utf8)))
+            return try StoryPluginReplyFields(turn: reply, user: false, submitting: ["roll": 2]).applying(to: reply)
+        }
+        for value in ["null", #""custom""#, "[1,2]", "7"] {
+            let saved = try change(value)
+            #expect(saved.originalSwipe == Data(value.utf8))
+            let row = try StoryChatJSONL.object(saved.originalReply)
+            #expect((row["extra"] as? [String: Any])?["roll"] as? Int == 2)
+        }
+        #expect(throws: (any Error).self) { try change("{") }
+        #expect(throws: StoryTurnError.invalidAction) { try change(#"{"extra":{"roll":{"password":"local"}}}"#) }
+    }
+
     @Test func continuationOverlayPreservesPrivateImportedFieldsAndRejectsOldOrDifferentTargets() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
