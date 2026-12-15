@@ -8,6 +8,26 @@
   "branch": "dev/workflow-optimization",
   "cases": [
     {
+      "name": "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "name": "testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst",
+      "file": "YueJingUITests/ReadingFlowUITests.swift"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDeletingOneActKeepsLaterActionsAndRenumbersThem"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDraftEditorPreservesUnsentChangesOnReopen"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryTwoLongActsReadForwardAndReopenFromStableHub"
+    },
+    {
       "name": "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
@@ -28,15 +48,7 @@
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
-      "name": "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
       "name": "testStoryFailureSheetsReopenOnePreviewBeforeSending",
-      "file": "YueJingUITests/ReadingFlowUITests.swift"
-    },
-    {
-      "name": "testStoryRegenerationRestoresCancellationAndFailureThenAcceptsOneBurst",
       "file": "YueJingUITests/ReadingFlowUITests.swift"
     },
     {
@@ -58,7 +70,21 @@
   "total_timeout_seconds": 3000,
   "swift_groups": [
     [
-      "ReaderDomainTests/StoryTimelineTests.swift"
+      "ReaderDomainTests/StoryBookConnectionTests.swift",
+      "ReaderDomainTests/StoryBranchAccessTests.swift",
+      "ReaderDomainTests/StoryCastTests.swift",
+      "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
+      "ReaderDomainTests/StoryCharacterCardExportTests.swift",
+      "ReaderDomainTests/StoryCharacterCardPackTests.swift",
+      "ReaderDomainTests/StoryCharacterRegexEditTests.swift",
+      "ReaderDomainTests/StoryChatDependencyTests.swift",
+      "ReaderDomainTests/StoryChatHearingArchiveTests.swift",
+      "ReaderDomainTests/StoryDataBankTests.swift",
+      "ReaderDomainTests/StoryHearingTests.swift",
+      "ReaderDomainTests/StoryLaunchTests.swift",
+      "ReaderDomainTests/StoryRewindVariableTests.swift",
+      "ReaderDomainTests/StoryBranchGraphTests.swift",
+      "ReaderDomainTests/StoryTurnBranchTests.swift"
     ],
     [
       "ReaderDomainTests/StoryCardExtensionAccessTests.swift",
@@ -84,24 +110,7 @@
       "ReaderDomainTests/StoryVirtualStreamTests.swift"
     ],
     [
-      "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
-      "ReaderDomainTests/StoryTaskSchedulerTests.swift",
-      "ReaderDomainTests/StoryTaskUsageTests.swift",
-      "ReaderDomainTests/StoryEmbeddingModelTests.swift",
-      "ReaderDomainTests/StoryGeminiToolTests.swift",
-      "ReaderDomainTests/StoryGenerationTests.swift",
-      "ReaderDomainTests/StoryWorldTests.swift",
-      "ReaderDomainTests/StoryWorldServiceTests.swift",
-      "ReaderDomainTests/StoryImageGalleryTests.swift",
-      "ReaderDomainTests/StoryMemoryTests.swift",
-      "ReaderDomainTests/StoryModelProtocolTests.swift",
-      "ReaderDomainTests/StoryRelayTests.swift",
-      "ReaderDomainTests/StoryMemoryRepairTests.swift",
-      "ReaderDomainTests/StoryTurnEditEvidenceTests.swift",
-      "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "ReaderDomainTests/StoryAutomaticVariablesTests.swift",
-      "ReaderDomainTests/StoryAutomaticPublicationTests.swift"
+      "ReaderDomainTests/StoryTimelineTests.swift"
     ],
     [
       "ReaderDomainTests/StoryPresetDependencyTests.swift",
@@ -121,21 +130,24 @@
       "ReaderDomainTests/StoryWorldBookTimingTests.swift"
     ],
     [
-      "ReaderDomainTests/StoryBookConnectionTests.swift",
-      "ReaderDomainTests/StoryBranchAccessTests.swift",
-      "ReaderDomainTests/StoryCastTests.swift",
-      "ReaderDomainTests/StoryCharacterBuildAndDeconstructionTests.swift",
-      "ReaderDomainTests/StoryCharacterCardExportTests.swift",
-      "ReaderDomainTests/StoryCharacterCardPackTests.swift",
-      "ReaderDomainTests/StoryCharacterRegexEditTests.swift",
-      "ReaderDomainTests/StoryChatDependencyTests.swift",
-      "ReaderDomainTests/StoryChatHearingArchiveTests.swift",
-      "ReaderDomainTests/StoryDataBankTests.swift",
-      "ReaderDomainTests/StoryHearingTests.swift",
-      "ReaderDomainTests/StoryLaunchTests.swift",
-      "ReaderDomainTests/StoryRewindVariableTests.swift",
-      "ReaderDomainTests/StoryBranchGraphTests.swift",
-      "ReaderDomainTests/StoryTurnBranchTests.swift"
+      "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
+      "ReaderDomainTests/StoryTaskSchedulerTests.swift",
+      "ReaderDomainTests/StoryTaskUsageTests.swift",
+      "ReaderDomainTests/StoryEmbeddingModelTests.swift",
+      "ReaderDomainTests/StoryGeminiToolTests.swift",
+      "ReaderDomainTests/StoryGenerationTests.swift",
+      "ReaderDomainTests/StoryWorldTests.swift",
+      "ReaderDomainTests/StoryWorldServiceTests.swift",
+      "ReaderDomainTests/StoryImageGalleryTests.swift",
+      "ReaderDomainTests/StoryMemoryTests.swift",
+      "ReaderDomainTests/StoryModelProtocolTests.swift",
+      "ReaderDomainTests/StoryRelayTests.swift",
+      "ReaderDomainTests/StoryMemoryRepairTests.swift",
+      "ReaderDomainTests/StoryTurnEditEvidenceTests.swift",
+      "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "ReaderDomainTests/StoryAutomaticVariablesTests.swift",
+      "ReaderDomainTests/StoryAutomaticPublicationTests.swift"
     ],
     [
       "ReaderDomainTests/StoryAdvancedTavernTests.swift",
@@ -264,67 +276,53 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "5ed1589dc5565b5f4aaa2748f78d630dd4f26c3930b17b084a2f512c037d3233",
+  "expanded_sha256": "6d26f092d294432c322564a86b3eb367eb9f29cd07cfcea592ac922ed700b3dd",
   "schedule": {
-    "history": [
-      {
-        "source": "b277f126d82eb2092c32e2e6504bea6be5517fac",
-        "run_id": "49563174233",
-        "partition": "ReaderDomain",
-        "artifact_sha256": "9cd9449057e5f373dcc7af423b2066a8b63468c32124f5d6868ed7f071b2119d",
-        "evidence_sha256": "0f5302fcbf2a94e197695792332e4c56e276ff427dff2d09d852257c56dd1bda",
-        "groups": {
-          "2": "67070e7eede70c10d9f1513aead2a9575172211208824cac6a35b84a6c118ba0",
-          "3": "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7",
-          "4": "8b5dc8c1ede0b2a690fb3ec8c1358641c4e2b4a15e085415cc0a5b99d0bc5d61",
-          "5": "f6d83e102cadaf88ff719761d01bf991ee73d0f28bb62cedd7c79a53334da9be",
-          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
-          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
-          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
-          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
-          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
-          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
-          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
-        }
-      },
-      {
-        "source": "bb242973dddb9400da2c1a0212d30bed87740764",
-        "run_id": "49574673666",
-        "partition": "YueJingUI-2",
-        "artifact_sha256": "a11caee2859864b0a77c35c82d174dd6fb4a8fb634159a1ed94fb880297a9e82",
-        "evidence_sha256": "fc75312ed4b01fa09bdef4b81afbd08068e8c16c30a88ce3f5eda27c9656780d",
-        "groups": {
-          "1": "deb154e9fd596c65ea960180e559a443fd6a6cd31321f0d10362e529ea80d9ec",
-          "2": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
-          "3": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
-          "4": "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7",
-          "5": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
-          "6": "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7",
-          "7": "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204",
-          "8": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
-          "9": "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de",
-          "10": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
-          "11": "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62",
-          "12": "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f"
-        }
-      }
-    ],
+    "history": [],
     "jobs": {
       "ReaderDomain": [
-        2
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        12,
+        14,
+        15,
+        16,
+        17
       ],
       "YueJingUI": [
-        11,
         8,
-        26,
-        27,
-        19,
-        20,
+        10,
+        11,
+        21,
         22,
         23,
+        24,
+        28,
         31,
         32,
-        33
+        34,
+        35,
+        36
+      ],
+      "YueJingUI-2": [
+        9,
+        13,
+        18,
+        19,
+        20,
+        25,
+        26,
+        27,
+        29,
+        30,
+        33,
+        37,
+        38
       ]
     }
   }
