@@ -399,6 +399,16 @@
           "17": "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62",
           "18": "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f"
         }
+      },
+      {
+        "source": "2404e3d0cee1546e95364b8305a442ad891e4dcf",
+        "run_id": "49754916707",
+        "partition": "YueJingUI",
+        "artifact_sha256": "9d9612afe1eff49a1b035250b3b56303153f016ff1a0cbeaffa490c2752f0469",
+        "evidence_sha256": "e52adfe6694418bfa0297c5329d9a438539776880a456ea8f2d779573ec899e1",
+        "groups": {
+          "1": "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4"
+        }
       }
     ],
     "jobs": {
@@ -406,9 +416,6 @@
         14
       ],
       "YueJingUI": [
-        23
-      ],
-      "YueJingUI-2": [
         10
       ]
     }
