@@ -360,6 +360,7 @@
           "4": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
           "5": "deb154e9fd596c65ea960180e559a443fd6a6cd31321f0d10362e529ea80d9ec",
           "6": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "7": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
           "8": "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5",
           "9": "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de",
           "10": "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1",
@@ -405,9 +406,10 @@
         14
       ],
       "YueJingUI": [
-        10,
-        23,
-        24
+        23
+      ],
+      "YueJingUI-2": [
+        10
       ]
     }
   }
