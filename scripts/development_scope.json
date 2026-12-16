@@ -9,7 +9,11 @@
   "cases": [
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryFirstPresetSelectionShowsTheDefaultAndKeepsRevocation"
+      "name": "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryMixedPanelsRevealAndInspectSourceWithoutResettingThePage"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -17,7 +21,7 @@
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryMixedPanelsRevealAndInspectSourceWithoutResettingThePage"
+      "name": "testStoryFirstPresetSelectionShowsTheDefaultAndKeepsRevocation"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -54,10 +58,6 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryPluginDraftSurvivesVetoAndAsyncFailureUntilExplicitRetry"
-    },
-    {
-      "file": "YueJingUITests/ReadingFlowUITests.swift",
-      "name": "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending"
     },
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
@@ -102,6 +102,14 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryContinueKeepsFifthAndDeletingThroughLatestReturnsToFourth"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryNewOpeningExplainsMissingDirectorAndLinksToItsProfile"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryDirectCinemaEvidenceAndCorrectionStayWithTheSelectedShot"
     }
   ],
   "build_timeout_seconds": 900,
@@ -109,6 +117,9 @@
   "case_timeout_seconds": 180,
   "total_timeout_seconds": 3000,
   "swift_groups": [
+    [
+      "ReaderDomainTests/StoryTimelineTests.swift"
+    ],
     [
       "ReaderDomainTests/StoryPresetDependencyTests.swift",
       "ReaderDomainTests/StoryPresetDirectiveTests.swift",
@@ -167,9 +178,6 @@
       "ReaderDomainTests/StoryTurnBranchTests.swift"
     ],
     [
-      "ReaderDomainTests/StoryTimelineTests.swift"
-    ],
-    [
       "ReaderDomainTests/StoryDiagnosticsAndConcurrencyTests.swift",
       "ReaderDomainTests/StoryTaskSchedulerTests.swift",
       "ReaderDomainTests/StoryTaskUsageTests.swift",
@@ -207,6 +215,10 @@
       "ReaderDomainTests/StoryStageAnalysisTests.swift"
     ],
     [
+      "YueJingHostTests/InteractionPerformanceTests.swift",
+      "YueJingHostTests/LibraryCoverPipelineTests.swift"
+    ],
+    [
       "YueJingHostTests/StoryTavernBrowserTests.swift"
     ],
     [
@@ -214,9 +226,6 @@
     ],
     [
       "YueJingHostTests/EPUBAutoReadHostTests.swift"
-    ],
-    [
-      "YueJingHostTests/ReaderLockRecoveryHostTests.swift"
     ],
     [
       "ReaderDomainTests/DecodeTimingSummaryTests.swift",
@@ -239,16 +248,7 @@
       "ReaderDomainTests/DerivedTextWindowTests.swift"
     ],
     [
-      "YueJingHostTests/BookSearchExcerptTests.swift",
-      "YueJingHostTests/LibraryShelfNavigationTests.swift",
-      "YueJingHostTests/StoryPluginOriginTests.swift",
-      "YueJingHostTests/StoryPluginTurnTests.swift",
-      "YueJingHostTests/StoryRecapTests.swift",
-      "YueJingHostTests/StorySessionDraftTests.swift",
-      "YueJingHostTests/StorySettingsPerformanceTests.swift",
-      "YueJingHostTests/StoryTurnSpeechTests.swift",
-      "YueJingHostTests/StoryLongTextRenderingTests.swift",
-      "YueJingHostTests/StoryTheaterScrollTests.swift"
+      "YueJingHostTests/ReaderLockRecoveryHostTests.swift"
     ],
     [
       "ReaderDomainTests/EPUBArchiveTests.swift",
@@ -281,8 +281,16 @@
       "ReaderDomainTests/LongBookAcceptanceTests.swift"
     ],
     [
-      "YueJingHostTests/InteractionPerformanceTests.swift",
-      "YueJingHostTests/LibraryCoverPipelineTests.swift"
+      "YueJingHostTests/BookSearchExcerptTests.swift",
+      "YueJingHostTests/LibraryShelfNavigationTests.swift",
+      "YueJingHostTests/StoryPluginOriginTests.swift",
+      "YueJingHostTests/StoryPluginTurnTests.swift",
+      "YueJingHostTests/StoryRecapTests.swift",
+      "YueJingHostTests/StorySessionDraftTests.swift",
+      "YueJingHostTests/StorySettingsPerformanceTests.swift",
+      "YueJingHostTests/StoryTurnSpeechTests.swift",
+      "YueJingHostTests/StoryLongTextRenderingTests.swift",
+      "YueJingHostTests/StoryTheaterScrollTests.swift"
     ],
     [
       "YueJingHostTests/StoryOfflineBuilderTests.swift"
@@ -316,116 +324,65 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "b94698b863a86219ad9c004a52c5d5ba79363498bb8d0a8a6eb236dab03790d0",
+  "expanded_sha256": "318f037d3e853fbec949be2153d2943b76648e61705fb998e7eecf4dc630da08",
   "schedule": {
-    "history": [
-      {
-        "source": "da0b3e67f5796e1d56ff0b8c24fadc96734b80a4",
-        "run_id": "49734305445",
-        "partition": "ReaderDomain",
-        "artifact_sha256": "62e8a618a73f8d0ae3f4069114593731c7421fa15895ab6a462786411844a74e",
-        "evidence_sha256": "0c0ae3d6540e61046dc3e997010cc624210b83c8d574cdfbbe6a4a03a6f01c60",
-        "groups": {
-          "1": "2673e2411a2f558cb82a4dd710c9bbb6c2cf423e49e2854a405b756619e2b360"
-        }
-      },
-      {
-        "source": "2bbb4476df8d8acc690f05b3c510ff8b54878d83",
-        "run_id": "49725378711",
-        "partition": "ReaderDomain",
-        "artifact_sha256": "15ee8ab677fd950c7751b130d6c53bffb2c71827455c91ea1b5fa9b8919e3325",
-        "evidence_sha256": "cab06f66390ae67c8263333fdf4b89c440fb202458d8b7a80dbb18024fbafa9e",
-        "groups": {
-          "2": "86dfb260d3bff533c2786853fe82e2cd9bb93d0b508c12ec847f97c723d6de27",
-          "3": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99",
-          "4": "df5859a21ed7f5cc0a9042215df9182169cb7908ac169d86ba75c26b2cf3b47f",
-          "5": "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7",
-          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
-          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
-          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
-          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
-          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
-        }
-      },
-      {
-        "source": "86e8553dd4a75652b4c604fbb3c807b2e9ff43fe",
-        "run_id": "49741824114",
-        "partition": "YueJingUI",
-        "artifact_sha256": "02d291bad0ad76606fead6c96467682a74f69279abbb72bf8687b1bdfdbb309a",
-        "evidence_sha256": "e22a4cf78969e4e737ab320b9918d2867cd60d5a83064d9e9898e09138451cd4",
-        "groups": {
-          "2": "c467a3a1ca4a685a1b9fbe8c5654b58d6755640dc84266712e1be78edcc2b08c",
-          "3": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
-          "4": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
-          "5": "deb154e9fd596c65ea960180e559a443fd6a6cd31321f0d10362e529ea80d9ec",
-          "6": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
-          "7": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
-          "8": "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5",
-          "9": "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de",
-          "10": "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1",
-          "11": "4d27c039dc2de998479b2e0b7605501ab21cd9b223b7661a63e95ed9d7eec9ad",
-          "12": "81e66f3e2e72587902b87c6bc560e312f630163e452c073e0bb9d0d4b2b29663",
-          "13": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
-          "14": "7604bacde04b39d32f3fea52d8c442e49bae7058ab7489ef86f6c88becc2956a",
-          "15": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
-          "16": "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7",
-          "17": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
-          "18": "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b"
-        }
-      },
-      {
-        "source": "86e8553dd4a75652b4c604fbb3c807b2e9ff43fe",
-        "run_id": "49741824114",
-        "partition": "YueJingUI-2",
-        "artifact_sha256": "6c998cd79fb73d7b04dfc0e041350f1eba9fb8dc2773aba591940446ba3c8c73",
-        "evidence_sha256": "c357942306041663bbefe1366e102da90a0ff862dadfe32cee76f3ec243c0f22",
-        "groups": {
-          "1": "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7",
-          "3": "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d",
-          "4": "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309",
-          "5": "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de",
-          "6": "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4",
-          "7": "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c",
-          "8": "e50c3bc173c880e00648b0ded35f383d2accda1aee9eee735f3e62c3991661a5",
-          "9": "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd",
-          "10": "48594a6141ab017d1d0f0a59da5d231bfbdb92bfcf0a7f46401ccd1bf9313a8f",
-          "11": "5db26c62ddb1f4d8e64debbf6d71d55933a029fd23471b35f109313959034e94",
-          "12": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab",
-          "13": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
-          "14": "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515",
-          "15": "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6",
-          "16": "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391",
-          "17": "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62",
-          "18": "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f"
-        }
-      },
-      {
-        "source": "2404e3d0cee1546e95364b8305a442ad891e4dcf",
-        "run_id": "49754916707",
-        "partition": "YueJingUI",
-        "artifact_sha256": "9d9612afe1eff49a1b035250b3b56303153f016ff1a0cbeaffa490c2752f0469",
-        "evidence_sha256": "e52adfe6694418bfa0297c5329d9a438539776880a456ea8f2d779573ec899e1",
-        "groups": {
-          "1": "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4"
-        }
-      },
-      {
-        "source": "081b213486602b514f5dbd25fd1905e6804d69c1",
-        "run_id": "49759443903",
-        "partition": "ReaderDomain",
-        "artifact_sha256": "e6dac887b0b64090652a46c00b437e53c0d2bfef74cf9a6d93fa67d78a19c6b7",
-        "evidence_sha256": "27623d7e78c3a10e05caf9c96ecd68373fed2071809c7cdf8f5b55f1286e1eb5",
-        "groups": {
-          "1": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5"
-        }
-      }
-    ],
+    "history": [],
     "jobs": {
-      "YueJingUI": [
-        10
-      ],
       "ReaderDomain": [
-        15
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        12,
+        14,
+        15,
+        16,
+        17
+      ],
+      "YueJingUI": [
+        8,
+        19,
+        20,
+        22,
+        25,
+        26,
+        30,
+        31,
+        32,
+        34,
+        37,
+        39,
+        40,
+        41,
+        43,
+        46,
+        47,
+        48,
+        49
+      ],
+      "YueJingUI-2": [
+        9,
+        10,
+        11,
+        13,
+        18,
+        21,
+        23,
+        24,
+        27,
+        28,
+        29,
+        33,
+        35,
+        36,
+        38,
+        42,
+        44,
+        45,
+        50
       ]
     }
   }
