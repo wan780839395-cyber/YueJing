@@ -338,225 +338,149 @@
   ],
   "expanded_sha256": "3033969b7acdb561154852b9079b503b2a3f9709b73cd1ad7a6f15d28f760af2",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "64f6a8041bde8d7a996584881ad673ff9d8e16c0",
+        "run_id": "49803179216",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "8bc0f2a76727f0a9f71230eaa107ea3490eaf1dff98af6dcfaad9b4dbc354f7b",
+        "evidence_sha256": "78c2d472f73d6ffc5d7e06da832cdc18ab2dde005bcde1b3b2ff8ebac4f9c35c",
+        "groups": {
+          "5": "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      },
+      {
+        "source": "07147224dea133ae0a09224e27d79873966a3f2f",
+        "run_id": "49814164644",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "cefb79bf048b65e133c3539ea7f335585b5fc9bc4c9280ca062ab3960e6144f0",
+        "evidence_sha256": "8cad45782da2698e3121b040cf060cf0f5f9f2206dc1dfff2b075ae1a23671ed",
+        "groups": {
+          "1": "b4aa924ccc5f415909700c835c8f5f76b91893a9b58171fd38c0b07d9dbd06b9"
+        }
+      },
+      {
+        "source": "07147224dea133ae0a09224e27d79873966a3f2f",
+        "run_id": "49814164644",
+        "partition": "YueJingUI-2",
+        "artifact_sha256": "4faec89d7be905923327c4ed5ee32c35178c5f42e795cdbc2525ddde91dc0efe",
+        "evidence_sha256": "6df80a63e5261822512c62f64586fbba174916b71cbafddc68a189e7d254d487",
+        "groups": {
+          "1": "a7b0777454eecffe4916f6f16e08a2d35af34f0407d81fba075b2cc8b8e9b50e",
+          "2": "b363c27262c217827d55d00c2363eb63cbef080002faceb8359a4c1aa8e49fd2",
+          "3": "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7",
+          "4": "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204",
+          "5": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
+          "6": "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d",
+          "7": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "8": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
+          "9": "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5",
+          "10": "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4",
+          "11": "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c",
+          "12": "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1",
+          "13": "81e66f3e2e72587902b87c6bc560e312f630163e452c073e0bb9d0d4b2b29663",
+          "14": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab",
+          "15": "7604bacde04b39d32f3fea52d8c442e49bae7058ab7489ef86f6c88becc2956a",
+          "16": "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6",
+          "17": "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391",
+          "18": "dc47d6d413cbf13522bec86052f8b2208f4907b5e166aa53c44a35fc73b258aa",
+          "19": "84f395c9f87dea522f3a913212554e568abb9abf358b5e8bfee9aaf3d5d66d6a",
+          "20": "9b7f982bba35d82f82135044193aa198132b77032ebe71a7145f83d7c333b3e7",
+          "21": "259417afd9229fbd7f98e6b2f3ed0f29dfaf99d9af376c2644de4272f133ae74"
+        }
+      },
+      {
+        "source": "14a66266e00959219bd43a838117188d5c36f483",
+        "run_id": "49824262554",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "9c2d686e3130fc68820d16ec8f98971d42836bb50221ac4855669365ad353b1c",
+        "evidence_sha256": "6f37adec79959300b865222dfbef0bb529ba1a4b4170ef0a44df501cf176ae82",
+        "groups": {
+          "1": "f53977391aba887c8485b32cc03744dd8ff5e53d1b9828a9cde20774f65e815c"
+        }
+      },
+      {
+        "source": "a14b131ed72b51439cb76c1ec5802fb5f48c1408",
+        "run_id": "49828349710",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "dc784e6b28e3989056b8244276376b9bb52f3902b9db023202258422cd63fdc7",
+        "evidence_sha256": "ddda268069cfd9dd52d4c67d8ef7f74da1313f2923f124f89d7100f68c2445e6",
+        "groups": {
+          "1": "86dfb260d3bff533c2786853fe82e2cd9bb93d0b508c12ec847f97c723d6de27"
+        }
+      },
+      {
+        "source": "1964c3799f17e296ed1b5084c295a492a5b3774c",
+        "run_id": "49865951713",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "30ba42d3ca3e732d60d8ea25393b53560e981319ef5cb6645ed3cce2cbc86c24",
+        "evidence_sha256": "f166d69f9e5d60987bd54c98fb3d3cb27d95856f5309c0e939c394e65f19f357",
+        "groups": {
+          "1": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2"
+        }
+      },
+      {
+        "source": "dc616e13c721ad7e6b0de0bf55682fa8465cb63a",
+        "run_id": "49866412589",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "12dc8c5a7ce97cb3d1bba477513608f8431a8950ada43da9126d34ee3de9c1df",
+        "evidence_sha256": "7d39c2494899eeeeac26157d17d12fc38ce37c405da97bb398a86e3a3d0adad8",
+        "groups": {
+          "1": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99"
+        }
+      },
+      {
+        "source": "dc616e13c721ad7e6b0de0bf55682fa8465cb63a",
+        "run_id": "49866412589",
+        "partition": "YueJingUI",
+        "artifact_sha256": "38637292d07c3fb27d811c02505cb25330482a5e4516a927b1382ac0cfcb15c0",
+        "evidence_sha256": "1d138569634e8777e67b96a431052423b3fb1db3a09910a3f5aa5dbee183139c",
+        "groups": {
+          "1": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
+          "2": "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de",
+          "3": "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd",
+          "4": "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515",
+          "5": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
+          "6": "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7"
+        }
+      },
+      {
+        "source": "9b3fc13bbbc3c47050181c92734b8a042d4ea0ed",
+        "run_id": "49875975322",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "75ba02f88b5f43872f420e6c8a9df1a18b2ef1e8c0faf23345de5025f52a46f8",
+        "evidence_sha256": "642e29a59b2aeaf8193e2541de4d721ec9adfac6259ee2c7acb127ba6a5b2eed",
+        "groups": {
+          "1": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        7
+        6
       ],
       "YueJingUI": [
-        44,
         23,
+        44,
+        33,
+        36,
+        38,
+        52
+      ],
+      "YueJingUI-2": [
         18,
+        46,
         20,
         21,
-        46,
-        52
+        30,
+        34,
+        47,
+        48
       ]
-    },
-    "impact": {
-      "base": "07147224dea133ae0a09224e27d79873966a3f2f",
-      "tree": "326fc6e9ff3273c90049831ee621ecf0a2f2093df98d7dea425ccac4c564d37e",
-      "paths": [],
-      "extra": [
-        [
-          "ReaderDomainTests/StoryModelExecutionTests.swift",
-          "vectorMemoryDefaultsToNoLookup"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges"
-        ],
-        [
-          "YueJingHostTests/EPUBReaderHostTests.swift",
-          "epubCompatibilityLayoutKeepsOriginalPreferenceAndClassifiesStyleLimits"
-        ],
-        [
-          "YueJingHostTests/BookSearchExcerptTests.swift",
-          "highlightKeepsLiteralUTF16AndCompleteGraphemes"
-        ],
-        [
-          "YueJingHostTests/StoryPluginContentImportTests.swift",
-          "builtinCopiesSurviveReuseAndRecoverAfterClearing"
-        ],
-        [
-          "YueJingHostTests/ReaderBookmarkTests.swift",
-          "bookmarkVisibleCaptureAndMutationsDoNotSaveProgress"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryColdLaunchFromExploreAndReentry"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testTavernComponentNoticesExpandFromSettingsAndReturn"
-        ]
-      ],
-      "groups": {
-        "selected": {
-          "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b": [
-            "Requested or previously unsuccessful invocation"
-          ],
-          "20cb405d376a5faa6b4e0f7fb82bdea8a7250d729f4e505fbf68666d36cfe0ea": [
-            "Requested or previously unsuccessful invocation"
-          ]
-        },
-        "omitted": {
-          "b4aa924ccc5f415909700c835c8f5f76b91893a9b58171fd38c0b07d9dbd06b9": "Outside reviewed changes and requested retries",
-          "f53977391aba887c8485b32cc03744dd8ff5e53d1b9828a9cde20774f65e815c": "Outside reviewed changes and requested retries",
-          "86dfb260d3bff533c2786853fe82e2cd9bb93d0b508c12ec847f97c723d6de27": "Outside reviewed changes and requested retries",
-          "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99": "Outside reviewed changes and requested retries",
-          "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7": "Outside reviewed changes and requested retries",
-          "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5": "Outside reviewed changes and requested retries",
-          "a7b0777454eecffe4916f6f16e08a2d35af34f0407d81fba075b2cc8b8e9b50e": "Outside reviewed changes and requested retries",
-          "b363c27262c217827d55d00c2363eb63cbef080002faceb8359a4c1aa8e49fd2": "Outside reviewed changes and requested retries",
-          "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7": "Outside reviewed changes and requested retries",
-          "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204": "Outside reviewed changes and requested retries",
-          "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444": "Outside reviewed changes and requested retries",
-          "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2": "Outside reviewed changes and requested retries",
-          "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5": "Outside reviewed changes and requested retries",
-          "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2": "Outside reviewed changes and requested retries",
-          "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3": "Outside reviewed changes and requested retries",
-          "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7": "Outside reviewed changes and requested retries",
-          "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d": "Outside reviewed changes and requested retries",
-          "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112": "Outside reviewed changes and requested retries",
-          "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea": "Outside reviewed changes and requested retries",
-          "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1": "Outside reviewed changes and requested retries",
-          "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5": "Outside reviewed changes and requested retries",
-          "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de": "Outside reviewed changes and requested retries",
-          "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4": "Outside reviewed changes and requested retries",
-          "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c": "Outside reviewed changes and requested retries",
-          "e50c3bc173c880e00648b0ded35f383d2accda1aee9eee735f3e62c3991661a5": "Outside reviewed changes and requested retries",
-          "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd": "Outside reviewed changes and requested retries",
-          "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1": "Outside reviewed changes and requested retries",
-          "4d27c039dc2de998479b2e0b7605501ab21cd9b223b7661a63e95ed9d7eec9ad": "Outside reviewed changes and requested retries",
-          "48594a6141ab017d1d0f0a59da5d231bfbdb92bfcf0a7f46401ccd1bf9313a8f": "Outside reviewed changes and requested retries",
-          "81e66f3e2e72587902b87c6bc560e312f630163e452c073e0bb9d0d4b2b29663": "Outside reviewed changes and requested retries",
-          "5db26c62ddb1f4d8e64debbf6d71d55933a029fd23471b35f109313959034e94": "Outside reviewed changes and requested retries",
-          "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab": "Outside reviewed changes and requested retries",
-          "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e": "Outside reviewed changes and requested retries",
-          "7604bacde04b39d32f3fea52d8c442e49bae7058ab7489ef86f6c88becc2956a": "Outside reviewed changes and requested retries",
-          "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515": "Outside reviewed changes and requested retries",
-          "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f": "Outside reviewed changes and requested retries",
-          "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6": "Outside reviewed changes and requested retries",
-          "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7": "Outside reviewed changes and requested retries",
-          "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391": "Outside reviewed changes and requested retries",
-          "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62": "Outside reviewed changes and requested retries",
-          "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f": "Outside reviewed changes and requested retries",
-          "dc47d6d413cbf13522bec86052f8b2208f4907b5e166aa53c44a35fc73b258aa": "Outside reviewed changes and requested retries",
-          "84f395c9f87dea522f3a913212554e568abb9abf358b5e8bfee9aaf3d5d66d6a": "Outside reviewed changes and requested retries",
-          "9b7f982bba35d82f82135044193aa198132b77032ebe71a7145f83d7c333b3e7": "Outside reviewed changes and requested retries",
-          "259417afd9229fbd7f98e6b2f3ed0f29dfaf99d9af376c2644de4272f133ae74": "Outside reviewed changes and requested retries"
-        },
-        "outside_regression": {
-          "YueJingEPUBUITests/EPUBFontPickerUITests.swift": [
-            "testRevisedCardOpensFilesAndReturns"
-          ],
-          "TXTCoreTests/TXTChapterTests.swift": [
-            "wholeLineHeadingsPreservePreambleAndOriginalBytes",
-            "proseAndLongLinesAreNotSilentlyTurnedIntoHeadings",
-            "consecutiveAndTerminalHeadingsHaveNoEmptyPhantomSection"
-          ],
-          "TXTCoreTests/TXTEncodingTests.swift": [
-            "autoDetectsASCIIUTF8AndGBCompatibleText",
-            "gb18030FourByteScalarSurvivesEveryChunkSplit",
-            "utf16BOMEndianAndSurrogatePairsAreStrict",
-            "ambiguousBytesRequireExplicitChoiceWithPreview",
-            "malformedBytesNeverBecomeReplacementCharacters",
-            "documentIdentityPreservesSourceAndVersionMeaning",
-            "gbkConversionStagesSeparateLegacyIdentifierFromCP936",
-            "gbkKnownMappingsPreserveStrictRoundTripAcrossChunks",
-            "gbkAmbiguityPreviewRetainsExplicitChoice",
-            "gbkRejectsMalformedAndGB18030OnlySequences"
-          ],
-          "TXTCoreTests/TXTMappingTests.swift": [
-            "utf8ChunkBoundariesAndNewlinesKeepExactCoordinates",
-            "emptyAndBOMOnlyDocumentsHaveOneContentBoundary",
-            "rangesRejectInvalidBoundariesAndOverflow",
-            "utf8BOMIsExcludedAndCombiningScalarsAreNotComposed"
-          ],
-          "TXTCoreTests/TXTPaginationTests.swift": [
-            "nativeCoreTextPagesAdvanceAndCoverEveryUTF16Unit",
-            "invalidOrUnusableGeometryFailsInsteadOfLooping"
-          ],
-          "TXTCoreTests/TXTStorageTests.swift": [
-            "utf8CheckpointsKeepMixedScalarAndCRLFBoundariesAcrossChunks",
-            "utf16CheckpointsPreserveSurrogatesAndFourByteCRLFSteps",
-            "gbCheckpointsKeepStrictScalarWidthsAndNormalizedNewlines",
-            "streamingVersionHashKeepsExistingByteSequenceForEveryEncoding",
-            "automaticCandidatesDiscardLateFailuresAndCompareBeyondPreview",
-            "streamedChapterLinesPreserveBlankLinesAndTerminalHeading"
-          ],
-          "TXTCoreTests/TXTBlockDecoderTests.swift": [
-            "mixedGBWidthsNewlinesAndTinyChunksMatchFrozenScalarDecoder",
-            "malformedAndTruncatedGBSequencesKeepEncodingAndFirstAbsoluteOffset",
-            "anEarlierMappingFailureIsNotHiddenByALaterStructuralFailure",
-            "unicodeBOMSurrogatesAutomaticChoicesAndInvalidChunksRemainIdentical",
-            "canonicalBlocksReduceConverterCallsWithoutChangingAnyCoordinateOrVersion",
-            "largeAndTinyInputBlocksKeepTheHardBoundAndScalarReference"
-          ],
-          "ProcessingReuseMeasurementTests/ProcessingReuseMeasurementTests.swift": [
-            "syntheticImportFirstOpenReopenAndNewServiceColdCache"
-          ],
-          "YueJingUITests/ReadingFlowUITests.swift": [
-            "testSettingsCloseThenScrollExitAndReopenSameAndOtherBook",
-            "testReaderThemeDoesNotChangeShelfEnvironment",
-            "testV1MissingAppearanceDefaultsToInkAndManualMistSurvivesRelaunch",
-            "testFrameReportTracksShelfAndClearsWithDeveloperMode",
-            "testStoryWorldLocalPlanBecomesNewsWithoutInventingAScene",
-            "testStorySettingsDirectoryPinsALegacyPersonToTheHand",
-            "testStoryCinemaArtAndTasteCanBeExploredWithoutSaving",
-            "testDirectoryPagingCurrentChapterAndReentryAfterSettings",
-            "testFullViewportStaysStableAndLongAndShortBookLastLinesFit",
-            "testAccessibilityFontLeavesExitAndPanelControlsReachable",
-            "testTypographySliderPresetsAndConfirmedRestore",
-            "testTypographyAndChapterSurviveProcessRelaunch",
-            "testOtherAppRoundTripRestoresCentralTapAndWindowUpdates",
-            "testBookmarksPersistIsolateAndJumpAfterRelaunch",
-            "testNearbyBookmarksKeepIndependentNamesAndExactJumps",
-            "testExistingBookmarkCancellationAndConfirmedDeletion",
-            "testBookmarksAccessibilityCloseAndConfirmedDeletion",
-            "testAutoReadingToolbarStartsChangesPaceAndPauses"
-          ],
-          "YueJingCanvasTests/ReadingCanvasRenderingTests.swift": [
-            "dirtyRegionCoversTheSentinelInEveryThemeAndPreservesOutsidePixels",
-            "reuseRemovesOldInkAndAccessibilityActionsWithoutResettingTheTheme",
-            "fractionalResizeRerasterizesToTheSameImageAsAFreshCanvas"
-          ],
-          "TXTCorePerformanceTests/TXTLargeFilePerformanceTests.swift": [
-            "automaticDecodeAndChaptersBaseline"
-          ],
-          "YueJingEPUBUITests/EPUBFlowUITests.swift": [
-            "testEPUBFirstContentVisibleSmoke",
-            "testEPUBShelfCoverAndDirectoryCrossChapterNavigation",
-            "testEPUBProgressSurvivesExitAndProcessRelaunch",
-            "testEPUBTypographyNoCoverFallbackAndTXTIsolation",
-            "testEPUBDirectoryControlsRecoverAfterCancelReopenAndForeground",
-            "testTXTSearchResultJumpsToMatchingText",
-            "testEPUBSearchResultJumpsToMatchingText",
-            "testShelfTitleSearchPreservesFilterAcrossReadCancelAndDelete"
-          ]
-        },
-        "outside_reason": "Not part of the grouped version plan. Review dedicated targets separately."
-      }
-    },
-    "single_mac": true
+    }
   }
 }
