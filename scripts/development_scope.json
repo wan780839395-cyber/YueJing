@@ -341,15 +341,16 @@
     "history": [],
     "jobs": {
       "ReaderDomain": [
-        4
+        7
       ],
       "YueJingUI": [
-        25,
-        27,
-        31,
-        40,
-        41,
-        43
+        44,
+        23,
+        18,
+        20,
+        21,
+        46,
+        52
       ]
     },
     "impact": {
@@ -358,55 +359,62 @@
       "paths": [],
       "extra": [
         [
-          "ReaderDomainTests/StoryBookConnectionTests.swift",
-          "chapterAttachmentForksInPlaceInHistoryWithoutChangingSourceOrProgress"
+          "ReaderDomainTests/StoryModelExecutionTests.swift",
+          "vectorMemoryDefaultsToNoLookup"
         ],
         [
           "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryHTMLChoiceFillsAndReplacesDraftWithoutSending"
+          "testStoryPresetTimelineKeepsEditedEntryVisibleAndPersistsBothChanges"
+        ],
+        [
+          "YueJingHostTests/EPUBReaderHostTests.swift",
+          "epubCompatibilityLayoutKeepsOriginalPreferenceAndClassifiesStyleLimits"
+        ],
+        [
+          "YueJingHostTests/BookSearchExcerptTests.swift",
+          "highlightKeepsLiteralUTF16AndCompleteGraphemes"
+        ],
+        [
+          "YueJingHostTests/StoryPluginContentImportTests.swift",
+          "builtinCopiesSurviveReuseAndRecoverAfterClearing"
+        ],
+        [
+          "YueJingHostTests/ReaderBookmarkTests.swift",
+          "bookmarkVisibleCaptureAndMutationsDoNotSaveProgress"
         ],
         [
           "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryOrbOpensAuthorMenuWithoutPressingItsButton"
+          "testStoryColdLaunchFromExploreAndReentry"
         ],
         [
           "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryHandFanTravelsToOneCardThenBackAndDrawsTheIndicatedPerson"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryDraftEditorPreservesUnsentChangesOnReopen"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryPluginSettingsNavigateMountedTabsAndSaveAcrossRelaunch"
-        ],
-        [
-          "YueJingUITests/ReadingFlowUITests.swift",
-          "testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch"
+          "testTavernComponentNoticesExpandFromSettingsAndReturn"
         ]
       ],
       "groups": {
         "selected": {
-          "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99": [
+          "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23": [
             "Requested or previously unsuccessful invocation"
           ],
-          "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1": [
+          "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee": [
             "Requested or previously unsuccessful invocation"
           ],
-          "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de": [
+          "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309": [
             "Requested or previously unsuccessful invocation"
           ],
-          "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd": [
+          "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de": [
             "Requested or previously unsuccessful invocation"
           ],
-          "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515": [
+          "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4": [
             "Requested or previously unsuccessful invocation"
           ],
-          "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f": [
+          "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82": [
             "Requested or previously unsuccessful invocation"
           ],
-          "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7": [
+          "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b": [
+            "Requested or previously unsuccessful invocation"
+          ],
+          "20cb405d376a5faa6b4e0f7fb82bdea8a7250d729f4e505fbf68666d36cfe0ea": [
             "Requested or previously unsuccessful invocation"
           ]
         },
@@ -414,9 +422,9 @@
           "b4aa924ccc5f415909700c835c8f5f76b91893a9b58171fd38c0b07d9dbd06b9": "Outside reviewed changes and requested retries",
           "f53977391aba887c8485b32cc03744dd8ff5e53d1b9828a9cde20774f65e815c": "Outside reviewed changes and requested retries",
           "86dfb260d3bff533c2786853fe82e2cd9bb93d0b508c12ec847f97c723d6de27": "Outside reviewed changes and requested retries",
+          "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99": "Outside reviewed changes and requested retries",
           "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7": "Outside reviewed changes and requested retries",
           "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5": "Outside reviewed changes and requested retries",
-          "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23": "Outside reviewed changes and requested retries",
           "a7b0777454eecffe4916f6f16e08a2d35af34f0407d81fba075b2cc8b8e9b50e": "Outside reviewed changes and requested retries",
           "b363c27262c217827d55d00c2363eb63cbef080002faceb8359a4c1aa8e49fd2": "Outside reviewed changes and requested retries",
           "31a2f698e348847c500ed533a2f40643d016ebf522f8583ef46ebc04434c1aa7": "Outside reviewed changes and requested retries",
@@ -427,17 +435,16 @@
           "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2": "Outside reviewed changes and requested retries",
           "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3": "Outside reviewed changes and requested retries",
           "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7": "Outside reviewed changes and requested retries",
-          "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee": "Outside reviewed changes and requested retries",
           "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d": "Outside reviewed changes and requested retries",
-          "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309": "Outside reviewed changes and requested retries",
-          "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de": "Outside reviewed changes and requested retries",
           "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112": "Outside reviewed changes and requested retries",
-          "feddf0c1b87134e6ffa6d4607676e3ece423e11d57f2ceace9f4d01d8f08baa4": "Outside reviewed changes and requested retries",
           "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea": "Outside reviewed changes and requested retries",
+          "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1": "Outside reviewed changes and requested retries",
           "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5": "Outside reviewed changes and requested retries",
+          "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de": "Outside reviewed changes and requested retries",
           "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4": "Outside reviewed changes and requested retries",
           "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c": "Outside reviewed changes and requested retries",
           "e50c3bc173c880e00648b0ded35f383d2accda1aee9eee735f3e62c3991661a5": "Outside reviewed changes and requested retries",
+          "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd": "Outside reviewed changes and requested retries",
           "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1": "Outside reviewed changes and requested retries",
           "4d27c039dc2de998479b2e0b7605501ab21cd9b223b7661a63e95ed9d7eec9ad": "Outside reviewed changes and requested retries",
           "48594a6141ab017d1d0f0a59da5d231bfbdb92bfcf0a7f46401ccd1bf9313a8f": "Outside reviewed changes and requested retries",
@@ -446,16 +453,16 @@
           "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab": "Outside reviewed changes and requested retries",
           "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e": "Outside reviewed changes and requested retries",
           "7604bacde04b39d32f3fea52d8c442e49bae7058ab7489ef86f6c88becc2956a": "Outside reviewed changes and requested retries",
+          "d40499affbf330ee0281af47236683628a24667b7c88f4239d9924dc3331f515": "Outside reviewed changes and requested retries",
+          "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f": "Outside reviewed changes and requested retries",
           "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6": "Outside reviewed changes and requested retries",
-          "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82": "Outside reviewed changes and requested retries",
+          "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7": "Outside reviewed changes and requested retries",
           "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391": "Outside reviewed changes and requested retries",
-          "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b": "Outside reviewed changes and requested retries",
           "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62": "Outside reviewed changes and requested retries",
           "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f": "Outside reviewed changes and requested retries",
           "dc47d6d413cbf13522bec86052f8b2208f4907b5e166aa53c44a35fc73b258aa": "Outside reviewed changes and requested retries",
           "84f395c9f87dea522f3a913212554e568abb9abf358b5e8bfee9aaf3d5d66d6a": "Outside reviewed changes and requested retries",
           "9b7f982bba35d82f82135044193aa198132b77032ebe71a7145f83d7c333b3e7": "Outside reviewed changes and requested retries",
-          "20cb405d376a5faa6b4e0f7fb82bdea8a7250d729f4e505fbf68666d36cfe0ea": "Outside reviewed changes and requested retries",
           "259417afd9229fbd7f98e6b2f3ed0f29dfaf99d9af376c2644de4272f133ae74": "Outside reviewed changes and requested retries"
         },
         "outside_regression": {
