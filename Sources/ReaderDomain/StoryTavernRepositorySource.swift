@@ -8,7 +8,8 @@ public extension StoryTavernRemoteInstaller {
     ) async throws -> [StoryRemotePluginInstallResult] {
         let source = try await repositorySource(input, fetch: fetch)
         try Task.checkCancellation()
-        return try await prepareForOpenHost(from: source, fetch: fetch)
+        let requested = resourceURL(input.trimmingCharacters(in: .whitespacesAndNewlines))
+        return try await prepareForOpenHost(from: source, including: [], standaloneURL: requested, fetch: fetch)
     }
 
     internal static func repositorySource(_ input: String, fetch: Fetch) async throws -> String {

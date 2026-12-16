@@ -25,7 +25,7 @@ extension LibraryService {
     }
 
     /// Read only a user-picked local/provider file; no bookmarks, logs or networking.
-    public func importStoryPreset(from url: URL) async throws -> StoryPresetVersion {
+    public func importStoryPreset(from url: URL, allowNewRegex: Bool? = nil) async throws -> StoryPresetVersion {
         guard url.isFileURL, url.pathExtension.lowercased() == "json" else { throw StoryPresetStorageError.invalidFile }
         let bytes = try Self.readPresetFile(url)
         try Task.checkCancellation()
@@ -39,7 +39,19 @@ extension LibraryService {
             version.issues.append("请先选择要使用的提示词排序组。")
             version.summary = .init(id: version.summary.id, name: version.summary.name, canSelect: false)
         }
-        return try await store.saveStoryPreset(version)
+        // Insert only. An identical import still belongs to the saved snapshot.
+        return try await store.saveStoryPreset(version.applyingInitialRegexChoice(allowNewRegex))
+    }
+
+    /// Only the player's selection in the workshop can decide an older, pending
+    /// version. Display, automatic activation and script proposals are read-only.
+    public func storyPresetForPlayerSelection(id: String, allowNewRegex: Bool) async throws -> StoryPresetVersion {
+        let current = try await store.storyPreset(id: id)
+        guard current.summary.canSelect else { throw StoryPresetStorageError.blocked }
+        let selected = current.applyingInitialRegexChoice(allowNewRegex)
+        guard selected.presetRegexAuthorization != current.presetRegexAuthorization else { return current }
+        try Task.checkCancellation()
+        return try await store.editStoryPreset(selected, replacing: current)
     }
 
     public func updateStoryPresetVersion(_ version: StoryPresetVersion) async throws -> StoryPresetVersion {

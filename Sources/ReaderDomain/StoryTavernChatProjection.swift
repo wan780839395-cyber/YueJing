@@ -113,7 +113,7 @@ public struct StoryTavernChatProjection: Equatable, Sendable {
                     "name": name, "role": user ? "user" : "assistant", "is_user": user, "is_system": false,
                     "mes": text, "message": text, "action": turn.userText ?? "",
                     "data": readOnly ? [String: Any]() : turn.messageVariables(isUser: user),
-                    "swipe_id": user ? 0 : (envelope?.swipeIndex ?? 0),
+                    "swipe_id": turn.messageSwipeIndex(isUser: user),
                     "extra": extra
                 ]
                 if readOnly { row["is_hearing_projection"] = true }

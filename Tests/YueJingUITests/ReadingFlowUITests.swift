@@ -700,17 +700,55 @@ final class ReadingFlowUITests: XCTestCase {
         return app.scrollViews["story.preset.detail"].firstMatch
     }
 
-    // A newly imported preset must ask. Each decision survives closing the
-    // app, and a previous refusal never prevents a user from granting later.
+    @MainActor private func checkPresetRegexStatus(_ title: String, in app: XCUIApplication,
+                                                   file: StaticString = #filePath, line: UInt = #line) {
+        let label = app.descendants(matching: .any)["story.preset.regex.status"].firstMatch
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == 1 AND label == %@", title), object: label)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed, file: file, line: line)
+    }
+
+    // Merely viewing an existing undecided preset changes nothing. The visible
+    // default applies on selection, and cannot override a later revocation.
+    @MainActor func testStoryFirstPresetSelectionShowsTheDefaultAndKeepsRevocation() {
+        withFixture(v1Fixture: "presetConsent") { app in
+            var scroll = self.openPresetDetail(app)
+            let initial = app.switches["story.preset.regex.initial"].firstMatch
+            let pick = app.buttons["story.preset.detail.pick"].firstMatch
+            self.revealForTap(initial, in: scroll)
+            XCTAssertEqual(initial.value as? String, "1")
+            self.checkPresetRegexStatus("预设正则待授权", in: app)
+            self.revealForTap(pick, in: scroll)
+            XCTAssertEqual(pick.label, "设为全局预设")
+            pick.tap()
+            self.checkPresetRegexStatus("已允许本预设正则", in: app)
+            app.terminate()
+            app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
+            app.launch()
+            scroll = self.openPresetDetail(app)
+            self.checkPresetRegexStatus("已允许本预设正则", in: app)
+            XCTAssertFalse(initial.exists)
+            let revoke = app.buttons["story.preset.regex.deny"].firstMatch
+            self.revealForTap(revoke, in: scroll)
+            revoke.tap()
+            self.checkPresetRegexStatus("未允许本预设正则", in: app)
+            for (before, after) in [("取消全局预设", "设为全局预设"), ("设为全局预设", "取消全局预设")] {
+                self.revealForTap(pick, in: scroll)
+                XCTAssertEqual(pick.label, before)
+                pick.tap()
+                let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", after), object: pick)
+                XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
+                self.checkPresetRegexStatus("未允许本预设正则", in: app)
+                XCTAssertFalse(initial.exists)
+            }
+        }
+    }
+
+    // A legacy pending choice remains editable. Each decision survives closing
+    // the app, and a previous refusal never prevents a user from granting later.
     @MainActor func testStoryPresetRegexRefusalGrantAndRevocationSurviveRelaunch() {
         withFixture(v1Fixture: "presetConsent") { app in
-            @MainActor func checkStatus(_ title: String) {
-                let label = app.descendants(matching: .any)["story.preset.regex.status"].firstMatch
-                let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == 1 AND label == %@", title), object: label)
-                XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
-            }
             var scroll = self.openPresetDetail(app)
-            checkStatus("预设正则待授权")
+            self.checkPresetRegexStatus("预设正则待授权", in: app)
             for (action, label, expected) in [
                 ("deny", "不允许", "未允许本预设正则"),
                 ("allow", "允许使用", "已允许本预设正则"),
@@ -720,12 +758,12 @@ final class ReadingFlowUITests: XCTestCase {
                 self.revealForTap(button, in: scroll)
                 XCTAssertEqual(button.label, label)
                 button.tap()
-                checkStatus(expected)
+                self.checkPresetRegexStatus(expected, in: app)
                 app.terminate()
                 app.launchEnvironment["YUEJING_UI_TEST_REOPEN"] = "1"
                 app.launch()
                 scroll = self.openPresetDetail(app)
-                checkStatus(expected)
+                self.checkPresetRegexStatus(expected, in: app)
             }
         }
     }
@@ -850,6 +888,40 @@ final class ReadingFlowUITests: XCTestCase {
         edit.tap()
         XCTAssertTrue(app.scrollViews["story.plugin.options.form"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.webViews.firstMatch.exists, "原生设置不应同时读出下方的网页控件")
+    }
+
+    // The author button is on the live document, not a native command. Closing
+    // and reopening through the shared tools menu must neither reset nor replay it.
+    @MainActor func testStoryOrbOpensAuthorMenuWithoutPressingItsButton() {
+        withFixture(v1Fixture: "pluginSettings") { app in
+            openHandFixtureStory(app)
+            let orb = app.buttons["story.floatingOrb.button"]
+            let drawer = app.scrollViews["story.floatingOrb.menu"]
+            let done = app.buttons["story.plugin.panel.done"]
+            let web = app.webViews.firstMatch
+            for (index, suffix) in ["plugin.yj-settings-wren", "tools"].enumerated() {
+                waitHittable(orb)
+                orb.tap()
+                let item = app.buttons["story.floatingOrb." + suffix]
+                revealForTap(item, in: drawer)
+                item.tap()
+                let button = web.buttons["鸣钟 \(index) 次"]
+                waitHittable(button, timeout: 25)
+                if index == 0 {
+                    button.tap()
+                    waitHittable(web.buttons["鸣钟 1 次"])
+                    let native = app.segmentedControls["story.plugin.options.mode"].buttons["阅境设置"]
+                    waitHittable(native)
+                    native.tap()
+                    XCTAssertTrue(app.scrollViews["story.plugin.options.form"].waitForExistence(timeout: 10))
+                    XCTAssertFalse(web.exists)
+                }
+                waitHittable(done)
+                done.tap()
+                waitHittable(orb)
+                XCTAssertFalse(web.exists)
+            }
+        }
     }
 
     // A real extension vetoes the first edit and rejects the next Promise.
@@ -1442,6 +1514,52 @@ final class ReadingFlowUITests: XCTestCase {
                 orb.tap()
                 XCTAssertEqual(app.state, .runningForeground)
             }
+        }
+    }
+
+    // A source inspection must leave the live author's control exactly as
+    // the reader left it. Neither the long press nor dismissal is a tap.
+    @MainActor func testStoryMixedPanelsRevealAndInspectSourceWithoutResettingThePage() {
+        withFixture(v1Fixture: "mixedPanels") { app in
+            let explore = app.buttons["library.tab.explore"]
+            waitHittable(explore); explore.tap()
+            let hub = app.buttons["library.planned.entry.aiStory"]
+            revealSetting(hub, app, in: app.scrollViews.firstMatch); hub.tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                "story.session.item.", "合成看潮人")).element
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            revealForTap(row, in: app.scrollViews.firstMatch); row.tap()
+            let prose = app.scrollViews.containing(.any, identifier: "story.session.role").firstMatch
+            let buttons = app.webViews.buttons
+            let reveal = buttons["查看心语"]
+            XCTAssertTrue(reveal.waitForExistence(timeout: 60))
+            revealForTap(reveal, in: prose)
+            XCTAssertFalse(buttons["再等潮落"].exists)
+            reveal.tap()
+            let thought = buttons["再等潮落"]
+            waitHittable(thought); thought.tap()
+            waitHittable(reveal)
+            let journal = app.webViews.descendants(matching: .any)
+                .matching(NSPredicate(format: "label == %@", "港口行记")).firstMatch
+            revealForTap(journal, in: prose); journal.tap()
+            XCTAssertTrue(app.webViews.staticTexts["帆影归来"].waitForExistence(timeout: 10))
+            let lamp = buttons["点灯 0 次"]
+            revealForTap(lamp, in: prose); lamp.tap()
+            let lit = buttons["点灯 1 次"]
+            waitHittable(lit)
+            XCTAssertFalse(app.staticTexts["前端视图"].exists)
+            XCTAssertFalse(app.buttons["story.htmlBlock.mode.source"].exists)
+            lit.press(forDuration: 1)
+            let source = app.buttons["查看源码"]
+            waitHittable(source); source.tap()
+            let copy = app.buttons["story.htmlBlock.copySource"]
+            waitHittable(copy); copy.tap()
+            XCTAssertEqual(copy.label, "已复制")
+            let done = app.buttons["story.htmlBlock.mode.render"]
+            waitHittable(done); done.tap()
+            waitHittable(lit); lit.tap()
+            waitHittable(buttons["点灯 2 次"])
+            XCTAssertTrue(app.webViews.staticTexts["帆影归来"].exists)
         }
     }
 

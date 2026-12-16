@@ -128,7 +128,7 @@ public enum StoryPresetDiagnostics: Sendable {
         var inner = false, html = false
         for segment in StoryFrontendBlockParser.split(parsed.prose) {
             switch segment {
-            case .html: html = true
+            case .html, .inlineHTML: html = true
             case .prose(let text), .comment(let text), .details(_, let text):
                 inner = inner || StoryProseInlineParser.parse(text).contains { if case .innerThought = $0 { return true }; return false }
             }

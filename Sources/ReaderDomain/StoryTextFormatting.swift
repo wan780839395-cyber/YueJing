@@ -206,7 +206,7 @@ public enum StoryTurnSummaryRecap {
     public static func summary(in narration: String) -> String? {
         let visible = StoryMemoryProtocol.visiblePrefix(narration)
         let prose = StoryThinkingExtractor.extract(from: visible, allowUnclosed: true).prose
-        let parts = StoryFrontendBlockParser.split(prose).compactMap { segment -> String? in
+        let parts = StoryFrontendBlockParser.recapSegments(in: prose).compactMap { segment -> String? in
             guard case let .details(summary, body) = segment,
                   ["剧情小总结", "剧情总结", "本幕总结"].contains(summary.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
             let text = StoryFrontendBlockParser.narrativeProse(in: body)

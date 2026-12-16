@@ -190,9 +190,9 @@ public enum StoryTavernRemoteInstaller {
     }
 
     static func prepareForOpenHost(
-        from rawURL: String, including roots: Set<String>, fetch: Fetch
+        from rawURL: String, including roots: Set<String>, standaloneURL: URL? = nil, fetch: Fetch
     ) async throws -> [StoryRemotePluginInstallResult] {
-        let results = try await inspectAll(from: rawURL, bridgeNativeSuite: false, fetch: fetch)
+        let results = try await inspectAll(from: rawURL, bridgeNativeSuite: false, standaloneURL: standaloneURL, fetch: fetch)
         var installable: [StoryRemotePluginInstallResult] = []
         var lastError: Error?
         for item in results {
@@ -203,7 +203,7 @@ public enum StoryTavernRemoteInstaller {
                 let enabled = StoryDeclarativePluginSpec(
                     id: s.id,
                     name: s.name,
-                    enabled: item.format == .tavernHelperScript ? s.enabled : true,
+                    enabled: item.format == .tavernHelperScript || item.format == .declarativeSpec ? s.enabled : true,
                     tools: s.tools,
                     rules: s.rules,
                     scriptSource: s.scriptSource
@@ -249,7 +249,7 @@ public enum StoryTavernRemoteInstaller {
     }
 
     private static func inspectAll(
-        from rawURL: String, bridgeNativeSuite: Bool, fetch: Fetch
+        from rawURL: String, bridgeNativeSuite: Bool, standaloneURL: URL? = nil, fetch: Fetch
     ) async throws -> [StoryRemotePluginInstallResult] {
         let candidates = try resolveURLCandidates(from: rawURL)
         for (index, url) in candidates.enumerated() {
@@ -269,7 +269,7 @@ public enum StoryTavernRemoteInstaller {
                 throw StoryPluginRemoteFetchError.htmlPageReturned(host: url.host ?? "")
             }
             if ["js", "mjs"].contains(url.pathExtension.lowercased()) {
-                let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
+                let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text, standaloneURL: standaloneURL ?? url)
                 return [.init(spec: mapping.spec, sourceURL: url.absoluteString, version: nil,
                               unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil, format: mapping.format,
                               scriptButtons: mapping.scriptButtons, info: mapping.info, manifestEntry: url.absoluteString)]
@@ -307,7 +307,7 @@ public enum StoryTavernRemoteInstaller {
                 ? "Remote Plugin"
                 : url.deletingPathExtension().lastPathComponent
             if !trimmedHead.hasPrefix("{"), !trimmedHead.hasPrefix("[") {
-                let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
+                let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text, standaloneURL: standaloneURL ?? url)
                 return [.init(spec: mapping.spec, sourceURL: url.absoluteString, version: nil,
                               unmappedFeatures: mapping.unmappedFeatures, isManifestPlugin: false, matchedBuiltinSuite: nil,
                               format: mapping.format, scriptButtons: mapping.scriptButtons, info: mapping.info)]

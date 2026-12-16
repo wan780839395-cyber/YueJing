@@ -176,7 +176,8 @@ public enum StoryDeclarativePluginStorage {
     }
 
     private static func source(_ spec: StoryDeclarativePluginSpec?) -> String? {
-        guard let raw = spec?.scriptSource, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let raw = spec?.scriptSource,
+              raw.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else { return nil }
         return raw
     }
 
@@ -228,6 +229,27 @@ public enum StoryDeclarativePluginStorage {
                 rules: spec.rules,
                 scriptSource: nil
             )
+        }
+    }
+
+    public struct PanelEntry: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let title: String
+    }
+
+    /// A menu is only an index. Never load every script, migrate old installs or
+    /// infer a plugin's identity from a button label while opening the theater.
+    public static func panelEntries(defaults: UserDefaults = .standard, directory: URL? = nil) -> [PanelEntry] {
+        storageLock.lock(); defer { storageLock.unlock() }
+        guard let data = defaults.data(forKey: defaultsKey),
+              let specs = try? JSONDecoder().decode([StoryDeclarativePluginSpec].self, from: data) else { return [] }
+        let flags = defaults.dictionary(forKey: hasScriptMapKey) as? [String: Bool] ?? [:]
+        var seen = Set<String>()
+        return specs.compactMap { spec in
+            guard spec.enabled, !StoryTavernLibrary.isLibrary(spec.id), seen.insert(spec.id).inserted,
+                  source(spec) != nil || (flags[spec.id] == true && FileManager.default.fileExists(
+                    atPath: scriptFileURL(forPluginID: spec.id, directory: directory).path)) else { return nil }
+            return PanelEntry(id: spec.id, title: spec.name.isEmpty ? spec.id : spec.name)
         }
     }
 
@@ -309,13 +331,13 @@ public enum StoryDeclarativePluginStorage {
         return hydrated
     }
 
-    /// Installation is separate from consent. Never trust an imported enabled
-    /// bit. An identical reimport preserves the user's existing local choice.
+    /// Only the player's install action can supply enableNew. Files cannot
+    /// opt themselves in. Reimports keep the local choice or revoke on change.
     @discardableResult
     public static func install(
         _ spec: StoryDeclarativePluginSpec, bundle: StoryPluginBundleStorage.Bundle? = nil, version: String? = nil,
         defaults: UserDefaults = .standard, directory: URL? = nil, bundleDirectory: URL? = nil,
-        previousMetadata: Data? = nil, restoring revision: UUID? = nil
+        previousMetadata: Data? = nil, restoring revision: UUID? = nil, enableNew: Bool = false
     ) throws -> StoryDeclarativePluginSpec {
         storageLock.lock(); defer { storageLock.unlock() }
         try Task.checkCancellation()
@@ -332,9 +354,33 @@ public enum StoryDeclarativePluginStorage {
             specs = try JSONDecoder().decode([StoryDeclarativePluginSpec].self, from: previousData)
         }
         let oldScript = fm.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
-        var enabled = false
         var identical = false
         let oldIndex = specs.firstIndex { $0.id == spec.id }
+        var enabled = oldIndex == nil && enableNew && !StoryTavernLibrary.isLibrary(spec.id) && bundle?.library == nil
+        if oldIndex == nil, let incoming, revision == nil,
+           spec.id.hasPrefix("tavern-local:") || spec.id.hasPrefix("tavern-remote:") {
+            // Old standalone installs shared one key. Don't infer an owner from
+            // that key alone or run an identical installation a second time.
+            if let legacy = specs.first(where: { $0.id == "tavern:Tavern Plugin" }) {
+                let url = scriptFileURL(forPluginID: legacy.id, directory: directory)
+                let previous = source(legacy).map { Data($0.utf8) } ?? (flags[legacy.id] == true ? try? Data(contentsOf: url) : nil)
+                if previous == incoming {
+                    var candidate = bundle
+                    candidate?.pluginID = legacy.id
+                    let old = StoryPluginBundleStorage.load(forPluginID: legacy.id, directory: bundleDirectory)
+                    if candidate == old {
+                        return copy(legacy, enabled: legacy.enabled, source: String(data: incoming, encoding: .utf8))
+                    }
+                    enabled = false
+                }
+            }
+            // Two picker copies can have the same name and unrelated code.
+            // Keep both, but don't start a possible upgrade alongside the old one.
+            if spec.id.hasPrefix("tavern-local:"),
+               specs.contains(where: { $0.id.hasPrefix("tavern-local:") && $0.name == spec.name }) {
+                enabled = false
+            }
+        }
         let bundleFile = StoryPluginBundleStorage.bundleFileURL(forPluginID: spec.id, directory: bundleDirectory)
         let versionFile = file.deletingPathExtension().appendingPathExtension("version")
         let archiveFile = rollbackURL(spec.id, directory: directory)
@@ -357,6 +403,11 @@ public enum StoryDeclarativePluginStorage {
                   oldBundle != nil || !fm.fileExists(atPath: bundleFile.path),
                   oldBundle == nil || oldBundle?.pluginID == spec.id else {
                 throw StoryPluginRemoteFetchError.incompleteBundle
+            }
+            if revision == nil, spec.id.hasPrefix("tavern-local:"), let incoming, previousSource == incoming,
+               oldBundle == nil, bundle == nil, version == nil, oldVersion == nil {
+                // A file provider may rename an unchanged copy.
+                return copy(old, enabled: old.enabled, source: spec.scriptSource)
             }
             if revision == nil, previousSource == incoming, versions[spec.id].map({ $0 == versionHash }) ?? true,
                oldBundle == bundle, try sameDefinition(old, spec) {
@@ -401,8 +452,10 @@ public enum StoryDeclarativePluginStorage {
             let event = oldIndex == nil ? "install" : "update"
             if incoming != nil, let bundle, bundle.files[bundle.entryPath] != nil,
                let hooks = bundle.manifest?.hooks, hooks[event] != nil || hooks["enable"] != nil {
-                rows[spec.id] = LifecycleTicket(revision: UUID(), pending: hooks[event] == nil ? [] : [event],
-                                                onEnable: hooks["enable"] != nil)
+                let onEnable = hooks["enable"] != nil
+                var pending = hooks[event] == nil ? [] : [event]
+                if enabled && onEnable { pending.append("enable") }
+                rows[spec.id] = LifecycleTicket(revision: UUID(), pending: pending, onEnable: onEnable)
             } else {
                 rows.removeValue(forKey: spec.id)
             }
@@ -674,7 +727,7 @@ public final class StoryPluginWebStorageStore: @unchecked Sendable {
 /// Multi-file bundle cache (`manifest.css` + relative `.js`/`.json` modules) stored on disk per plugin ID.
 public enum StoryPluginBundleStorage {
     public struct Bundle: Codable, Equatable, Sendable {
-        public let pluginID: String
+        public fileprivate(set) var pluginID: String
         public var entryPath: String
         public var cssText: String?
         public var files: [String: Data]

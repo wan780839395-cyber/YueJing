@@ -40,6 +40,7 @@ struct StoryTavernPackageFile: Identifiable {
 @MainActor
 struct StoryTavernPackageReview: View {
     let file: StoryTavernPackageFile
+    @Binding var enableNew: Bool
     let onInstall: (StoryRemotePluginInstallResult) throws -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -69,7 +70,7 @@ struct StoryTavernPackageReview: View {
                             Text("本地扩展包 · ZIP").font(.caption).foregroundStyle(appearance.secondary)
                         }
                     }
-                    Text("只在本机解析清单和依赖。安装不会运行新脚本。启用前请核对来源和脚本内容。")
+                    Text("只在本机解析清单和依赖。安装前请核对来源和脚本内容。")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let package, package.manifests.count > 1 {
                         Picker("选择扩展", selection: Binding(get: { request?.path ?? "" }, set: { path in choose(path) })) {
@@ -109,8 +110,10 @@ struct StoryTavernPackageReview: View {
                                 .tint(appearance.sealAccent)
                                 .disabled(loading || problem != nil)
                         } else {
+                            StoryNewPluginChoice(enableNew: $enableNew)
                             Button { install(preview) } label: {
-                                Label("安装「\(preview.result.spec.name)」", systemImage: "square.and.arrow.down")
+                                Label((enableNew ? "安装并启用" : "安装") + "「\(preview.result.spec.name)」",
+                                      systemImage: "square.and.arrow.down")
                                     .frame(maxWidth: .infinity, minHeight: 44)
                             }
                                 .buttonStyle(.borderedProminent)

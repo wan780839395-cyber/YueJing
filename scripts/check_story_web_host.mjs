@@ -285,6 +285,9 @@ verify(await box.STscript('/xbgetvar mood')==='Warm | Happy','unnamed key and sl
 ctx.chat=[{name:'guide',is_system:true,mes:'note'},{name:'actor',mes:'aside'}, {name:'player',is_user:true,mes:'action'}];
 verify(box.getChatMessages('-2--1',{role:'assistant'})[0].message_id===1,'negative message range preserves original IDs');
 verify(box.getChatMessages(0)[0].role==='system','system page messages retain their role');
+verify(box.getChatMessages('last-0',{hide_state:'hidden'}).map(m=>m.message_id).join()==='0' &&
+  box.getChatMessages('0-last',{hide_state:'unhidden',role:'user'})[0].message_id===2,
+  'hidden filtering, role and reversed ranges preserve original floor IDs');
 box.setExtensionPrompt('fixture','note',1,2,false,0);
 verify(box.getContext().extensionPrompts.fixture.value==='note','extension prompts visible in context');
 await box.STscript('/send draft');
@@ -649,6 +652,10 @@ for(const manual of [false,true]){
     swipe.send_date==='sample time' && swipe.extra.nested.model==='synthetic' && activeContext.chat[0].swipe_id===0,
     'context exposes only active swipe variables, extra and timestamp');
   const cloned=page.getChatMessages('last')[0];
+  const activeRows=page.getChatMessages('last-1',{include_swipes:true,role:'assistant'});
+  verify(activeRows.length===1 && activeRows[0].message_id===2 && activeRows[0].swipes[2]==='answer' &&
+    Object.keys(activeRows[0].swipes_data).join()==='2' && activeRows[0].swipes_info[2].nested.model==='synthetic',
+    'manual and resident helpers read the same active candidate and keep its original index');
   cloned.extra.nested.model='mutated';
   cloned.variables[2]={isolated:true};
   verify(cloned.data.isolated && !swipe.data.isolated && swipe.extra.nested.model==='synthetic',
@@ -659,6 +666,12 @@ for(const manual of [false,true]){
   verify(page.getVariables('message').state.before===1&&page.getVariables(varsAt('last')).typed[0]===true&&
     page.getVariables(varsAt(-2)).side==='player'&&page.getVariables(varsAt('-1')).side==='speaker',
     'visible message lookup uses last, latest and negative indices with deep copies');
+  const earlierCandidate=page.updateVariablesWith(async d=>{await Promise.resolve();d.otherSwipe=true;},varsAt(-1));
+  page.__yjReplaceChat(snapshot([greeting,player,{...speaker,swipe_id:3}]));
+  await assert.rejects(earlierCandidate,/changed/);
+  verify(!page.getVariables('message').otherSwipe&&!messageWrites().length,
+    'same ID and data in a different candidate cannot accept a pending edit');
+  page.__yjReplaceChat(snapshot([greeting,player,speaker]));
   page.setVariable('state.first',true,varsAt(-1));
   page.insertOrAssignVariables({state:{second:2}},varsAt('last'));
   page.setVariable('local','own',varsAt(1));
@@ -732,6 +745,11 @@ for(const manual of [false,true]){
   live.variables[2].written=5;
   verify(page.getVariables(varsAt(2)).written===5&&await current.saveChat()&&messageState.get(sideKey(speaker)).written===5,
     'direct active swipe changes persist using the pre-edit dictionary');
+  verify(messageWrites().at(-1).swipe_id===2,
+    'the selected reply travels with the native write even if two candidates have the same data');
+  page.__yjApplyMessageEdits([{...speaker,swipe_id:1,data:{stale:1},message:'different candidate'}]);
+  verify(live.data.written===5 && live.mes!=='different candidate',
+    'a late notification from a different swipe cannot change the active text or variables');
   page.setChatMessages([{message_id:2,swipe_id:2,variables:[,,{selected:1}]}]);
   await drain();
   verify(live.data.selected===1&&live.data===live.variables[2]&&messageState.get(sideKey(speaker)).selected===1,

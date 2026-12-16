@@ -197,6 +197,9 @@ struct StoryShotOrder: Codable, Equatable, Sendable {
             case .prose(let value), .comment(let value), .details(_, let value):
                 prose = value
                 html = false
+            case .inlineHTML(_, let fallback):
+                prose = fallback
+                html = true
             case .html(let value):
                 prose = value
                 html = true

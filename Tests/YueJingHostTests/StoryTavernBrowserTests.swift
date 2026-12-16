@@ -331,6 +331,7 @@ struct StoryTavernBrowserTests {
         #expect(result == "lamp|player|reply")
         func write(_ turn: StoryTurn, user: Bool) throws -> StoryHostMessageWrite {
             try #require(StoryHostMessageWrite(["callId": "old", "turn_id": turn.id.uuidString, "is_user": user,
+                                               "swipe_id": turn.messageSwipeIndex(isUser: user),
                                                "previous": [String: Any](), "variables": ["late": 1]]))
         }
         let late = try write(before[0], user: false)
@@ -1287,6 +1288,13 @@ struct StoryTavernBrowserTests {
         #expect(paths.isEmpty)
     }
 
+    // Opening the orb, moving between the author's controls and returning
+    // to the same page must never press a button or reload a plugin.
+    @Test func webKitPluginNavigationLeavesExecutionToThePlayer() async throws {
+        let paths = try await exercise(Self.authorPanelNavigation, includeDOM: true)
+        #expect(paths.isEmpty)
+    }
+
     // A plugin can repurpose the same input without replacing it. Never attach
     // a draft to a control that has left the public form and later returned.
     @Test func webKitPluginFormRetiresEditsWhenAFieldBecomesPrivate() async throws {
@@ -1456,7 +1464,9 @@ struct StoryTavernBrowserTests {
         let key = member.id.uuidString
         let hidden = StoryTurn(id: UUID(), sequence: 1, action: "private", narration: "private",
             envelope: .init(kind: .pair, userHearing: [key: .absent], replyHearing: [key: .report("report")]))
-        let visible = StoryTurn(id: UUID(), sequence: 2, action: "question", narration: "visible")
+        let visible = StoryTurn(id: UUID(), sequence: 2, action: "question", narration: "visible",
+            envelope: .init(kind: .pair, userVariables: Data(#"{"room":"player"}"#.utf8),
+                            replyVariables: Data(#"{"room":"reply"}"#.utf8), swipeIndex: 2))
         let turns = [hidden, visible]
         let cache = StoryInlineChatCache()
         let chat = cache.snapshot(session: session, turns: turns, allowsSharing: true)
@@ -1531,6 +1541,11 @@ struct StoryTavernBrowserTests {
               && getContext().chat[0].mes === '【转述，非亲历】report'
               && getContext().chat[0].is_hearing_projection === true
               && getContext().chat[2].mes === 'visible' && !JSON.stringify(getContext().chat).includes('private')
+              && Object.keys(getVariables({type:'message',message_id:0})).length === 0
+              && getChatMessages('0-last',{role:'user'})[0].message_id === 1
+              && getChatMessages(-1,{include_swipes:true})[0].swipes_data[2].room === 'reply'
+              && getVariables({type:'message',message_id:1}).room === 'player'
+              && getVariables('message').room === 'reply'
               && getVariables().room === 'A' && getVariables('global').room === 'B'
               && getContext().variables.local.get('room') === 'A' && getContext().variables.global.get('room') === 'B'
               && getContext().variables.local.has('room') && !getContext().variables.global.has('missing')
@@ -1557,6 +1572,243 @@ struct StoryTavernBrowserTests {
         #expect(!resumed.interactiveBridgeEnabled && second.attachedWebView !== web)
         cache.clear()
         #expect(!denied.isCurrent)
+    }
+
+    // Empty dynamic panels share their script and style. A stale or failed
+    // navigation must not initialize the panel again or affect its successor.
+    @Test func webKitDynamicPanelKeepsOneDocumentAndReportsOnlyItsOwnFailure() async throws {
+        let mount = "<div id='guest'></div>"
+        let script = "<script>window.opens=(window.opens||0)+1; document.getElementById('guest').textContent='灯火'</script>"
+        let scene = mount + "\n<style>#guest{font-size:18px}</style>\n" + script
+        #expect(StoryFrontendBlockParser.split(scene) == [.html(scene)])
+        #expect(StoryInlinePanelContent(scene).isVisible)
+        let marked = "<span title='[img: 提示]'>夜 [img: 山 [月] 色] 幕</span><span hidden>[img: 私密]</span>"
+        let pieces = StoryFrontendBlockParser.split(marked)
+        try #require(pieces.count == 1)
+        guard case let .inlineHTML(source, fallback) = pieces[0] else {
+            Issue.record("The author’s emphasis should stay in one paragraph")
+            return
+        }
+        let card = StoryInlinePanelContent(source, inlineFallback: fallback)
+        #expect(card.prompts == ["山 [月] 色"] && card.fallback == "夜  幕…")
+        #expect(card.cleanedHTML == "<span title='[img: 提示]'>夜  幕</span><span hidden>[img: 私密]</span>")
+        for hidden in [mount, script, mount + "<!--\(script)-->", mount + "<template>\(script)</template>",
+                       mount + "<script type='application/json'>{}</script>"] {
+            #expect(!StoryInlinePanelContent(hidden).isVisible)
+        }
+        let windowScene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: windowScene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.isHidden = false
+        let host = StoryWKHostContainerView(frame: window.bounds)
+        root.view.addSubview(host)
+        let style = StoryResolvedStyle.resolve(recipe: .standard, base: LibraryAppearance(colorScheme: .light, appAppearance: .mist))
+        let session = UUID()
+        let loaded = XCTestExpectation(description: "Dynamic content measured")
+        var didMeasure = false
+        var failures = 0
+        let coordinator = StorySandboxedWKWebView.Coordinator(interactiveBridgeEnabled: false, minHeight: 1, maxHeight: 2400,
+            onHeightChange: { height in
+                if height > 0 && !didMeasure { didMeasure = true; loaded.fulfill() }
+            }, onBridgeCommand: { _ in Issue.record("A local rendering requested a host write"); return "" })
+        coordinator.onPageFailure = { failures += 1 }
+        defer {
+            coordinator.detachToPool(from: host)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        @MainActor func show() {
+            coordinator.attachOrReload(in: host, sessionID: session, blockID: "guest", html: scene,
+                tokens: StoryHTMLStyleTokens.cached(for: style), interactiveBridgeEnabled: false,
+                branchVariables: [:], globalVariables: [:], latestFloor: 0, projection: nil)
+        }
+        show()
+        let result = await XCTWaiter.fulfillment(of: [loaded], timeout: 20)
+        try #require(result == .completed)
+        let web = try #require(host.attachedWebView)
+        try await requireInlineJS(web, "opens === 1 && document.querySelector('#guest').textContent === '灯火'")
+        show()
+        #expect(host.attachedWebView === web)
+        try await requireInlineJS(web, "opens === 1")
+        // Measured height of 90 consecutive annotated lines at an 18px base.
+        // They scroll with the reader, unlike a full independent application.
+        let prose = StoryHTMLBlockWebView(html: "正文", style: style, interactiveBridgeEnabled: false, inline: true,
+                                           onBridgeCommand: { _ in "" })
+        let panel = StoryHTMLBlockWebView(html: scene, style: style, interactiveBridgeEnabled: false,
+                                           onBridgeCommand: { _ in "" })
+        coordinator.maxHeight = panel.maxHeight
+        coordinator.syncScrollCapability(in: web, measuredHeight: 2672)
+        #expect(web.scrollView.isScrollEnabled)
+        coordinator.maxHeight = prose.maxHeight
+        coordinator.syncScrollCapability(in: web, measuredHeight: 2672)
+        #expect(!web.scrollView.isScrollEnabled)
+        coordinator.syncScrollCapability(in: web, measuredHeight: 23750)
+        #expect(web.scrollView.isScrollEnabled)
+        coordinator.webViewWebContentProcessDidTerminate(WKWebView(frame: .zero, configuration: WKWebViewConfiguration()))
+        #expect(failures == 0)
+        coordinator.webViewWebContentProcessDidTerminate(web)
+        coordinator.webViewWebContentProcessDidTerminate(web)
+        #expect(failures == 1)
+        coordinator.detachToPool(from: host)
+        coordinator.webViewWebContentProcessDidTerminate(web)
+        #expect(failures == 1)
+    }
+
+    @Test func theaterPluginMenuSeparatesNamesSessionsAndReplacementTickets() async throws {
+        let first = "fixture-" + UUID().uuidString
+        let second = "fixture-" + UUID().uuidString
+        let session = UUID()
+        let installation = UUID()
+        let entries = [StoryDeclarativePluginStorage.PanelEntry(id: first, title: "工具"),
+                       StoryDeclarativePluginStorage.PanelEntry(id: second, title: "工具")]
+        StoryDeclarativePluginSettings.installationIDs[first] = installation
+        defer { StoryDeclarativePluginSettings.installationIDs[first] = nil }
+        let shortcuts = StoryTheaterPluginShortcut.shortcuts(for: entries, in: session, versions: [first: installation])
+        #expect(shortcuts.map(\.title) == ["工具 · 1", "工具 · 2"])
+        #expect(shortcuts.map(\.id) == [.plugin(first), .plugin(second)])
+        let combined = shortcuts + [.buttons(in: session), .tools(in: session)]
+        #expect(Set(combined.map(\.id)).count == 4)
+        #expect(Set(combined.map(\.accessibilityID)).count == 4)
+        let item = try #require(shortcuts.first)
+        #expect(item.isCurrent)
+        #expect(item != StoryTheaterPluginShortcut.shortcuts(for: entries, in: UUID(), versions: [first: installation]).first)
+        StoryDeclarativePluginSettings.installationIDs[first] = UUID()
+        #expect(!item.isCurrent)
+        let target = await item.resolve()
+        #expect(target == nil)
+    }
+
+    // Identical text and variables do not give a late web write ownership of
+    // a different candidate. The paired player's message remains shared.
+    @Test func messageVariableReviewTracksTheCandidateMountSessionAndHearingScope() throws {
+        let member = StoryCastMember(name: "Watch")
+        var cast = StoryCast(playerName: "Reader")
+        cast.add(member)
+        cast.speakerID = member.id
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "Lamp", roleKind: .original,
+            roleName: "Reader", premise: "", opening: "", presetID: nil, createdAt: Date(), profile: cast.applying(to: .init()))
+        let id = UUID()
+        func row(_ index: Int) -> StoryTurn {
+            StoryTurn(id: id, sequence: 4, action: "Look", narration: "Sky", envelope: .init(kind: .pair, swipeIndex: index))
+        }
+        let hidden = StoryTurn(id: id, sequence: 4, action: "Look", narration: "Sky",
+            envelope: .init(kind: .pair, swipeIndex: 2, replyHearing: [member.id.uuidString: .report("Clouds")]))
+        let form: [String: Any] = ["mount": "one", "turn_id": id.uuidString, "swipe_id": 2, "is_user": false,
+                                   "previous": [String: Any](), "variables": ["sky": "blue"]]
+        let change = try #require(StoryInlineMessageChange(form, sessionID: session.id, mount: "one"))
+        #expect(change.original(in: [row(2)], session: session) == row(2))
+        #expect(change.original(in: [row(1)], session: session) == nil)
+        #expect(change.original(in: [hidden], session: session) == nil)
+        #expect(StoryInlineMessageChange(form, sessionID: session.id, mount: "two") == nil)
+        let other = try #require(StoryInlineMessageChange(form, sessionID: UUID(), mount: "one"))
+        #expect(other.original(in: [row(2)], session: session) == nil)
+        var player = form
+        player["is_user"] = true
+        player["swipe_id"] = 0
+        let shared = try #require(StoryInlineMessageChange(player, sessionID: session.id, mount: "one"))
+        #expect(shared.original(in: [row(1)], session: session) == row(1))
+        #expect(shared.original(in: [row(2)], session: session) == row(2))
+    }
+
+    // A card embedded in an imported reply is not an enabled extension. Reading
+    // needs no dialogue. Only the approved change may survive a database reopen.
+    @Test func webKitInlineStateEditRequiresReviewAndKeepsTheBranchOnReopen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = LibraryService(store: try LibraryStore(root: root))
+        let chat = try StoryChatJSONL.inspect(Data(#"""
+        {"user_name":"River","character_name":"Oak"}
+        {"name":"River","is_user":true,"mes":"walk","variables":[{"room":"player"}]}
+        {"name":"Oak","mes":"welcome","variables":[{"room":"reply","n":1}]}
+        """#.utf8))
+        let session = try await service.store.importStoryChat(chat, title: "Panel")
+        let turns = try await service.store.storyTurns(sessionID: session.id)
+        let turn = try #require(turns.last)
+        let variables = try await service.store.updateStoryVariables(sessionID: session.id) { $0["room"] = "branch" }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        let view = StoryWKHostContainerView(frame: window.bounds)
+        controller.view.addSubview(view)
+        let cache = StoryInlineChatCache()
+        let snapshot = cache.snapshot(session: session, turns: turns, allowsSharing: true)
+        let style = StoryResolvedStyle.resolve(recipe: .standard, base: LibraryAppearance(colorScheme: .light, appAppearance: .mist))
+        let center = StoryHostPopupCenter.shared
+        try #require(center.activePopup == nil)
+        var attempts = 0
+        let coordinator = StorySandboxedWKWebView.Coordinator(interactiveBridgeEnabled: true, minHeight: 80, maxHeight: 2400,
+            onHeightChange: { _ in }, onBridgeCommand: { request in
+                guard case .messageVariables(let change) = request else {
+                    Issue.record("A message edit was sent as a branch command")
+                    return ""
+                }
+                attempts += 1
+                do {
+                    let saved = try await change.reviewAndSave(service: service) {
+                        change.original(in: turns, session: session)
+                    }
+                    return saved ? "ok" : ""
+                } catch {
+                    Issue.record(error)
+                    return ""
+                }
+            })
+        defer {
+            center.cancelSession(session.id)
+            coordinator.detachToPool(from: view)
+            cache.clear()
+            StoryLiveWKWebViewPool.shared.retireChatPages(sessionID: session.id)
+            window.isHidden = true
+        }
+        let html = """
+        <div>Panel</div><script>
+          window.result = 'reading';
+          const options={type:'message',message_id:getCurrentMessageId()};
+          async function edit(value) {
+            try { await setVariable('room',value,options); window.result='saved'; }
+            catch { window.result='rejected'; }
+          }
+          if (getVariables(options).room==='reply' && getVariables().room==='branch') edit('ignored');
+        </script>
+        """
+        coordinator.attachOrReload(in: view, sessionID: session.id, blockID: "state", html: html,
+            tokens: StoryHTMLStyleTokens.cached(for: style), interactiveBridgeEnabled: true, branchVariables: variables,
+            globalVariables: [:], latestFloor: turn.sequence, projection: snapshot)
+        for (allow, value) in [(false, "ignored"), (true, "kept")] {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while center.activePopup == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            let review = try #require(center.activePopup)
+            try #require(review.kind == .transcript && review.sessionID == session.id)
+            #expect(review.message.contains(value))
+            #expect(try await service.store.storyTurns(sessionID: session.id) == turns)
+            center.finishCurrent(accepted: allow, input: nil)
+            let web = try #require(view.attachedWebView)
+            let state = try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
+                web.__callAsyncJavaScript("""
+                    while(window.result==='reading' && Date.now()<end) await new Promise(r=>setTimeout(r,20));
+                    return [window.result,getVariables('message').room,getVariables().room].join('|');
+                    """, arguments: ["end": Date().addingTimeInterval(10).timeIntervalSince1970 * 1000],
+                    inFrame: nil, in: .page) { result, error in
+                        if let error { reply.resume(throwing: error) }
+                        else { reply.resume(returning: result as? String ?? "") }
+                    }
+            }
+            #expect(state == (allow ? "saved|kept|branch" : "rejected|reply|branch"))
+            if !allow { try await requireInlineJS(web, "window.result='reading'; edit('kept'); true") }
+        }
+        #expect(attempts == 2)
+        let reopened = try LibraryStore(root: root)
+        let saved = try await reopened.storyTurns(sessionID: session.id)
+        let last = try #require(saved.last)
+        #expect(last.id == turn.id && last.narration == turn.narration)
+        #expect(last.messageVariables(isUser: false)["room"] as? String == "kept")
+        #expect(last.messageVariables(isUser: false)["n"] as? Int == 1)
+        #expect(saved.first?.messageVariables(isUser: true)["room"] as? String == "player")
+        #expect(try await reopened.exportStoryVariables(sessionID: session.id).values == variables)
     }
 
     /// A cached page is usable only if the click observer and the page's
@@ -2417,6 +2669,58 @@ struct StoryTavernBrowserTests {
     window.previous('action',()=>window.hits++);
     await emit();
     check(!child() && window.hits===3,'retired frames cannot register again');
+    """#
+
+    private static let authorPanelNavigation = #"""
+    step='author shortcuts';
+    await window.__yjHostDOMReady;
+    const destinations=[], actions=[], boots=[];
+    const make=(parent,id,caption='')=>{
+      const node=document.createElement(caption?'button':'div');
+      node.id=id;node.textContent=caption;
+      if(caption)node.onclick=()=>actions.push(id);
+      node.scrollIntoView=()=>destinations.push(id);
+      parent.append(node);
+      return node;
+    };
+    const menu=make(document.body,'extensionsMenu');
+    const bar=make(document.body,'xb-script-buttons-bar');
+    const settings=document.getElementById('extensions_settings2');
+    const anonymous=make(menu,'anonymous','工具');
+    const shared=make(bar,'shared','命令');
+    window.mountPanel=id=>{
+      boots.push(id);
+      make(settings,id+'-prefs','选项').dataset.pluginId=id;
+      if(id==='north')make(menu,'north-tool','工具');
+    };
+    const runtime=install({},[],[
+      {id:'north',name:'同名',source:"window.mountPanel('north')"},
+      {id:'south',name:'同名',source:"window.mountPanel('south')"}
+    ]);
+    await runtime.boot();
+    runtime.setPanelPresented(true);
+    const late=make(document.body,'floating','工具');
+    late.dataset.pluginId='south';
+    const jump=(id,section,target)=>{
+      const count=destinations.length;
+      check(runtime.revealSettings(id,section)===true && destinations.length===count+1 &&
+        destinations.at(-1)===target,'only locate '+target);
+    };
+    jump('north','author','north-tool');
+    jump('south','author','floating');
+    late.hidden=true;
+    jump('south','author','south-prefs');
+    jump('north','settings','north-prefs');
+    jump(null,'tools','anonymous');
+    jump(null,'buttons','shared');
+    shared.remove();
+    check(!runtime.revealSettings(null,'buttons') && !runtime.revealSettings('gone','author'),'removed entries stay absent');
+    runtime.setPanelPresented(false);runtime.setPanelPresented(true);
+    jump(null,'tools','anonymous');
+    check(!actions.length && boots.length===2 && new Set(boots).size===2,'no clicks or repeated startup');
+    anonymous.click();
+    jump(null,'tools','anonymous');
+    check(actions.join()==='anonymous' && calls===0,'one explicit press');
     """#
 
     private static let changingPrivacy = #"""

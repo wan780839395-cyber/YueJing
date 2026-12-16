@@ -201,7 +201,8 @@ final class StoryHostLiveBridgeState: ObservableObject {
             var changes: [[String: Any]] = []
             for isUser in [true, false] {
                 guard let text = isUser ? updated.userText : updated.assistantText else { continue }
-                var row: [String: Any] = ["turn_id": updated.id.uuidString, "is_user": isUser]
+                var row: [String: Any] = ["turn_id": updated.id.uuidString, "is_user": isUser,
+                                          "swipe_id": updated.messageSwipeIndex(isUser: isUser)]
                 if text != (isUser ? original.userText : original.assistantText) { row["message"] = text }
                 if updated.messageVariablesJSON(isUser: isUser) != original.messageVariablesJSON(isUser: isUser) {
                     row["data"] = updated.messageVariables(isUser: isUser)
@@ -662,10 +663,6 @@ final class StoryPersistentWebHostPool {
         for id in Array(hosts.keys) { release(sessionID: id) }
     }
 
-    func triggerScriptButton(sessionID: UUID, name: String) {
-        existingHost(for: sessionID)?.triggerScriptButton(name: name)
-    }
-
     func prepareGeneration(session: StorySession, requestID: UUID, usesHooks: Bool) {
         guard !Task.isCancelled else { return }
         let target = usesHooks ? host(for: session.id) : existingHost(for: session.id)
@@ -801,6 +798,10 @@ struct StoryHostPanelState: Equatable, Sendable {
     }
 }
 
+enum StoryPluginPanelSection: String {
+    case settings, author, tools, buttons
+}
+
 /// Interactive view used inside `StoryUniversalExtensionsHostSheet` to inspect and interact with
 /// the exact live persistent `WKWebView` running for the active story session.
 @MainActor
@@ -810,6 +811,7 @@ struct StoryPersistentWebHostInteractiveSheet: View {
     let appearance: LibraryAppearance
     var settingsTarget: StoryPluginSettingsTarget? = nil
     var startInOriginal = false
+    var initialSection: StoryPluginPanelSection = .settings
     var temporary = false
     @State private var original: Bool?
     @StateObject private var formModel = StoryPluginFormModel()
@@ -822,6 +824,12 @@ struct StoryPersistentWebHostInteractiveSheet: View {
     @StateObject private var files = StoryPluginFileExport()
     @State private var personaOffer: StoryHostPersonaOffer?
     @ObservedObject private var popupCenter = StoryHostPopupCenter.shared
+
+    private func locate(_ section: StoryPluginPanelSection) {
+        guard let host = StoryPersistentWebHostPool.shared.existingHost(for: sessionID),
+              host.interactiveFiles === files else { return }
+        host.revealPluginSettings(settingsTarget?.id, section: section)
+    }
 
     var body: some View {
         NavigationStack {
@@ -857,6 +865,7 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                     files: files,
                     native: native,
                     originalPlugin: settingsTarget?.id,
+                    initialSection: initialSection,
                     onStatus: { [ticket = panel.attempt] msg in
                         if ticket == panel.attempt { statusText = msg }
                     },
@@ -905,6 +914,20 @@ struct StoryPersistentWebHostInteractiveSheet: View {
                             personaOffer = offer
                         }
                         .disabled(!ready)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Menu {
+                            if settingsTarget != nil {
+                                Button("作者入口") { locate(.author) }
+                            }
+                            Button("原版工具") { locate(.tools) }
+                            Button("脚本按钮") { locate(.buttons) }
+                            Button("插件设置") { locate(.settings) }
+                        } label: {
+                            Label("面板导航", systemImage: "list.bullet")
+                        }
+                        .disabled(!ready)
+                        .accessibilityIdentifier("story.plugin.panel.sections")
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -999,6 +1022,7 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
     let files: StoryPluginFileExport
     let native: Bool
     let originalPlugin: String?
+    let initialSection: StoryPluginPanelSection
     let onStatus: (String) -> Void
     let onDocument: (StoryHostPanelState.Event) -> Void
 
@@ -1043,7 +1067,9 @@ private struct StoryPersistentWebHostInteractiveRepresentable: UIViewRepresentab
                 container.isHidden = false
                 coordinator.ready = true
                 mount.showOriginal(!coordinator.native)
-                if !coordinator.native, let originalPlugin { host.revealPluginSettings(originalPlugin) }
+                if !coordinator.native, originalPlugin != nil || initialSection != .settings {
+                    host.revealPluginSettings(originalPlugin, section: initialSection)
+                }
                 host.interactiveDocumentHandler = { [weak mount, weak coordinator] event in
                     guard let mount, let coordinator else { return }
                     switch event {
@@ -4970,6 +4996,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             #xb-script-buttons-bar:empty { display: none; }
             .xb-script-btn {
               appearance: none;
+              min-height: 44px;
               border: 1px solid rgba(130, 155, 255, 0.35);
               background: rgba(98, 125, 255, 0.18);
               color: #eef1f8;
@@ -4981,6 +5008,9 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             }
             #extensions_settings, #extensions_settings2, #extensionsMenu {
               margin-top: 8px;
+            }
+            #extensionsMenu :where(.list-group-item.interactable) {
+              min-height: 44px;
             }
           </style>
           <script>
@@ -6869,10 +6899,24 @@ extension StoryPersistentWebHost {
         }
     }
 
-    fileprivate func revealPluginSettings(_ id: String) {
-        guard isPageLoaded, isInteractivePresented, workspace == nil, !webView.isHidden else { return }
-        let name = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(id)
-        runScriptIgnoringResult("window.__yjRuntime?.revealSettings?.(" + name + ");")
+    fileprivate func revealPluginSettings(_ id: String?, section: StoryPluginPanelSection = .settings) {
+        guard isPageLoaded, isInteractivePresented, workspace == nil, !webView.isHidden,
+              let owner = interactiveFiles else { return }
+        let name = id.map { StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral($0) } ?? "null"
+        let document = pageID
+        let script = "window.__yjRuntime?.revealSettings?.(\(name),'\(section.rawValue)')"
+        webView.evaluateJavaScript(script) { [weak self, weak owner] result, _ in
+            guard let self, let owner, self.interactiveFiles === owner, self.pageID == document,
+                  self.isInteractivePresented, !self.webView.isHidden, self.startupErrors.isEmpty else { return }
+            guard result as? Bool != true else { return }
+            let notice: String = switch section {
+            case .author: "暂未找到独立入口，可从面板导航查看原版工具和脚本按钮。"
+            case .tools: "当前页面还没有原版工具。"
+            case .buttons: "当前页面还没有可用的脚本按钮。"
+            case .settings: "未找到可定位的设置区。请在原版面板查看。"
+            }
+            self.interactiveNoticeHandler?(notice)
+        }
     }
 
     func observePluginSettings(_ model: StoryPluginFormModel, owner: StoryPluginFileExport) -> String? {

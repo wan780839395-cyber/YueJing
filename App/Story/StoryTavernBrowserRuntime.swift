@@ -1070,7 +1070,7 @@ enum StoryTavernBrowserRuntime {
           if (!reply?.saved) report('messageState','message');
           return !!reply?.saved;
         }
-        write.done=call({type:'replaceMessageVariables',turn_id:String(row.turn_id),is_user:!!row.is_user,
+        write.done=call({type:'replaceMessageVariables',turn_id:String(row.turn_id),is_user:!!row.is_user,swipe_id:write.swipe,
               previous,variables:next}).then(finish,()=>finish(null));
         refreshHostBindings('isChatSaving');
         return copy(next);
@@ -1395,7 +1395,7 @@ enum StoryTavernBrowserRuntime {
       window.__yjApplyMessageEdits=edits=>{
         for (const edit of edits || []) {
           const key=messageKey(edit), row=messageByKey(key);
-          if (!row || readOnlyMessage(row) || readOnlyMessage(edit)) continue;
+          if (!row || readOnlyMessage(row) || readOnlyMessage(edit) || (edit.swipe_id ?? 0)!==row.swipe_id) continue;
           if (dictionary(edit.data) && !pendingMessages.has(key)) {
             row.data=copy(edit.data);
             messageBases.set(row,copy(edit.data));
@@ -1502,8 +1502,9 @@ enum StoryTavernBrowserRuntime {
           const vars = getVariables(opts);
           if (typeof fn !== 'function') return vars;
           const message=messageScope(opts);
-          if (message && readOnlyMessage(messageAt(opts))) {report('hearing','message');return vars;}
-          const key=message ? messageKey(messageAt(opts)) : null;
+          const original=message ? messageAt(opts) : null;
+          if (message && readOnlyMessage(original)) {report('hearing','message');return vars;}
+          const key=messageKey(original), swipe=original?.swipe_id;
           const snapshot=message ? JSON.stringify(vars) : '';
           const res = fn(vars);
           const finish = v => {
@@ -1511,7 +1512,7 @@ enum StoryTavernBrowserRuntime {
             if (!message) return replaceVariables(values,opts);
             const live=messageByKey(key);
             if (!live || readOnlyMessage(live)) return {};
-            if (JSON.stringify(messageData(live))!==snapshot) throw new Error('Message variables changed');
+            if (live.swipe_id!==swipe || JSON.stringify(messageData(live))!==snapshot) throw new Error('Message variables changed');
             return writeMessage(live,values);
           };
           return res && typeof res.then === 'function' ? res.then(finish) : finish(res);
@@ -3243,13 +3244,29 @@ enum StoryTavernBrowserRuntime {
           if (parts) {
             const index=i=>i==='last'?n-1:Number(i)<0 ? n+Number(i) : Number(i);
             first=index(parts[1]);last=index(parts[2] ?? parts[1]);
+            if (first>last) [first,last]=[last,first];
           }
         }
-        return chat.flatMap((m,i)=>{
-          const role=m.role || (m.is_system?'system':m.is_user?'user':'assistant');
-          if (i<first || i>last || (opts?.role && opts.role!=='all' && opts.role!==role)) return [];
-          return [bindMessage({...m,role,message_id:i,message:m.mes ?? m.message ?? '',is_hidden:!!m.is_hidden})];
-        });
+        const results=[];
+        for (let i=Math.max(0,first);i<=Math.min(last,n-1);i++) {
+          const m=chat[i];
+          if (!m) continue;
+          const role=m.extra?.type==='narrator'?'system':m.role || (m.is_system?'system':m.is_user?'user':'assistant');
+          const hidden=!!(m.is_hidden ?? m.is_system);
+          if (opts?.role && opts.role!=='all' && opts.role!==role) continue;
+          if (opts?.hide_state && opts.hide_state!=='all' && (opts.hide_state==='hidden')!==hidden) continue;
+          const item=bindMessage({...m,role,message_id:i,message:m.mes ?? m.message ?? '',is_hidden:hidden});
+          // Keep the active index without exposing any other candidate.
+          item.swipes=[];
+          item.swipes[item.swipe_id]=item.message;
+          item.swipes_data=item.variables;
+          if (opts?.include_swipes) {
+            item.swipes_info=[];
+            item.swipes_info[item.swipe_id]=item.extra;
+          }
+          results.push(item);
+        }
+        return results;
       };
       helper.getChatMessages=window.getChatMessages=getChatMessages;
       if (typeof original.setChatMessages==='function') helper.setChatMessages=window.setChatMessages=items=>{
@@ -10502,12 +10519,38 @@ enum StoryTavernBrowserRuntime {
           } catch (_) {return refuse();}
           finally {busy=false;}
         }
-        function reveal(id) {
+        const childrenOf=id=>Array.from(window.document?.getElementById?.(id)?.children || []);
+        function visibleEntry(node) {
+          if(!node || node.closest('[hidden],[inert],[aria-hidden="true"],script,style,template'))return false;
+          const style=getComputedStyle(node);
+          return style.visibility!=='hidden' && (node.getClientRects().length>0 ||
+            (style.display==='contents' && Array.from(node.children).some(visibleEntry)));
+        }
+        function reveal(id,section='settings') {
+          // Only locate existing controls. An asynchronous, anonymous menu item
+          // belongs to the shared menu, never to a package guessed from its text.
+          const jump=node=>{
+            if(!node)return false;
+            node.scrollIntoView?.({block:'start',behavior:'auto'});
+            return true;
+          };
+          if(section==='buttons')return jump(childrenOf('xb-script-buttons-bar').find(visibleEntry));
+          if(section==='tools')return jump(childrenOf('extensionsMenu').find(visibleEntry));
+          if(id==null)return jump(roots().find(visibleEntry));
           const matches=[...loaded].filter(item=>item.id===id);
-          if(matches.length!==1)return;
-          const root=rootsFor(matches[0]).find(node=>node.matches('.inline-drawer') ||
-            node.querySelector('.inline-drawer,'+selector));
-          if(!root || root.closest('[hidden],[inert],[aria-hidden="true"]'))return;
+          if(matches.length!==1)return false;
+          const item=matches[0];
+          if(section==='author') {
+            const identified='[data-extension],[data-plugin-id],[data-extension-id]';
+            const owned=node=>(node.matches(identified)?belongs(node,item):owners.get(node)===item);
+            const direct=childrenOf('extensionsMenu').find(node=>owned(node) && visibleEntry(node));
+            if(direct)return jump(direct);
+            const floating=Array.from(document.querySelectorAll(identified)).find(node=>
+              !node.closest('#chat,'+containers) && owned(node) && visibleEntry(node));
+            if(floating)return jump(floating);
+          }
+          const root=rootsFor(item).find(visibleEntry);
+          if(!root)return false;
           const drawer=root.matches('.inline-drawer')?root:root.querySelector('.inline-drawer');
           const header=drawer?.querySelector('.inline-drawer-toggle');
           const content=drawer?.querySelector('.inline-drawer-content');
@@ -10520,14 +10563,15 @@ enum StoryTavernBrowserRuntime {
             icon?.classList.remove('down','fa-circle-chevron-down');
             icon?.classList.add('up','fa-circle-chevron-up');
           }
-          root.scrollIntoView?.({block:'start',behavior:'auto'});
+          return jump(root);
         }
         // Claim only the synchronous part of a known invocation. Never span
         // an import, a promise or a timer: another plugin may mount meanwhile.
         function during(item,invoke) {
-          const before=new Set(roots());
+          const before=new Set([...roots(),...childrenOf('extensionsMenu')]);
           const result=invoke();
-          for(const root of roots())if(!before.has(root) && !owners.has(root))owners.set(root,item);
+          for(const root of [...roots(),...childrenOf('extensionsMenu')])
+            if(!before.has(root) && !owners.has(root))owners.set(root,item);
           return result;
         }
         return {register,pause,stop,exchange,reveal,during,

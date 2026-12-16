@@ -156,6 +156,7 @@ struct StoryPluginSettingsSheet: View {
     let service: LibraryService?
     let appearance: LibraryAppearance
     var startInOriginal = false
+    var initialSection: StoryPluginPanelSection = .settings
 
     @Environment(\.dismiss) private var dismiss
     @State private var selected: UUID?
@@ -166,7 +167,8 @@ struct StoryPluginSettingsSheet: View {
         if let current = sessionID ?? selected {
             StoryPersistentWebHostInteractiveSheet(
                 sessionID: current, service: service, appearance: appearance,
-                settingsTarget: target, startInOriginal: startInOriginal, temporary: sessionID == nil
+                settingsTarget: target, startInOriginal: startInOriginal, initialSection: initialSection,
+                temporary: sessionID == nil
             )
         } else {
             NavigationStack {

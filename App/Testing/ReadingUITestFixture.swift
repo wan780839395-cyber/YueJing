@@ -36,7 +36,8 @@ enum ReadingUITestFixture {
     @MainActor static let appearanceDefaults: UserDefaults? = {
         let env = ProcessInfo.processInfo.environment
         let fixture = env["YUEJING_UI_TEST_V1"]
-        guard fixture == "appearance" || fixture == "inlineChoice" || fixture == "orbDrag"
+        guard fixture == "appearance" || fixture == "inlineChoice" || fixture == "mixedPanels" || fixture == "orbDrag"
+                || fixture == "presetConsent"
                 || StoryTurnUITestFixture.requested else { return nil }
         guard let raw = env["YUEJING_UI_TEST_SESSION"], let id = UUID(uuidString: raw),
               let defaults = UserDefaults(suiteName: "dev.yuejing.uitest.\(id.uuidString)") else {
@@ -46,6 +47,8 @@ enum ReadingUITestFixture {
             defaults.set(false, forKey: StoryFateDiceSettings.enabledKey)
             return defaults
         }
+        // Exercise the player's fresh defaults, isolated from other launches.
+        if fixture == "mixedPanels" || fixture == "presetConsent" { return defaults }
         if fixture == "inlineChoice" {
             defaults.set(true, forKey: StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey)
             defaults.set(true, forKey: StoryXiaoBaiXRuntimeSettings.interactiveBridgeEnabledKey)
@@ -197,6 +200,26 @@ enum ReadingUITestFixture {
             secret.dossier.isPinned = true
             StoryCharacterVisualStore.save([player] + visitors + [departed, secret], sessionID: scene.id)
         }
+        if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "mixedPanels" {
+            guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
+                throw FixtureError.missingBook
+            }
+            let opening = """
+            她说<span role="button" aria-expanded="false" tabindex="0" title="查看心语" style="color:transparent;background:currentColor;padding:10px;">再等潮落</span>，点亮了灯。
+            <details><summary><span>港口<span>行记</span></span></summary>帆影归来</details>
+            <div id="lamps"></div>
+            <script>
+            const lamp = document.createElement('button');
+            let count = 0;
+            lamp.textContent = '点灯 0 次';
+            lamp.style.minHeight = '48px';
+            lamp.addEventListener('click', () => { lamp.textContent = '点灯 ' + (++count) + ' 次'; });
+            document.getElementById('lamps').appendChild(lamp);
+            </script>
+            """
+            _ = try await service.startStory(book: book, roleKind: .original, roleName: "合成看潮人",
+                                              premise: "", profile: nil, customOpening: opening)
+        }
         if ProcessInfo.processInfo.environment["YUEJING_UI_TEST_V1"] == "inlineChoice" {
             guard let book = try await service.store.books().first(where: { $0.title == "UITest-Short-B" }) else {
                 throw FixtureError.missingBook
@@ -295,6 +318,16 @@ enum ReadingUITestFixture {
               }
             }]});
             document.getElementById('extensions_settings2').appendChild(root);
+            const menu=document.getElementById('extensionsMenu');
+            if(menu) {
+              const entry=document.createElement('button');
+              let visits=0;
+              entry.type='button';
+              entry.dataset.pluginId=root.dataset.pluginId;
+              entry.textContent='鸣钟 0 次';
+              entry.onclick=()=>{entry.textContent='鸣钟 '+(++visits)+' 次';};
+              menu.append(entry);
+            }
             """#)
         guard StoryDeclarativePluginStorage.saveAll([plugin], defaults: isolated) else { throw FixtureError.invalidSession }
         let defaults = UserDefaults.standard

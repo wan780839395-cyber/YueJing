@@ -1829,6 +1829,15 @@ struct StoryTimelineTests {
         let wrapped = "<UpdateVariable><Analysis>说明</Analysis>" + bare + "</UpdateVariable>"
         #expect(StoryMessagePatch.blocks(in: bare) == [payload])
         #expect(StoryMessagePatch.blocks(in: wrapped) == [payload])
+        let literal = #"[{"op":"add","path":"/quote","value":"<span hidden>原样保留</span>"}]"#
+        let patch = "<JSONPatch>" + literal + "</JSONPatch>"
+        let update = "<UpdateVariable><Analysis>说明</Analysis>" + patch + "</UpdateVariable>"
+        #expect(StoryMessagePatch.blocks(in: patch) == [literal])
+        #expect(StoryMessagePatch.blocks(in: update) == [literal])
+        let example = "<span hidden>" + patch + "</span><div>" + update + "</div>"
+        #expect(StoryMessagePatch.blocks(in: example).isEmpty)
+        #expect(StoryMessagePatch.blocks(in: example + update) == [literal])
+        #expect(StoryFrontendBlockParser.narrativeProse(in: "正文" + update) == "正文")
     }
 
     @Test func concurrentGlobalMergesRetainUnrelatedKeysAndNeverResurrectDeletes() throws {

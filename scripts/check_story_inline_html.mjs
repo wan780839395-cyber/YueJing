@@ -11,7 +11,9 @@ const assert = Object.fromEntries(['ok', 'equal', 'deepEqual', 'match'].map(name
 }]));
 
 const swift = readFileSync(new URL('../App/Story/StoryHTMLBlockWebView.swift', import.meta.url), 'utf8');
-const observer = new vm.Script(swift.split('static let heightObserverUserScript: String = """')[1].split('"""')[0]);
+const maximumHeight = swift.match(/static let maximumAutomaticHeight = ([\d_]+)/)[1].replaceAll('_','');
+const observer = new vm.Script(swift.split('static let heightObserverUserScript: String = """')[1].split('"""')[0]
+  .replace('\\(maximumAutomaticHeight)',maximumHeight));
 
 function element(height, tagName = 'DIV') {
   return {
@@ -353,6 +355,100 @@ async function bridge(enabled) {
   }
 }
 
+// A reader can use a state panel on an earlier floor while a newer reply
+// arrives. Neither a read nor an edit of that state may touch chat variables.
+async function messageScopes(enabled) {
+  const posts=[];
+  const w=vm.createContext({__yjInlineMount:'floor',document:{readyState:'loading',addEventListener(){},getElementById(){}},
+    webkit:{messageHandlers:{yjSTscript:{postMessage:m=>posts.push(m)}}}});
+  w.window=w;
+  new vm.Script(bridgeProgram(enabled)).runInContext(w);
+  const player={turn_id:'pair',sequence:2,is_user:true,mes:'',data:{name:'player'},extra:{image:'held.png'}};
+  const reply={turn_id:'pair',sequence:2,swipe_id:2,mes:'reply',data:{name:'reply',stats:{n:3,items:['a']}},extra:{source:{n:1}}};
+  const report={turn_id:'report',sequence:1,is_hearing_projection:true,mes:'report',data:{x:1},extra:{x:1},swipe_id:9};
+  const initial=[{turn_id:'greeting',sequence:0,mes:'first'},report,player,reply];
+  const scope={type:'message',message_id:-1};
+  const sync=rows=>w.__yjSyncVariables({name:'chat',stats:{n:5}},{name:'world'},2,{current:3,chat:structuredClone(rows)});
+  sync(initial);
+  const rows=w.getChatMessages('0-last',{role:'user'});
+  assert.ok(Array.isArray(rows));
+  if (!enabled) {
+    assert.equal(rows.length,0);
+    assert.equal(Object.keys(w.getVariables(scope)).length,0);
+    await w.replaceVariables({name:'not allowed'},scope);
+    await w.setVariable('name','not allowed',scope);
+    assert.equal(posts.length,0);
+    return;
+  }
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].message_id,2);
+  assert.equal(rows[0].message,'');
+  assert.equal(rows[0].extra.image,'held.png');
+  assert.equal(w.getChatMessages('*',{hide_state:'hidden'}).length,0);
+  assert.equal((await w.TavernHelper.getChatMessages('last-2',{hide_state:'unhidden'})).length,2);
+  assert.equal(w.getChatMessages('garbage').length,0);
+  const detached=w.getChatMessages('-2--1',{role:'assistant',include_swipes:true})[0];
+  assert.equal(detached.message_id,3);
+  assert.equal(detached.data,detached.variables[2]);
+  assert.equal(detached.swipes[2],'reply');
+  assert.deepEqual(Object.keys(detached.swipes_data),['2']);
+  detached.swipes_info[2].source.n=2;
+  detached.data.stats.n=999;
+  assert.equal(w.getContext().chat[3].extra.source.n,1);
+  assert.equal(w.getContext().chat[3].variables[2].stats.n,3);
+  assert.equal(w.getVariables('message').name,'reply');
+  assert.equal(w.getVariables({type:'message',id:'-2'}).name,'player');
+  assert.equal(w.getVariables({type:'message',message_id:'latest'}).name,'reply');
+  assert.equal(w.getVariables('global').name,'world');
+  assert.equal(w.getVariables().name,'chat');
+  assert.equal(w.getVariable('stats.n',scope),3);
+  for (const opts of ['preset','script','extension','character','other',{...scope,message_id:1},{...scope,message_id:4}]) {
+    assert.equal(Object.keys(w.getVariables(opts)).length,0);
+    await strict.rejects(w.replaceVariables({name:'blocked'},opts));
+    await strict.rejects(w.setVariable('name','blocked',opts));
+  }
+  await strict.rejects(w.replaceVariables({ok:true},{...scope,message_id:0}));
+  await w.replaceVariables(w.getVariables(scope),scope);
+  assert.equal(posts.length,0);
+  const refused=w.insertOrAssignVariables({stats:{n:5}},scope);
+  const proposal=posts.at(-1);
+  assert.equal(proposal.command,'replaceMessageVariables');
+  assert.equal(proposal.form.previous.stats.n,3);
+  assert.equal(proposal.form.variables.stats.items[0],'a');
+  assert.equal(proposal.form.variables.stats.n,5);
+  assert.equal(proposal.form.mount,'floor');
+  w.__yjResolveSTscript(proposal.id,'');
+  await strict.rejects(refused,/not saved/);
+  assert.equal(w.getVariables(scope).stats.n,3);
+  const pending=w.updateVariablesWith(async draft=>{ await Promise.resolve(); draft.stats.items.push('b'); },scope);
+  w.__yjReplaceChat(structuredClone([...initial.slice(1),{turn_id:'new',sequence:3,data:{name:'new'}}]));
+  await new Promise(resolve=>setImmediate(resolve));
+  const accepted=posts.at(-1);
+  assert.equal(accepted.form.turn_id,'pair');
+  assert.equal(accepted.form.is_user,false);
+  assert.equal(accepted.form.swipe_id,2);
+  assert.equal(accepted.form.previous.stats.items.length,1);
+  assert.equal(accepted.form.variables.stats.items.length,2);
+  w.__yjResolveSTscript(accepted.id,'ok');
+  assert.equal((await pending).stats.items.length,2);
+  assert.equal(w.getCurrentMessageId(),2);
+  assert.equal(w.getVariables({...scope,message_id:2}).stats.items.length,2);
+  assert.equal(w.getVariables('message').name,'new');
+  for (const change of [{swipe_id:3},{data:{name:'other writer'}},{is_hearing_projection:true}]) {
+    sync(initial);
+    const delayed=w.updateVariablesWith(async d=>{await Promise.resolve();d.name='late';},scope);
+    sync([...initial.slice(0,-1),{...reply,...change}]);
+    await strict.rejects(delayed);
+  }
+  sync(initial);
+  const old=w.updateVariablesWith(async d=>{await Promise.resolve();d.name='late';},scope);
+  w.__yjInlineMount='new-page';
+  await strict.rejects(old,/replaced/);
+  assert.equal(posts.length,2);
+  assert.equal(w.getVariables().name,'chat');
+  assert.equal(w.getVariables().stats.n,5);
+}
+
 function trustedClick() {
   const program = swift.split('static let clickObserver = """')[1].split('"""')[0];
   const received = [], timers = [];
@@ -383,6 +479,8 @@ if (process.argv.includes('--bridge-source')) {
   page(false);
   await bridge(true);
   await bridge(false);
+  await messageScopes(true);
+  await messageScopes(false);
   trustedClick();
   console.log(`OFFLINE_INLINE_HTML checks=${checks} native=0 network=0`);
 }

@@ -158,6 +158,7 @@ enum StoryVectorMemorySettings {
 /// Keep large script bodies on disk and lightweight plugin metadata in settings.
 enum StoryDeclarativePluginSettings {
     @MainActor static var installationIDs: [String: UUID] = [:]
+    static let enableNewKey = "story.tavern.enableNewPlugins"
     static let storageKey = StoryDeclarativePluginStorage.defaultsKey
     static let suiteMapKey = "story.tavern.declarativePluginSuites"
     static let metadataMapKey = "story.tavern.declarativePluginMetadata"
@@ -212,6 +213,8 @@ enum StoryDeclarativePluginSettings {
         // The entry script can be identical while the extension's module graph changed.
         guard reviewedInstallation == installationIDs[plugin.id] else { throw StoryPluginRemoteFetchError.incompleteBundle }
         let list = try StoryDeclarativePluginStorage.change(plugin, enabled: enabled)
+        // A grant withdrawn and then reissued must not revive an old panel or draft.
+        if enabled != plugin.enabled { installationIDs[plugin.id] = UUID() }
         if enabled != true && plugin.enabled {
             StoryPersistentWebHostPool.shared.revokeLoadedScripts()
         }
@@ -220,8 +223,14 @@ enum StoryDeclarativePluginSettings {
     }
 
     static var scriptNotice: String {
-        let network = StoryPluginBridgeSettings.allowsExternalNetwork() ? "当前允许外部联网。" : "当前已关闭外部联网。"
-        return "仅启用可信脚本。启用后可在进入剧场、发送消息及打开面板时执行，读写本局聊天、提示词和变量。" + network
+        scriptNotice(external: StoryPluginBridgeSettings.allowsExternalNetwork())
+    }
+
+    static func scriptNotice(external: Bool) -> String {
+        let network = external
+            ? "当前脚本可将这些内容发到外部地址。在「兼容运行策略」选「仅本地脚本」可关闭所有脚本的外部联网。"
+            : "当前已关闭脚本的外部联网。"
+        return "仅启用可信脚本。进入剧场、发送消息或打开面板时，脚本可读写本局聊天、提示词和变量。" + network
     }
 
     static func mayOpen(_ plugin: StoryDeclarativePluginSpec) -> Bool {
@@ -1789,6 +1798,24 @@ struct StoryTavernWorkshopView: View {
 
 // MARK: - Plugin List (Level 2)
 
+struct StoryNewPluginChoice: View {
+    @Binding var enableNew: Bool
+    @AppStorage(StoryPluginBridgeSettings.allowExternalNetworkKey) private var external = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("安装时启用新插件", isOn: $enableNew)
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("story.tavern.plugins.enableNew")
+            Text(enableNew ? StoryDeclarativePluginSettings.scriptNotice(external: external) : "新增插件只保存，以后可在列表中启用。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// Second-level plugin directory pushed from `StoryTavernWorkshopView`.
 /// Structured so additional native plugins can be mounted with dedicated settings views.
 @MainActor
@@ -1799,6 +1826,7 @@ struct StoryPluginListView: View {
     var workshopOffer: StoryPluginWorkshopOffer? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    @AppStorage(StoryDeclarativePluginSettings.enableNewKey) private var enableNew = true
     @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
     private enum FeedbackTone {
         case success
@@ -1811,6 +1839,13 @@ struct StoryPluginListView: View {
     @State private var pluginSuiteMap: [String: String] = [:]
     @State private var pluginMetadataMap: [String: StoryDeclarativePluginSettings.PluginImportMetadata] = [:]
     @State private var pluginLoadTask: Task<Void, Never>?
+    private struct ScriptImport: Identifiable {
+        let id = UUID()
+        let url: URL
+        let enableNew: Bool
+        let installations: [String: UUID]
+    }
+    @State private var scriptImport: ScriptImport?
 
     private enum PluginListRoute: Hashable {
         case xiaoBaiXSettings
@@ -1918,7 +1953,11 @@ struct StoryPluginListView: View {
                 }
             }
         }
+        .task(id: scriptImport?.id) {
+            if let scriptImport { await finishScriptImport(scriptImport) }
+        }
         .onDisappear {
+            scriptImport = nil
             pluginLoadTask?.cancel()
             pluginLoadTask = nil
         }
@@ -1945,8 +1984,8 @@ struct StoryPluginListView: View {
     }
 
     private func remoteForm(offer: StoryPluginWorkshopOffer? = nil) -> some View {
-        StoryRemotePluginInstallSheet(appearance: appearance, offer: offer) { results in
-            try handleRemoteInstallResults(results)
+        StoryRemotePluginInstallSheet(appearance: appearance, offer: offer) { results, enable in
+            try handleRemoteInstallResults(results, enableNew: enable)
             if let receipt = results.first?.repositoryReceipt, let summary = importFeedbackMessage {
                 importFeedbackMessage = summary + receipt
             }
@@ -1986,11 +2025,11 @@ struct StoryPluginListView: View {
             StoryTavernLibraryReview(file: file, install: installLibrary)
         }
         .sheet(item: $localPluginJSON) { file in
-            StoryTavernJSONReview(file: file, install: installJSONPlugins)
+            StoryTavernJSONReview(file: file, enableNew: $enableNew, install: installJSONPlugins)
         }
         .sheet(item: $localPackage) { file in
-            StoryTavernPackageReview(file: file) { result in
-                try handleSingleRemoteInstallResult(result, local: true)
+            StoryTavernPackageReview(file: file, enableNew: $enableNew) { result in
+                try handleSingleRemoteInstallResult(result, local: true, enableNew: enableNew)
             }
         }
         .sheet(isPresented: $isPresentingRemoteInstallSheet) {
@@ -2012,12 +2051,21 @@ struct StoryPluginListView: View {
         let columns = dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible(minimum: 0))] :
             [GridItem(.adaptive(minimum: 142), spacing: 10, alignment: .top)]
         return VStack(alignment: .leading, spacing: 12) {
-            YueSectionTitle(title: "添加扩展", detail: "按文件类型选入口。启用前请核对作者和权限。", appearance: appearance)
+            YueSectionTitle(title: "添加扩展", detail: "原样重导保留开关。替换版本和共享库需单独启用。", appearance: appearance)
+            StoryNewPluginChoice(enableNew: $enableNew)
             LazyVGrid(columns: columns, spacing: 10) {
                 importPluginJsonButton
                 importPackageButton
                 installFromURLButton
                 mapPluginScriptButton
+            }
+            if scriptImport != nil {
+                StoryFittingRow {
+                    ProgressView("正在检查脚本…")
+                    Button("取消导入") { scriptImport = nil }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("story.tavern.plugins.cancelScript")
+                }
             }
             importLibraryButton
             universalExtensionsHostButton
@@ -2149,14 +2197,16 @@ struct StoryPluginListView: View {
             importErrorMessage = nil
             importFeedbackMessage = nil
             importFeedbackIsNotice = false
+            let requested = enableNew
             pickerHandoff.present(kind: .pluginScript, allowedExtensions: ["js", "mjs", "txt", "json"]) { _, outcome in
-                handlePluginScriptPickerOutcome(outcome)
+                handlePluginScriptPickerOutcome(outcome, enableNew: requested && enableNew)
             }
         } label: {
-            StoryWorkshopInstallLabel(title: "导入脚本", detail: "静态映射 JS 等文件", symbol: "curlybraces", appearance: appearance)
+            StoryWorkshopInstallLabel(title: enableNew ? "导入并启用新脚本" : "导入脚本", detail: enableNew ? "JS 等脚本 · 仅选择可信来源" : "仅保存 JS 等脚本",
+                                      symbol: "curlybraces", appearance: appearance)
         }
         .buttonStyle(YuePressStyle())
-        .disabled(pickerHandoff.isPresenting)
+        .disabled(pickerHandoff.isPresenting || scriptImport != nil)
         .accessibilityIdentifier("story.tavern.plugins.mapScript")
     }
 
@@ -2593,14 +2643,15 @@ struct StoryPluginListView: View {
         unmappedFeatures: [String],
         scriptButtons: [String],
         info: String?,
-        highlights: [String]? = nil
+        highlights: [String]? = nil,
+        preparedTier: StoryPluginCompatibilityTier? = nil
     ) -> StoryDeclarativePluginSettings.PluginImportMetadata {
-        let tier = StoryTavernPluginMapper.compatibilityTier(
+        let tier = preparedTier ?? StoryTavernPluginMapper.compatibilityTier(
             for: spec,
             unmappedFeatures: unmappedFeatures,
             format: format
         )
-        let hasScript = !(spec.scriptSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasScript = spec.scriptSource?.contains { !$0.isWhitespace } == true
         return StoryDeclarativePluginSettings.PluginImportMetadata(
             format: format,
             unmappedFeatures: unmappedFeatures,
@@ -2662,7 +2713,8 @@ struct StoryPluginListView: View {
         do {
             for item in items {
                 let mapping = item.mapping
-                let installed = try upsertImportedPlugin(mapping.spec, bundle: mapping.helperBundle)
+                let installed = try upsertImportedPlugin(mapping.spec, bundle: mapping.helperBundle,
+                    enableNew: enableNew && mapping.format.allowsInitialActivation(of: mapping.spec))
                 var metadata = StoryDeclarativePluginSettings.PluginImportMetadata(
                     format: mapping.format, unmappedFeatures: mapping.unmappedFeatures,
                     scriptButtons: mapping.scriptButtons, info: mapping.info,
@@ -2683,7 +2735,7 @@ struct StoryPluginListView: View {
             importFeedbackIsNotice = pendingCount > 0
             let status = pendingCount > 0
                 ? "\(pendingCount) 个尚未启用，请核对来源后在列表中开启。"
-                : "沿用已有启用状态。"
+                : "均已启用。"
             importFeedbackMessage = "已保存 \(installedCount) 个插件。\(status)实际运行结果请在详情中核对。"
             StoryHaptics.success()
         } catch {
@@ -2694,7 +2746,7 @@ struct StoryPluginListView: View {
         }
     }
 
-    private func handlePluginScriptPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+    private func handlePluginScriptPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome, enableNew: Bool) {
         switch outcome {
         case .cancelled:
             return
@@ -2711,83 +2763,94 @@ struct StoryPluginListView: View {
                 localPluginJSON = .init(url: url)
                 return
             }
-            do {
-                let data = try StoryDocumentFilePicker.readData(from: url)
-                guard let text = String(data: data, encoding: .utf8) else {
-                    importFeedbackMessage = nil
-                    importFeedbackIsNotice = false
-                    importErrorMessage = "仅支持 UTF-8 编码的插件脚本文件。"
-                    return
-                }
-                let lowerHead = String(text.prefix(200_000)).lowercased()
-                if lowerHead.contains("\"prompt_order\"") && lowerHead.contains("\"prompts\"") {
-                    importFeedbackMessage = nil
-                    importFeedbackIsNotice = false
-                    importErrorMessage = "这看起来是完整的酒馆预设 JSON（含 prompts / prompt_order），不是插件脚本。请返回「叙事预设」页面导入，导入后其中的正则、周期任务与脚本会一并识别。"
-                    return
-                }
-                let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text)
-                let spec = try upsertImportedPlugin(mapping.spec, bundle: mapping.helperBundle)
-                let highlights = StoryTavernPluginMapper.unsupportedHighlights(for: mapping)
-                let meta = makePluginImportMetadata(
-                    for: spec,
-                    format: mapping.format,
-                    unmappedFeatures: mapping.unmappedFeatures,
-                    scriptButtons: mapping.scriptButtons,
-                    info: mapping.info,
-                    highlights: highlights
-                )
-                pluginMetadataMap[spec.id] = meta
-                StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
-                if pluginSuiteMap.removeValue(forKey: spec.id) != nil {
-                    StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
-                }
-                let tier = meta.compatibilityTier ?? .browserHostOnly
-                let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
-                recordImportCheckLog(
-                    spec: spec,
-                    tier: tier,
-                    summary: "\(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))：\(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))"
-                )
-                importErrorMessage = nil
-                if !spec.enabled {
-                    importFeedbackIsNotice = true
-                    importFeedbackMessage = "已保存「\(spec.name)」，尚未执行。请核对来源后在列表中启用。"
-                } else if tier == .partialWithBrowserNetworkHook {
-                    importFeedbackIsNotice = !bridgeActive
-                    importFeedbackMessage = bridgeActive
-                        ? "已保存「\(spec.name)」（\(tier.resolvedBadgeTitle(virtualBridgeActive: true))）。请回到本局查看加载记录，核对请求是否经过该脚本。"
-                        : "已保存「\(spec.name)」（\(tier.badgeTitle)）。虚拟网络桥已关闭。请在本局查看脚本加载记录。"
-                } else if spec.rules.isEmpty && spec.tools.isEmpty {
-                    importFeedbackIsNotice = true
-                    if !mapping.unmappedFeatures.isEmpty {
-                        let hostList = formattedDiagnosticList(mapping.unmappedFeatures, limit: 6)
-                        importFeedbackMessage = "已保存「\(spec.name)」（\(mapping.format.displayTitle)）。检测到依赖的宿主接口（\(hostList)）。请在本局查看实际加载结果。"
-                    } else {
-                        importFeedbackMessage = "已保存「\(spec.name)」。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
-                    }
-                } else {
-                    importFeedbackIsNotice = false
-                    importFeedbackMessage = "已静态映射「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
-                    StoryHaptics.success()
-                }
-            } catch {
-                importFeedbackMessage = nil
-                importFeedbackIsNotice = false
-                importErrorMessage = "读取插件脚本失败：\(error.localizedDescription)"
-            }
+            scriptImport = ScriptImport(url: url, enableNew: enableNew, installations: StoryDeclarativePluginSettings.installationIDs)
         }
     }
 
-    private func handleRemoteInstallResults(_ results: [StoryRemotePluginInstallResult]) throws {
+    private func finishScriptImport(_ request: ScriptImport) async {
+        defer { if scriptImport?.id == request.id { scriptImport = nil } }
+        do {
+            let file = try await StoryTavernJSONImport.inspectScript(request.url)
+            guard !Task.isCancelled, scriptImport?.id == request.id else { return }
+            guard case .script(let item) = file else {
+                localPluginJSON = .init(url: request.url)
+                return
+            }
+            guard request.installations[item.id] == StoryDeclarativePluginSettings.installationIDs[item.id] else {
+                importErrorMessage = "检查期间已安装的脚本有变化，未覆盖当前版本。请重新选择文件。"
+                return
+            }
+            let mapping = item.mapping
+            let spec = try upsertImportedPlugin(mapping.spec, bundle: mapping.helperBundle,
+                enableNew: request.enableNew && enableNew && mapping.format.allowsInitialActivation(of: mapping.spec))
+            let meta = makePluginImportMetadata(
+                for: spec,
+                format: mapping.format,
+                unmappedFeatures: mapping.unmappedFeatures,
+                scriptButtons: mapping.scriptButtons,
+                info: mapping.info,
+                highlights: item.highlights, preparedTier: item.tier
+            )
+            pluginMetadataMap[spec.id] = meta
+            StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
+            if pluginSuiteMap.removeValue(forKey: spec.id) != nil {
+                StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
+            }
+            let tier = item.tier
+            let bridgeActive = StoryPluginBridgeSettings.isVirtualFetchBridgeActive()
+            recordImportCheckLog(
+                spec: spec,
+                tier: tier,
+                summary: "\(tier.resolvedBadgeTitle(virtualBridgeActive: bridgeActive))：\(tier.resolvedDetailNote(virtualBridgeActive: bridgeActive))"
+            )
+            importErrorMessage = nil
+            if !spec.enabled {
+                importFeedbackIsNotice = true
+                let otherCopy = mapping.format == .rawScript && importedPlugins.contains {
+                    $0.id != spec.id && $0.name == spec.name && $0.id.hasPrefix("tavern-local:")
+                }
+                importFeedbackMessage = otherCopy
+                    ? "同名脚本内容不同，已另存并停用新副本。旧版开关不变，请核对后选择要启用的版本。"
+                    : "「\(spec.name)」尚未启用。请核对来源后在列表中启用。"
+            } else if tier == .partialWithBrowserNetworkHook {
+                importFeedbackIsNotice = !bridgeActive
+                importFeedbackMessage = bridgeActive
+                    ? "已保存「\(spec.name)」（\(tier.resolvedBadgeTitle(virtualBridgeActive: true))）。请回到本局查看加载记录，核对请求是否经过该脚本。"
+                    : "已保存「\(spec.name)」（\(tier.badgeTitle)）。虚拟网络桥已关闭。请在本局查看脚本加载记录。"
+            } else if spec.rules.isEmpty && spec.tools.isEmpty {
+                importFeedbackIsNotice = true
+                if !mapping.unmappedFeatures.isEmpty {
+                    let hostList = formattedDiagnosticList(mapping.unmappedFeatures, limit: 6)
+                    importFeedbackMessage = "已保存「\(spec.name)」（\(mapping.format.displayTitle)）。检测到依赖的宿主接口（\(hostList)）。请在本局查看实际加载结果。"
+                } else {
+                    importFeedbackMessage = "已保存「\(spec.name)」。暂未识别到可静态映射的规则或工具，你可在列表中自主决定启停。"
+                }
+            } else {
+                importFeedbackIsNotice = false
+                importFeedbackMessage = "已静态映射「\(spec.name)」（\(spec.tools.count) 个工具 · \(spec.rules.count) 条规则）"
+                StoryHaptics.success()
+            }
+        } catch {
+            guard !Task.isCancelled, scriptImport?.id == request.id else { return }
+            importFeedbackMessage = nil
+            importFeedbackIsNotice = false
+            importErrorMessage = (error as? StoryTavernJSONImport.Failure)?.errorDescription
+                ?? "未能安装脚本，请检查可用空间和已有安装。"
+        }
+    }
+
+    private func handleRemoteInstallResults(_ results: [StoryRemotePluginInstallResult], enableNew: Bool) throws {
         guard !results.isEmpty else { return }
         if results.count == 1, let first = results.first {
-            try handleSingleRemoteInstallResult(first)
+            try handleSingleRemoteInstallResult(first, enableNew: enableNew)
             return
         }
 
+        var enabledCount = 0
         for result in results {
-            let spec = try upsertImportedPlugin(result.spec, bundle: result.bundle, version: result.version)
+            let spec = try upsertImportedPlugin(result.spec, bundle: result.bundle, version: result.version,
+                enableNew: enableNew && result.format.allowsInitialActivation(of: result.spec))
+            if spec.enabled { enabledCount += 1 }
             let tier = StoryTavernPluginMapper.compatibilityTier(
                 for: spec,
                 unmappedFeatures: result.unmappedFeatures,
@@ -2808,13 +2871,15 @@ struct StoryPluginListView: View {
         }
         StoryDeclarativePluginSettings.saveMetadataMap(pluginMetadataMap)
         importErrorMessage = nil
-        importFeedbackIsNotice = false
-        importFeedbackMessage = "已通过 URL 导入 \(results.count) 个插件脚本项。新增或变更的脚本需要在列表中手动启用。"
+        importFeedbackIsNotice = enabledCount != results.count
+        importFeedbackMessage = "已通过 URL 导入 \(results.count) 项，启用 \(enabledCount) 项。可在列表中查看或更改开关。"
         StoryHaptics.success()
     }
 
-    private func handleSingleRemoteInstallResult(_ result: StoryRemotePluginInstallResult, local: Bool = false) throws {
-        let spec = try upsertImportedPlugin(result.spec, bundle: result.bundle, version: result.version)
+    private func handleSingleRemoteInstallResult(_ result: StoryRemotePluginInstallResult, local: Bool = false,
+                                                 enableNew: Bool) throws {
+        let spec = try upsertImportedPlugin(result.spec, bundle: result.bundle, version: result.version,
+            enableNew: enableNew && result.format.allowsInitialActivation(of: result.spec))
         let meta = makePluginImportMetadata(
             for: spec,
             format: result.format,
@@ -2868,7 +2933,7 @@ struct StoryPluginListView: View {
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
             importFeedbackIsNotice = !spec.enabled
             importFeedbackMessage = "已安装「\(spec.name)」并关联「\(suite)」。" +
-                (spec.enabled ? "沿用原启用状态。" : "请核对来源后手动启用。") + "未更改交互和模型权限。"
+                (spec.enabled ? "已启用。" : "请核对来源后手动启用。") + "未更改交互和模型权限。"
             StoryHaptics.success()
             return
         }
@@ -2948,7 +3013,7 @@ struct StoryPluginListView: View {
 
     private func upsertImportedPlugin(
         _ incoming: StoryDeclarativePluginSpec, bundle: StoryPluginBundleStorage.Bundle? = nil, version: String? = nil,
-        restoring revision: UUID? = nil
+        restoring revision: UUID? = nil, enableNew: Bool = false
     ) throws -> StoryDeclarativePluginSpec {
         // Another workshop can replace a build while this sheet is open. Use
         // the current display data and grants when backing up the outgoing copy.
@@ -2969,12 +3034,14 @@ struct StoryPluginListView: View {
         pluginSuiteMap = StoryDeclarativePluginSettings.loadSuiteMap()
         let old = StoryPluginDisplayBackup(metadata: pluginMetadataMap[incoming.id], suite: pluginSuiteMap[incoming.id])
         let spec = try StoryDeclarativePluginStorage.install(incoming, bundle: bundle, version: version,
-            previousMetadata: try JSONEncoder().encode(old), restoring: revision)
+            previousMetadata: try JSONEncoder().encode(old), restoring: revision,
+            enableNew: enableNew && workshopOffer == nil)
         pluginLoadTask?.cancel()
         pluginLoadTask = nil
         if StoryDeclarativePluginStorage.hasRollback(forPluginID: spec.id) { rollbackIDs.insert(spec.id) }
         else { rollbackIDs.remove(spec.id) }
-        if !spec.enabled { StoryDeclarativePluginSettings.installationIDs[spec.id] = UUID() }
+        let keepLivePage = (wasEnabled || spec.id != incoming.id) && spec.enabled
+        if !keepLivePage { StoryDeclarativePluginSettings.installationIDs[spec.id] = UUID() }
         reviewedInstallations[spec.id] = StoryDeclarativePluginSettings.installationIDs[spec.id]
         workshopOffer?.recordSave()
         if wasEnabled && !spec.enabled { StoryPersistentWebHostPool.shared.revokeLoadedScripts() }
@@ -2983,11 +3050,11 @@ struct StoryPluginListView: View {
         } else {
             importedPlugins.append(spec)
         }
-        // Identical, already-enabled installations keep the current page and its listeners.
-        if !spec.enabled {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
-            }
+        // Publish after the metadata, once per batch even for a multi-script
+        // export. Identical enabled installs keep the page and its listeners.
+        if !keepLivePage {
+            NotificationQueue.default.enqueue(Notification(name: .storyTavernSettingsDidChange),
+                postingStyle: .asap, coalesceMask: .onName, forModes: nil)
         }
         return spec
     }
@@ -3023,7 +3090,6 @@ struct StoryPluginListView: View {
         rollbackIDs.remove(id)
         pluginMetadataMap = StoryDeclarativePluginSettings.loadMetadataMap()
         pluginSuiteMap = StoryDeclarativePluginSettings.loadSuiteMap()
-        StoryDeclarativePluginSettings.installationIDs.removeValue(forKey: id)
         reviewedInstallations = StoryDeclarativePluginSettings.installationIDs
         if pluginSuiteMap.removeValue(forKey: id) != nil {
             StoryDeclarativePluginSettings.saveSuiteMap(pluginSuiteMap)
@@ -3419,7 +3485,7 @@ private struct StoryXiaoBaiXRenderSectionCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 toggleRow(
                     title: "前端代码块渲染",
-                    subtitle: "自动把正文里的 HTML / 前端代码块渲染为可交互视图，适配自由创建前端",
+                    subtitle: "按原布局显示正文中的网页和交互内容。长按可查看或复制源码。",
                     isOn: $blockRenderEnabled,
                     identifier: "story.tavern.xiaobaix.blockRender.toggle"
                 )
@@ -4500,11 +4566,12 @@ private struct StoryQuickActionEditorSheet: View {
 private struct StoryRemotePluginInstallSheet: View {
     let appearance: LibraryAppearance
     let offer: StoryPluginWorkshopOffer?
-    let onInstalled: ([StoryRemotePluginInstallResult]) throws -> Void
+    let onInstalled: ([StoryRemotePluginInstallResult], Bool) throws -> Void
+    @AppStorage(StoryDeclarativePluginSettings.enableNewKey) private var enableNew = true
     @State private var urlText: String
 
     init(appearance: LibraryAppearance, offer: StoryPluginWorkshopOffer? = nil,
-         onInstalled: @escaping ([StoryRemotePluginInstallResult]) throws -> Void) {
+         onInstalled: @escaping ([StoryRemotePluginInstallResult], Bool) throws -> Void) {
         self.appearance = appearance
         self.offer = offer
         self.onInstalled = onInstalled
@@ -4541,6 +4608,9 @@ private struct StoryRemotePluginInstallSheet: View {
                             .font(.callout)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        StoryNewPluginChoice(enableNew: $enableNew)
+                            .disabled(isInstalling)
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         StoryFittingRow {
@@ -4678,7 +4748,7 @@ private struct StoryRemotePluginInstallSheet: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "icloud.and.arrow.down")
                                     .font(.footnote.weight(.semibold))
-                                Text("拉取并安装")
+                                Text(offer == nil && enableNew ? "安装并启用新插件" : "拉取并安装")
                                     .font(.subheadline.weight(.semibold))
                             }
                             .frame(maxWidth: .infinity, minHeight: 44)
@@ -4747,6 +4817,7 @@ private struct StoryRemotePluginInstallSheet: View {
     private func startInstall() {
         let targetURL = trimmedURL
         guard !targetURL.isEmpty, !isInstalling else { return }
+        let enableOnInstall = offer == nil && enableNew
         let generation = UUID()
         installGeneration = generation
         installTask?.cancel()
@@ -4767,7 +4838,7 @@ private struct StoryRemotePluginInstallSheet: View {
                 guard !Task.isCancelled, installGeneration == generation else { return }
                 try offer?.authorize()
                 guard !results.isEmpty else { throw URLError(.cannotDecodeContentData) }
-                try onInstalled(results)
+                try onInstalled(results, enableOnInstall && enableNew)
                 if let offer { offer.complete(true) } else { dismiss() }
             } catch is StoryPluginCommandIssue {
                 errorMessage = "原故事面板已关闭或正在处理其他操作，未安装。请重新打开安装页。"

@@ -249,6 +249,7 @@ struct StorySessionTheaterView: View {
     @State private var isPresentingActionTemplates = false
     @State private var isPresentingDraftEditor = false
     @State private var isPresentingExtensionsHub = false
+    @State private var pluginShortcut: StoryTheaterPluginShortcut?
     @AppStorage(StoryXiaoBaiXRuntimeSettings.interactiveBridgeEnabledKey) private var shareInlineChat = true
     @AppStorage(StoryActionSuggestions.Presentation.key) private var actionPresentation = StoryActionSuggestions.Presentation.automatic
     @AppStorage(StoryXiaoBaiXRuntimeSettings.blockRenderEnabledKey) private var displayWebPanels = true
@@ -410,7 +411,7 @@ struct StorySessionTheaterView: View {
             || characterPanel != nil
             || isPresentingCharacterVisuals
             || isPresentingActionTemplates || isPresentingDraftEditor
-            || isPresentingExtensionsHub
+            || isPresentingExtensionsHub || pluginShortcut != nil
             || pendingDraft != nil
             || editingTurn != nil || tracingTurn != nil || stateTurn != nil
             || creativeSheet != nil || proposal != nil || quickReview != nil || isExportingChat
@@ -786,15 +787,19 @@ struct StorySessionTheaterView: View {
             hasVariables: !branchVariables.isEmpty,
             isVariablesExpanded: isBranchVariablesExpanded && isVariablesExpanded,
             isBusy: isBusyWithTurn, isComposing: isActionFocused,
-            scriptButtons: hostLiveState.scriptButtonsBySession[session.id] ?? [],
+            sessionID: session.id,
+            hasScriptButtons: hostLiveState.scriptButtonsBySession[session.id]?.isEmpty == false,
             onOpenMenu: { if isActionFocused { dismissKeyboard() } },
             onOpenCharacterDeck: openCharacterDeck,
             onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
             onToggleVariables: { toggleBranchVariablesInspector() },
-            onTriggerScriptButton: { title in
-                StoryHaptics.selection()
-                StoryPersistentWebHostPool.shared.triggerScriptButton(sessionID: session.id, name: title)
+            onOpenPlugin: { shortcut in
+                guard shortcut.sessionID == session.id, !isBusyWithTurn, !blocksDicePresentation,
+                      !settingsPresentationHolder.store.ownsSheet else { return }
+                dismissKeyboard()
+                pluginShortcut = shortcut
             })
+        .id(session.id)
         .padding(.top, theaterTopInset)
         .padding(.bottom, theaterBottomInset)
     }
@@ -1766,6 +1771,11 @@ struct StorySessionTheaterView: View {
             }
             .preferredColorScheme(appearance.controlColorScheme)
         }
+        .sheet(item: $pluginShortcut, onDismiss: presentPendingHostDraft) { shortcut in
+            StoryTheaterPluginMenu(shortcut: shortcut, sessionID: session.id, service: model.service,
+                                   appearance: appearance)
+                .preferredColorScheme(appearance.controlColorScheme)
+        }
         .sheet(isPresented: $isPresentingExtensionsHub) {
             StoryExtensionsAndStateHubSheet(
                 sessionID: session.id,
@@ -1885,6 +1895,7 @@ struct StorySessionTheaterView: View {
         }
         .onDisappear {
             isViewActive = false
+            pluginShortcut = nil
             cancelAllAsyncWork()
             actionDraftHolder.store.close(session.id)
             StoryPersistentWebHostPool.shared.release(sessionID: session.id)
@@ -1935,6 +1946,7 @@ struct StorySessionTheaterView: View {
         .onChange(of: isRouteActive) { active in
             scrollAnchorHolder.tail.setActive(active)
             if !active {
+                pluginShortcut = nil
                 isActionFocused = false
                 cancelAllAsyncWork()
                 actionDraftHolder.store.close(session.id)
@@ -4349,6 +4361,7 @@ struct StorySessionTheaterView: View {
         isPresentingActionTemplates = false
         isPresentingDraftEditor = false
         isPresentingExtensionsHub = false
+        pluginShortcut = nil
         highlightedMemoryTurnID = nil
         memoryStatusMessage = nil
         stageSummaryError = nil
@@ -7115,10 +7128,37 @@ struct StorySessionTheaterView: View {
 
     private func handleSTscriptBridgeRequest(_ request: StorySTscriptBridgeRequest) async -> String {
         guard isViewActive, isRouteActive else { return "" }
-        switch request.command {
+        switch request {
+        case .messageVariables(let change):
+            return await reviewInlineMessage(change)
+        case .command(let command, let choice, let acknowledge):
+            return await handleCardCommand(command, choice: choice, acknowledge: acknowledge)
+        }
+    }
+
+    private func reviewInlineMessage(_ change: StoryInlineMessageChange) async -> String {
+        let target = effectiveSession
+        guard let service = model.service else { return "" }
+        do {
+            let saved = try await change.reviewAndSave(service: service) {
+                guard isViewActive, isRouteActive, shareInlineChat, !isBusyWithTurn,
+                      pendingDraft == nil, effectiveSession == target else { return nil }
+                return change.original(in: turns, session: target)
+            }
+            return saved ? "ok" : ""
+        } catch {
+            guard !Task.isCancelled, isViewActive, isRouteActive, effectiveSession == target else { return "" }
+            setSubmitBanner("卡片未能保存楼层变量，请核对这条消息的最新状态。")
+            return ""
+        }
+    }
+
+    private func handleCardCommand(_ command: StorySTscriptCommand, choice: StoryInlineDraftChoice?,
+                                   acknowledge: Bool) async -> String {
+        switch command {
         case .send(let text), .setInput(let text):
             guard !isBusyWithTurn, !text.isEmpty else { return "" }
-            if let choice = request.inlineChoice, case .setInput = request.command {
+            if let choice, case .setInput = command {
                 guard choice.sessionID == session.id, pendingDraft == nil, !blocksDicePresentation,
                       !settingsPresentationHolder.store.ownsSheet,
                       actionDraftHolder.store.insertChoice(text, from: choice) else { return "" }
@@ -7152,17 +7192,17 @@ struct StorySessionTheaterView: View {
             return arg
 
         case .setVariable(let key, let value):
-            return await mutateBranchVariable(key: key, acknowledge: request.acknowledgesVariableWrite) { _ in value }
+            return await mutateBranchVariable(key: key, acknowledge: acknowledge) { _ in value }
 
         case .deleteVariable(let key):
-            let receipt = await mutateBranchVariable(key: key, acknowledge: request.acknowledgesVariableWrite) { _ in nil }
-            return request.acknowledgesVariableWrite ? receipt : ""
+            let receipt = await mutateBranchVariable(key: key, acknowledge: acknowledge) { _ in nil }
+            return acknowledge ? receipt : ""
 
         case .deleteGlobalVariable(let key):
             let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedKey.isEmpty else { return "" }
             StoryGlobalVariablesStore.set(nil, forKey: trimmedKey)
-            return request.acknowledgesVariableWrite ? "ok" : ""
+            return acknowledge ? "ok" : ""
 
         case .getVariable(let key):
             return StoryBranchVariableAccessor.read(key, in: branchVariables) ?? ""
@@ -7174,7 +7214,7 @@ struct StorySessionTheaterView: View {
             let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedKey.isEmpty else { return "" }
             StoryGlobalVariablesStore.set(value, forKey: trimmedKey)
-            return request.acknowledgesVariableWrite ? "ok" : value
+            return acknowledge ? "ok" : value
 
         case .addVariable(let key, let delta):
             return await mutateBranchVariable(key: key) { StoryVariableAddition.value(delta).applying(to: $0) }
@@ -8746,6 +8786,8 @@ final class StoryTurnRenderCache {
                 guard panel.isVisible || (!panel.prompts.isEmpty &&
                     !StoryTurnNarrationContentView.isBlankHTMLFragment(htmlFragment)) else { continue }
                 panels[segments.count] = panel
+            } else if case .inlineHTML(let source, let fallback) = segment {
+                panels[segments.count] = StoryInlinePanelContent(source, inlineFallback: fallback)
             }
             segments.append(segment)
         }

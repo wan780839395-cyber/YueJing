@@ -7,14 +7,9 @@ import WebKit
 
 // MARK: - STscript Bridge Request
 
-struct StorySTscriptBridgeRequest: Equatable, Sendable {
-    let command: StorySTscriptCommand
-    let rawCommand: String
-    let userTriggered: Bool
-    var inlineChoice: StoryInlineDraftChoice? = nil
-    // A successful empty assignment or deletion also needs a nonempty
-    // acknowledgement. Plain slash pipelines still receive their values.
-    var acknowledgesVariableWrite = false
+enum StorySTscriptBridgeRequest: Equatable, Sendable {
+    case command(StorySTscriptCommand, inlineChoice: StoryInlineDraftChoice? = nil, acknowledgesVariableWrite: Bool = false)
+    case messageVariables(StoryInlineMessageChange)
 }
 
 // MARK: - Branch Variable Dot-Path & Template Pattern Helpers
@@ -431,7 +426,10 @@ enum StoryHTMLDocumentBuilder {
           }
           #__yj_root {
             width: 100%;
-            padding: 12px 14px;
+          }
+          #__yj_root > [data-yj-inline-prose] {
+            white-space: pre-wrap;
+            line-height: 1.65;
           }
           h1, h2, h3, h4, h5, h6 {
             color: var(--yj-fg);
@@ -517,10 +515,61 @@ enum StoryHTMLDocumentBuilder {
         """
     }
 
+    // A paragraph follows the outer reader up to the existing resize safety
+    // bound. Independent applications keep their own smaller scroll viewport.
+    static let maximumAutomaticHeight = 20_000
     static let heightObserverUserScript: String = """
     (function() {
       if (window.__yjHeightInstalled) return;
       window.__yjHeightInstalled = true;
+      // An isolated fragment cannot see a delegated click handler from the
+      // original chat. Supply only the local, explicitly marked disclosure.
+      // Authored controls and scripts always keep their own event handling.
+      var container = document.getElementById('__yj_root');
+      var prose = container && container.querySelector && container.querySelector(':scope > [data-yj-inline-prose]');
+      if (prose && !prose.querySelector('script,[onclick],[onpointerdown],[onmousedown],[ontouchstart]')) {
+        function transparent(color) {
+          return color === 'transparent' || (color.startsWith('rgba(') && color.endsWith(', 0)')) || color.endsWith(' / 0)');
+        }
+        prose.querySelectorAll('span[role="button"][aria-expanded="false"]:not([aria-controls])').forEach(function(button) {
+          if (button.childElementCount || button.onclick || button.closest('[hidden],[inert],[aria-hidden=true]')) return;
+          var style = getComputedStyle(button);
+          if (!transparent(style.color)) return;
+          var hint = button.getAttribute('aria-label') || button.title || '展开隐藏文字';
+          var original = button.style.cssText;
+          var shade = transparent(style.backgroundColor);
+          // A transparent text node is still discoverable by screen readers.
+          // Keep its width, but expose only the control's name until opened.
+          var body = document.createElement('span');
+          while (button.firstChild) body.appendChild(button.firstChild);
+          button.appendChild(body);
+          if (!button.hasAttribute('tabindex')) button.tabIndex = 0;
+          function display(open) {
+            button.setAttribute('aria-expanded', String(open));
+            body.setAttribute('aria-hidden', String(!open));
+            body.style.visibility = open ? '' : 'hidden';
+            button.style.cssText = original;
+            if (open) {
+              button.style.setProperty('color', 'inherit', 'important');
+              button.removeAttribute('aria-label');
+            } else {
+              button.setAttribute('aria-label', hint);
+              if (shade) button.style.backgroundColor = 'rgba(128,128,128,0.35)';
+            }
+          }
+          function toggle(event) {
+            if (!event.isTrusted || event.defaultPrevented || button.onclick) return;
+            if (event.type === 'keydown') {
+              if (event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return;
+              event.preventDefault();
+            }
+            display(button.getAttribute('aria-expanded') !== 'true');
+          }
+          display(false);
+          button.addEventListener('click', toggle);
+          button.addEventListener('keydown', toggle);
+        });
+      }
       var scheduled = false;
       var debounceTimer = null;
       var lastSent = -1;
@@ -685,7 +734,7 @@ enum StoryHTMLDocumentBuilder {
           if (!data || typeof data !== 'object') return;
           if (data.type === 'resizeIframe' || data.type === 'resize' || data.type === 'yjResize') {
             var requested = Number(data.height);
-            if (isFinite(requested) && requested > 0 && requested <= 20000) {
+            if (isFinite(requested) && requested > 0 && requested <= \(maximumAutomaticHeight)) {
               requestedHeight = Math.ceil(requested);
               scheduleImmediate();
             } else {
@@ -800,9 +849,39 @@ enum StoryHTMLDocumentBuilder {
           var localVars = Object.assign(Object.create(null), \(initialChatJSON));
           var globalVars = Object.assign(Object.create(null), \(initialGlobalJSON));
           var context = \(contextPayload);
+          // The native projection has already removed unheard messages and
+          // inactive swipes. Never ask a second bridge for an unfiltered chat.
+          function bindCardRow(row) {
+            var restricted = row.is_hearing_projection || row.is_system;
+            var swipe = !restricted && Number.isSafeInteger(row.swipe_id) && row.swipe_id >= 0 ? row.swipe_id : 0;
+            var data = !restricted && isRecord(row.data) ? row.data : {};
+            row.swipe_id = swipe;
+            if (restricted) row.extra = {};
+            row.variables = [];
+            row.variables[swipe] = data;
+            Object.defineProperty(row, 'data', {enumerable:true, configurable:true,
+              get:function() { return this.variables[swipe]; },
+              set:function(value) { this.variables[swipe] = value; }});
+            return row;
+          }
+          function isRecord(value) { return value && typeof value === 'object' && !Array.isArray(value); }
+          function clone(value) { return JSON.parse(JSON.stringify(value)); }
+          function messageData(row) {
+            return row && !row.is_hearing_projection && !row.is_system && isRecord(row.data) ? clone(row.data) : {};
+          }
+          function messageAt(opts) {
+            var token = String(opts?.message_id ?? opts?.id ?? 'latest').trim().toLowerCase();
+            var index = token === 'last' || token === 'latest' ? -1 : /^-?\\d+$/.test(token) ? Number(token) : NaN;
+            return Number.isSafeInteger(index) ? context.chat?.at(index) : undefined;
+          }
+          if (Array.isArray(context.chat)) context.chat.forEach(bindCardRow);
           var currentLatestFloor = Array.isArray(context.chat) ? context.chat.length-1 : \(initialFloorValue);
           window.__yjReplaceChat = function(chat) {
             if (!bridgeEnabled || !Array.isArray(chat)) return;
+            var current = context.chat?.[context.current];
+            if (current?.turn_id) context.current = chat.findIndex(row =>
+              row.turn_id === current.turn_id && !!row.is_user === !!current.is_user);
+            chat.forEach(bindCardRow);
             context.chat = chat;
             currentLatestFloor = chat.length-1;
           };
@@ -1095,8 +1174,97 @@ enum StoryHTMLDocumentBuilder {
             });
             return fields;
           }
-          function isGlobalOpts(opts) {
-            return String(typeof opts === 'string' ? opts : (opts && opts.type || '')).toLowerCase() === 'global';
+          function scopeType(opts) {
+            return String(typeof opts === 'string' ? opts : opts?.type ?? 'chat').toLowerCase();
+          }
+          function scopedValues(opts) {
+            if (!bridgeEnabled) return {};
+            switch (scopeType(opts)) {
+              case 'message': return messageData(messageAt(opts));
+              case 'chat': return copyMap(localVars);
+              case 'global': return copyMap(globalVars);
+              default: return {};
+            }
+          }
+          function messageTarget(opts) {
+            var row = messageAt(opts);
+            if (!row?.turn_id || row.sequence === 0 || row.is_hearing_projection || row.is_system) return null;
+            return {mount:window.__yjInlineMount, turn_id:row.turn_id, is_user:!!row.is_user,
+              swipe_id:row.swipe_id, previous:messageData(row)};
+          }
+          function liveTarget(target) {
+            if (!target || target.mount !== window.__yjInlineMount) return;
+            return context.chat?.find(row => row.turn_id === target.turn_id && !!row.is_user === target.is_user
+              && row.swipe_id === target.swipe_id && !row.is_hearing_projection && !row.is_system);
+          }
+          async function replaceMessage(target, values) {
+            var row = liveTarget(target);
+            if (!row || !isRecord(values)) throw new Error('Message is not editable');
+            var previous = JSON.stringify(target.previous);
+            if (JSON.stringify(row.data) !== previous) throw new Error('Message variables changed');
+            var next = clone(values);
+            if (JSON.stringify(next) === previous) return next;
+            // This is a structured review of a saved message, never a slash
+            // command or a collection of writes to the active branch.
+            var result = await invokeSTscript('replaceMessageVariables', {...target, variables:next});
+            if (result !== 'ok') throw new Error('Message variables were not saved');
+            row = liveTarget(target);
+            if (row && JSON.stringify(row.data) === previous) row.data = clone(next);
+            return next;
+          }
+          function mergeFields(into, patch) {
+            for (var [key, value] of Object.entries(patch)) {
+              if (isRecord(value) && hasItem(into,key) && isRecord(into[key])) mergeFields(into[key],value);
+              else Object.defineProperty(into,key,{value:clone(value),enumerable:true,writable:true,configurable:true});
+            }
+            return into;
+          }
+          function variableField(values,key,assign) {
+            var parts = hasItem(values,key) ? [key] : String(key).split('.');
+            var leaf = parts.pop(), row = values;
+            for (var name of parts) {
+              if (!hasItem(row,name) || !row[name] || typeof row[name] !== 'object') {
+                if (!assign) return;
+                Object.defineProperty(row,name,{value:{},enumerable:true,writable:true,configurable:true});
+              }
+              row = row[name];
+            }
+            if (assign) Object.defineProperty(row,leaf,{value:assign.value,enumerable:true,writable:true,configurable:true});
+            return hasItem(row,leaf) ? row[leaf] : undefined;
+          }
+          function cardMessages(range,opts) {
+            if (!bridgeEnabled || !Array.isArray(context.chat)) return [];
+            var chat = context.chat, last = chat.length - 1;
+            var token = String(range ?? '').trim().toLowerCase();
+            var start = 0, end = last;
+            if (token && token !== '*') {
+              var parts = token.match(/^(-?\\d+|last)\\s*(?:-\\s*(-?\\d+|last))?$/);
+              if (!parts) return [];
+              var offset = i => i === 'last' ? last : Number(i) < 0 ? chat.length + Number(i) : Number(i);
+              start = offset(parts[1]);
+              end = offset(parts[2] ?? parts[1]);
+              if (start > end) [start,end] = [end,start];
+            }
+            var results = [];
+            for (var i = Math.max(0,start); i <= Math.min(end,last); i++) {
+              var m = chat[i];
+              if (!m) continue;
+              var role = m.extra?.type === 'narrator' ? 'system' : m.role || (m.is_system ? 'system' : m.is_user ? 'user' : 'assistant');
+              var hidden = !!(m.is_hidden ?? m.is_system);
+              if (opts?.role && opts.role !== 'all' && opts.role !== role) continue;
+              if (opts?.hide_state && opts.hide_state !== 'all' && (opts.hide_state === 'hidden') !== hidden) continue;
+              var item = bindCardRow({...m,role:role,message_id:i,message:m.mes ?? m.message ?? '',is_hidden:hidden,
+                data:messageData(m),extra:clone(m.extra || {})});
+              item.swipes = [];
+              item.swipes[item.swipe_id] = item.message;
+              item.swipes_data = item.variables;
+              if (opts?.include_swipes) {
+                item.swipes_info = [];
+                item.swipes_info[item.swipe_id] = item.extra;
+              }
+              results.push(item);
+            }
+            return results;
           }
           function substituteLocalMacros(text) {
             if (text == null) return '';
@@ -1136,7 +1304,10 @@ enum StoryHTMLDocumentBuilder {
                 Object.keys(nextGlobal).forEach(function(k) { g[k] = stringifyValue(nextGlobal[k]); });
               }
               globalVars = g;
-              if (nextContext) context = nextContext;
+              if (nextContext) {
+                context = nextContext;
+                if (Array.isArray(context.chat)) context.chat.forEach(bindCardRow);
+              }
               if (Array.isArray(context.chat)) currentLatestFloor = context.chat.length-1;
               else if (typeof nextFloor === 'number' && isFinite(nextFloor)) {
                 currentLatestFloor = Math.max(0, Math.floor(nextFloor));
@@ -1153,14 +1324,25 @@ enum StoryHTMLDocumentBuilder {
               if (!k) return Promise.resolve('');
               return invokeSTscript('/getvar ' + k);
             },
-            getVariable: function(key) { return tavernHelper.getVar(key); },
+            getVariable: function(key,opts) {
+              return opts == null ? tavernHelper.getVar(key) : variableField(scopedValues(opts),key);
+            },
             setVar: function(key, value) {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
               if (!k) return Promise.resolve('');
               return commitVariable(false,String(key).trim(),stringifyValue(value));
             },
-            setVariable: function(key, value) { return tavernHelper.setVar(key, value); },
+            setVariable: function(key, value, opts) {
+              if (!bridgeEnabled) return Promise.resolve('');
+              var type = scopeType(opts);
+              if (type === 'global') return tavernHelper.setGlobalVar(key,value);
+              if (type === 'chat') return tavernHelper.setVar(key,value);
+              if (type !== 'message') return Promise.reject(new Error('Variable scope unavailable on this card'));
+              return tavernHelper.updateVariablesWith(function(draft) {
+                variableField(draft,key,{value:value});
+              },opts).then(function(saved) { return variableField(saved,key); });
+            },
             getGlobalVar: function(key) {
               if (!bridgeEnabled) return Promise.resolve('');
               var k = quoteKey(key);
@@ -1173,16 +1355,14 @@ enum StoryHTMLDocumentBuilder {
               if (!k) return Promise.resolve('');
               return commitVariable(true,String(key).trim(),stringifyValue(value));
             },
-            getVariables: function(opts) {
-              if (!bridgeEnabled) return {};
-              return isGlobalOpts(opts) ? copyMap(globalVars) : copyMap(localVars);
-            },
+            getVariables: scopedValues,
             replaceVariables: function(vars, opts) {
               if (!bridgeEnabled) return Promise.resolve({});
-              var useGlobal = isGlobalOpts(opts);
-              if (!vars || typeof vars !== 'object') {
-                return Promise.resolve(useGlobal ? copyMap(globalVars) : copyMap(localVars));
-              }
+              var type = scopeType(opts);
+              if (type === 'message') return replaceMessage(messageTarget(opts),vars);
+              if (type !== 'chat' && type !== 'global') return Promise.reject(new Error('Variable scope unavailable on this card'));
+              var useGlobal = type === 'global';
+              if (!isRecord(vars)) return Promise.resolve(scopedValues(type));
               var keys = Object.keys(vars);
               var tasks = keys.map(function(k) {
                 return useGlobal ? tavernHelper.setGlobalVar(k, vars[k]) : tavernHelper.setVar(k, vars[k]);
@@ -1191,25 +1371,29 @@ enum StoryHTMLDocumentBuilder {
                 return useGlobal ? copyMap(globalVars) : copyMap(localVars);
               });
             },
-            insertOrAssignVariables: function(vars, opts) { return tavernHelper.replaceVariables(vars, opts); },
-            updateVariablesWith: function(updater, opts) {
-              if (!bridgeEnabled) return Promise.resolve({});
-              var snapshot = tavernHelper.getVariables(opts);
-              if (typeof updater !== 'function') return Promise.resolve(snapshot);
-              var draft = copyMap(snapshot);
-              var returned;
-              try { returned = updater(draft); } catch (_) { return Promise.resolve(snapshot); }
-              var next = (returned && typeof returned === 'object') ? returned : draft;
-              var changed = {};
-              var keys = Object.keys(next);
-              for (var i = 0; i < keys.length; i++) {
-                var key = keys[i];
-                var nextVal = stringifyValue(next[key]);
-                if (snapshot[key] !== nextVal) {
-                  changed[key] = nextVal;
-                }
+            insertOrAssignVariables: function(vars, opts) {
+              return tavernHelper.updateVariablesWith(draft => mergeFields(draft,vars),opts);
+            },
+            updateVariablesWith: async function(updater, opts) {
+              if (!bridgeEnabled) return {};
+              var type = scopeType(opts), mount = window.__yjInlineMount;
+              var target = type === 'message' ? messageTarget(opts) : null;
+              if (!target && type !== 'chat' && type !== 'global') throw new Error('Variable scope not editable on this card');
+              var snapshot = target ? target.previous : scopedValues(type);
+              if (typeof updater !== 'function') return snapshot;
+              var draft = clone(snapshot), result = updater(draft);
+              if (result && typeof result.then === 'function') result = await result;
+              if (mount !== window.__yjInlineMount) throw new Error('Card was replaced');
+              var next = isRecord(result) ? result : draft;
+              if (target) return replaceMessage(target,next);
+              var live = scopedValues(type), changed = Object.create(null);
+              for (var key of Object.keys(next)) {
+                var old = JSON.stringify(snapshot[key]);
+                if (old === JSON.stringify(next[key])) continue;
+                if (old !== JSON.stringify(live[key])) throw new Error('Variables changed');
+                changed[key] = next[key];
               }
-              return tavernHelper.replaceVariables(changed, opts);
+              return tavernHelper.replaceVariables(changed,type);
             },
             getLastMessageId: function() {
               return bridgeEnabled ? currentLatestFloor : 0;
@@ -1218,14 +1402,7 @@ enum StoryHTMLDocumentBuilder {
             get this_message() {
               return {message_id:currentMessageID()};
             },
-            getChatMessages: function(range) {
-              if (!bridgeEnabled) return Promise.resolve([]);
-              var arg = (range == null || String(range).trim() === '') ? '' : ' ' + quoteValue(range);
-              return invokeSTscript('/getchatmessages' + arg).then(function(raw) {
-                var parsed = parseJSONSafe(raw, []);
-                return Array.isArray(parsed) ? parsed : [];
-              });
-            },
+            getChatMessages: cardMessages,
             getLorebookEntries: function(name) {
               if (!bridgeEnabled) return Promise.resolve([]);
               var arg = (name == null || String(name).trim() === '') ? '' : ' ' + quoteValue(name);
@@ -1822,6 +1999,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
     let maxHeight: CGFloat
     let onHeightChange: @MainActor (CGFloat) -> Void
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+    var onPageFailure: (@MainActor () -> Void)? = nil
 
     nonisolated static let heightMessageName = "yjHeight"
     nonisolated static let stscriptMessageName = "yjSTscript"
@@ -1858,6 +2036,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> StoryWKHostContainerView {
         let host = StoryWKHostContainerView(frame: .zero)
+        context.coordinator.onPageFailure = onPageFailure
         context.coordinator.attachOrReload(
             in: host,
             sessionID: sessionID,
@@ -1883,6 +2062,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         coordinator.maxHeight = maxHeight
         coordinator.onHeightChange = onHeightChange
         coordinator.onBridgeCommand = onBridgeCommand
+        coordinator.onPageFailure = onPageFailure
         coordinator.attachOrReload(
             in: uiView,
             sessionID: sessionID,
@@ -1910,6 +2090,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         var maxHeight: CGFloat
         var onHeightChange: @MainActor (CGFloat) -> Void
         var onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
+        var onPageFailure: (@MainActor () -> Void)?
 
         private var activeTasks: [UUID: Task<Void, Never>] = [:]
         private var isDetached = false
@@ -2201,7 +2382,26 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                     return
                 }
                 let reqID = reqIDNumber.intValue
-                let userTriggered = (dict["userTriggered"] as? Bool) ?? false
+                if rawCommand == "replaceMessageVariables" {
+                    guard let entry = currentEntry, let sessionID = entry.key.sessionID,
+                          let form = dict["form"] as? [String: Any],
+                          let change = StoryInlineMessageChange(form, sessionID: sessionID, mount: mountID) else {
+                        resolveSTscript(id: reqID, value: "")
+                        return
+                    }
+                    let taskID = UUID()
+                    let handler = onBridgeCommand
+                    activeTasks[taskID] = Task { @MainActor [weak self, weak active] in
+                        defer { self?.activeTasks.removeValue(forKey: taskID) }
+                        guard let self, let active, self.webView === active, self.currentEntry === entry,
+                              self.permitsChatDelivery, !Task.isCancelled else { return }
+                        let result = await handler(.messageVariables(change))
+                        guard self.webView === active, self.currentEntry === entry,
+                              self.mountID == change.write.callID, !Task.isCancelled else { return }
+                        self.resolveSTscript(id: reqID, value: result)
+                    }
+                    return
+                }
 
                 // A form value is data, even if it contains a slash command, quotes or pipes.
                 if rawCommand == "/setinput", let form = dict["form"] as? [String: Any],
@@ -2221,8 +2421,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                         defer { self?.activeTasks.removeValue(forKey: taskID) }
                         guard let self, let active, self.webView === active, self.currentEntry === entry,
                               self.permitsChatDelivery, !Task.isCancelled else { return }
-                        let result = await handler(StorySTscriptBridgeRequest(command: .setInput(text),
-                            rawCommand: rawCommand, userTriggered: choice != nil, inlineChoice: choice))
+                        let result = await handler(.command(.setInput(text), inlineChoice: choice))
                         guard self.webView === active, self.currentEntry === entry,
                               self.permitsChatDelivery, !Task.isCancelled else { return }
                         self.resolveSTscript(id: reqID, value: result)
@@ -2254,10 +2453,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                             self.resolveSTscript(id: reqID, value: "", error: "快捷命令或参数不可用，已停止管道")
                             return
                         }
-                        pipe = await handler(StorySTscriptBridgeRequest(
-                            command: parsed, rawCommand: segment, userTriggered: userTriggered,
-                            acknowledgesVariableWrite: acknowledgesWrite
-                        ))
+                        pipe = await handler(.command(parsed, acknowledgesVariableWrite: acknowledgesWrite))
                     }
                     guard let self, self.permitsChatDelivery,
                           let active, self.webView === active, !Task.isCancelled else { return }
@@ -2318,6 +2514,31 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             // Changes received while WebKit was navigating must reach the
             // committed document, not its previous about:blank page.
             prepareIfNeeded()
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard let navigation, currentEntry?.navigation === navigation else { return }
+            pageFailed(webView)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            guard let navigation, currentEntry?.navigation === navigation else { return }
+            pageFailed(webView)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            pageFailed(webView)
+        }
+
+        private func pageFailed(_ view: WKWebView) {
+            guard !isDetached, let entry = currentEntry, entry.webView === view else { return }
+            // The page may already have executed a script. Avoid automatic
+            // reloads and never offer the failed document back to the pool.
+            entry.hasLoadedContent = false
+            entry.navigation = nil
+            isDetached = true
+            cancelPendingCommands()
+            onPageFailure?()
         }
 
         // MARK: - WKUIDelegate (Block Popups & Hanging Dialogs)
@@ -2402,7 +2623,8 @@ fileprivate final class StoryHTMLHeightCache {
     }
 }
 
-/// Styled in the restrained 「浑仪书阁」 visual system with a one-tap 「渲染 / 源码」 toggle.
+/// Keep the live document mounted while its source sheet is presented.
+/// Reading and copying must not replay author scripts or reset a disclosure.
 @MainActor
 struct StoryHTMLBlockWebView: View {
     let html: String
@@ -2413,6 +2635,7 @@ struct StoryHTMLBlockWebView: View {
     let latestFloor: Int
     let badgeTitle: String
     let badgeIcon: String
+    let inline: Bool
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let accessibilityID: String?
@@ -2420,9 +2643,7 @@ struct StoryHTMLBlockWebView: View {
 
     @State private var showSource = false
     @State private var measurement: StoryHTMLHeightCache.Measurement?
-    @State private var didCopySource = false
-    @State private var copyResetTask: Task<Void, Never>?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var failedLayout: StoryHTMLHeightCache.Layout?
     @Environment(\.storyCurrentSessionID) private var storySessionID
     @Environment(\.storyWebChat) private var webChat
 
@@ -2435,8 +2656,9 @@ struct StoryHTMLBlockWebView: View {
         latestFloor: Int = 0,
         badgeTitle: String = "前端视图",
         badgeIcon: String = "rectangle.3.group",
+        inline: Bool = false,
         minHeight: CGFloat = 80,
-        maxHeight: CGFloat = 2400,
+        maxHeight: CGFloat? = nil,
         accessibilityID: String? = nil,
         onBridgeCommand: @escaping @MainActor (StorySTscriptBridgeRequest) async -> String
     ) {
@@ -2448,138 +2670,63 @@ struct StoryHTMLBlockWebView: View {
         self.latestFloor = latestFloor
         self.badgeTitle = badgeTitle
         self.badgeIcon = badgeIcon
-        self.minHeight = minHeight
-        self.maxHeight = maxHeight
+        self.inline = inline
+        self.minHeight = inline ? 1 : minHeight
+        self.maxHeight = maxHeight ?? (inline ? CGFloat(StoryHTMLDocumentBuilder.maximumAutomaticHeight) : 2400)
         self.accessibilityID = accessibilityID
         self.onBridgeCommand = onBridgeCommand
     }
 
-    private var cardCornerRadius: CGFloat { 16 }
-
     var body: some View {
         let tokens = StoryHTMLStyleTokens.cached(for: style)
+        let document = inline ? "<div data-yj-inline-prose>\(html)</div>" : html
+        let layout = StoryHTMLHeightCache.Layout(
+            blockID: accessibilityID ?? "story.htmlBlock.card", accessID: webChat?.access.id,
+            interactive: interactiveBridgeEnabled && webChat?.allowsCardBridge(sessionID: storySessionID, sequence: latestFloor) == true,
+            tokens: tokens, html: document
+        )
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
-
-            Rectangle()
-                .fill(style.edge.opacity(0.45))
-                .frame(height: 0.5)
-                .accessibilityHidden(true)
-
-            if showSource {
-                sourceView
+            if failedLayout == layout {
+                Label("前端内容未能显示，原文仍保留。", systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(style.secondary)
+                Button("查看源码") { showSource = true }
+                    .frame(minHeight: 44)
             } else {
-                renderedWebSection(tokens: tokens)
+                if !layout.interactive {
+                    Text(interactiveBridgeEnabled ? "当前成员仅可查看" : "已关闭剧情交互")
+                        .font(.caption).foregroundStyle(style.secondary)
+                }
+                renderedWebSection(layout: layout)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(style.surface, in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-        .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+        .contextMenu {
+            Button { showSource = true } label: {
+                Label("查看源码", systemImage: StorySafeSymbol.resolved(badgeIcon, fallback: "rectangle"))
+            }
+            .accessibilityIdentifier("story.htmlBlock.mode.source")
+            Button { UIPasteboard.general.string = html } label: {
+                Label("复制 HTML 源码", systemImage: "doc.on.doc")
+            }
+        }
+        .accessibilityAction(named: "查看源码") { showSource = true }
+        .accessibilityAction(named: "复制 HTML 源码") { UIPasteboard.general.string = html }
+        .sheet(isPresented: $showSource) {
+            StoryHTMLSourceSheet(source: html, title: badgeTitle + "源码")
         }
         .accessibilityIdentifier(accessibilityID ?? "story.htmlBlock.card")
     }
 
-    private var headerBar: some View {
-        StoryFittingRow(spacing: 10, stackedSpacing: 4) {
-            StoryFittingRow(spacing: 6, stackedSpacing: 3) {
-                Label(badgeTitle, systemImage: StorySafeSymbol.resolved(badgeIcon, fallback: "rectangle"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.secondary)
-                if interactiveBridgeEnabled {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(style.accent.opacity(0.75))
-                            .frame(width: 4, height: 4)
-                            .accessibilityHidden(true)
-                        Text(webChat?.allowsCardBridge(sessionID: storySessionID, sequence: latestFloor) == true ? "可交互" : "当前成员仅可查看")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(style.secondary.opacity(0.84))
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-
-            sourceControls
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-
-    private var sourceControls: some View {
-        StoryFittingRow(spacing: 8, stackedSpacing: 4) {
-            if showSource {
-                Button {
-                    copySourceToPasteboard()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: didCopySource ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(didCopySource ? "已复制" : "复制")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(didCopySource ? style.accent : style.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("复制 HTML 源码")
-                .accessibilityIdentifier("story.htmlBlock.copySource")
-            }
-
-            modeToggleControl
-        }
-    }
-
-    private var modeToggleControl: some View {
-        StoryFittingRow(spacing: 6, stackedSpacing: 4) {
-            modeOptionButton(title: "渲染", selected: !showSource) {
-                setShowSource(false)
-            }
-            .accessibilityIdentifier("story.htmlBlock.mode.render")
-
-            modeOptionButton(title: "源码", selected: showSource) {
-                setShowSource(true)
-            }
-            .accessibilityIdentifier("story.htmlBlock.mode.source")
-        }
-        .padding(2)
-    }
-
-    private func modeOptionButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption2.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? style.accent : style.secondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .frame(minWidth: 44, minHeight: 44)
-                .background(selected ? style.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func renderedWebSection(tokens: StoryHTMLStyleTokens) -> some View {
-        let layout = StoryHTMLHeightCache.Layout(
-            blockID: accessibilityID ?? "story.htmlBlock.card", accessID: webChat?.access.id,
-            interactive: interactiveBridgeEnabled && webChat?.allowsCardBridge(sessionID: storySessionID, sequence: latestFloor) == true,
-            tokens: tokens, html: html
-        )
+    private func renderedWebSection(layout: StoryHTMLHeightCache.Layout) -> some View {
         let estimate = measurement?.layout == layout ? measurement?.height : webChat?.access.heights.height(for: layout)
-        let measuredHeight = estimate ?? 112
+        let measuredHeight = estimate ?? (inline ? CGFloat(layout.tokens.baseFontSizePx) * 2 : 112)
         return VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
                 StorySandboxedWKWebView(
                     sessionID: storySessionID,
                     blockID: layout.blockID,
-                    html: html,
-                    tokens: tokens,
+                    html: layout.html,
+                    tokens: layout.tokens,
                     interactiveBridgeEnabled: interactiveBridgeEnabled,
                     branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
                     globalVariables: interactiveBridgeEnabled ? globalVariables : [:],
@@ -2592,7 +2739,8 @@ struct StoryHTMLBlockWebView: View {
                         measurement = updated
                         webChat?.access.heights.store(updated)
                     },
-                    onBridgeCommand: onBridgeCommand
+                    onBridgeCommand: onBridgeCommand,
+                    onPageFailure: { failedLayout = layout }
                 )
                 .frame(maxWidth: .infinity)
                 .frame(height: max(minHeight, min(measuredHeight, maxHeight)))
@@ -2632,44 +2780,42 @@ struct StoryHTMLBlockWebView: View {
             }
         }
     }
+}
 
-    private var sourceView: some View {
-        ScrollView {
-            Text(html)
-                .font(.system(.caption2, design: .monospaced))
-                .lineSpacing(3.5)
-                .foregroundStyle(style.foreground.opacity(0.92))
-                .multilineTextAlignment(.leading)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-        }
-        .frame(minHeight: minHeight, maxHeight: min(maxHeight, 360))
-        .background(style.subtleSurface.opacity(style.isDark ? 0.36 : 0.48))
-        .accessibilityIdentifier("story.htmlBlock.sourceText")
-    }
+@MainActor private struct StoryHTMLSourceSheet: View {
+    let source: String
+    var title = "前端源码"
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
 
-    private func setShowSource(_ value: Bool) {
-        guard showSource != value else { return }
-        StoryHaptics.selection()
-        if reduceMotion {
-            showSource = value
-        } else {
-            withAnimation(.easeOut(duration: 0.16)) {
-                showSource = value
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(verbatim: source)
+                    .font(.system(.caption, design: .monospaced))
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
             }
-        }
-    }
-
-    private func copySourceToPasteboard() {
-        UIPasteboard.general.string = html
-        StoryHaptics.selection()
-        didCopySource = true
-        copyResetTask?.cancel()
-        copyResetTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled else { return }
-            didCopySource = false
+            .accessibilityIdentifier("story.htmlBlock.sourceText")
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                        .accessibilityIdentifier("story.htmlBlock.mode.render")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = source
+                        StoryHaptics.selection()
+                        copied = true
+                    }
+                    .accessibilityLabel(copied ? "已复制" : "复制 HTML 源码")
+                    .accessibilityIdentifier("story.htmlBlock.copySource")
+                }
+            }
         }
     }
 }
@@ -2682,8 +2828,18 @@ struct StoryInlinePanelContent: Sendable {
     let cleanedHTML: String
     let prompts: [String]
     let isVisible: Bool
+    let fallback: String?
 
-    init(_ html: String) {
+    init(_ html: String, inlineFallback: String? = nil) {
+        if let inlineFallback {
+            let content = StoryFrontendBlockParser.inlineIllustrations(in: html, fallback: inlineFallback)
+            cleanedHTML = content.html
+            fallback = content.fallback
+            prompts = content.prompts
+            isVisible = content.prompts.isEmpty || !StoryTurnNarrationContentView.isBlankHTMLFragment(content.html)
+            return
+        }
+        fallback = nil
         var textChunks: [String] = []
         var images: [String] = []
         for part in StoryImageTagParser.split(html) {
@@ -2694,10 +2850,9 @@ struct StoryInlinePanelContent: Sendable {
                 if !value.isEmpty { images.append(value) }
             }
         }
-        let cleaned = images.isEmpty ? html : textChunks.joined()
-        self.cleanedHTML = cleaned
+        self.cleanedHTML = images.isEmpty ? html : textChunks.joined()
         self.prompts = images
-        self.isVisible = !StoryTurnNarrationContentView.isBlankHTMLFragment(cleaned)
+        self.isVisible = !StoryTurnNarrationContentView.isBlankHTMLFragment(cleanedHTML)
     }
 }
 
@@ -2755,13 +2910,17 @@ struct StoryTurnNarrationContentView: View {
     }
 
     nonisolated private static let blankStripRegexes: [NSRegularExpression] = [
-        #"<!--.*?-->"#,
-        #"<script\b[^>]*>.*?</script>"#,
-        #"<style\b[^>]*>.*?</style>"#,
-        #"<template\b[^>]*>.*?</template>"#
+        #"<!--.*?(?:-->|\z)"#,
+        #"<style\b[^>]*>.*?(?:</style\s*>|\z)"#,
+        #"<template\b[^>]*>.*?(?:</template\s*>|\z)"#
     ].compactMap { try? NSRegularExpression(pattern: "(?is)\($0)") }
 
+    nonisolated private static let scripts = try! NSRegularExpression(pattern: #"(?is)<script\b[^>]*>.*?(?:</script\s*>|\z)"#)
     nonisolated private static let blankTagStripRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?is)<[^>]+>"#)
+    nonisolated private static let dynamicRoot = try! NSRegularExpression(
+        pattern: #"(?i)<(?:div|section|main|article|output|form|aside|header|footer)(?=[\s>])"#)
+    nonisolated private static let initializer = try! NSRegularExpression(
+        pattern: #"(?is)<script\b(?![^>]*\stype\s*=\s*['"]?(?:application/(?:ld\+)?json|text/(?:plain|template)|importmap))[^>]*>\s*(?!</script)\S"#)
 
     nonisolated static func isBlankHTMLFragment(_ html: String) -> Bool {
         var stripped = html
@@ -2769,7 +2928,10 @@ struct StoryTurnNarrationContentView: View {
             let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
             stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
         }
-        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        let executable = stripped
+        let scriptRange = NSRange(stripped.startIndex..., in: stripped)
+        let trimmed = scripts.stringByReplacingMatches(in: stripped, range: scriptRange, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
 
         // If every remaining element is explicitly hidden and no visible text exists outside tags, treat as blank.
@@ -2785,7 +2947,10 @@ struct StoryTurnNarrationContentView: View {
             let visibleText = tagRegex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if visibleText.isEmpty {
-                return true
+                // Keep a mount initialized by the same document. A comment,
+                // data island, inert template or script alone isn't a panel.
+                guard dynamicRoot.firstMatch(in: trimmed, range: range) != nil,
+                      initializer.firstMatch(in: executable, range: scriptRange) != nil else { return true }
             }
         }
         if lowered.contains("display:none") || lowered.contains("display: none") || lowered.contains(" hidden") {
@@ -2819,12 +2984,12 @@ struct StoryTurnNarrationContentView: View {
         }
     }
 
-    private func htmlPanel(_ html: String, index: Int) -> some View {
+    private func htmlPanel(_ html: String, index: Int, inline: Bool = false) -> some View {
         StoryHTMLBlockWebView(html: html, style: style, interactiveBridgeEnabled: interactiveBridgeEnabled,
                               branchVariables: interactiveBridgeEnabled ? branchVariables : [:],
                               globalVariables: interactiveBridgeEnabled ? inlineGlobals : [:],
                               latestFloor: interactiveBridgeEnabled ? turnSequence : 0, badgeTitle: "前端视图",
-                              badgeIcon: "rectangle.3.group", accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                              badgeIcon: "rectangle.3.group", inline: inline, accessibilityID: "story.turn.html.\(turnSequence).\(index)",
                               onBridgeCommand: onBridgeCommand)
     }
 
@@ -2837,22 +3002,10 @@ struct StoryTurnNarrationContentView: View {
                 StoryFormattedProseView(text: trimmed, style: style)
                     .environment(\.storyIllustrationSegment, index)
             }
+        case .inlineHTML(let source, let fallback):
+            panelBlock(source, index: index, fallback: fallback, renderHTMLPanels: renderHTMLPanels)
         case .html(let htmlFragment):
-            let extracted = preparedPanels[index] ?? StoryInlinePanelContent(htmlFragment)
-            if extracted.isVisible {
-                if renderHTMLPanels {
-                    htmlPanel(extracted.cleanedHTML, index: index)
-                } else {
-                    StoryCollapsedHistoricalHTMLCard(source: htmlFragment, style: style, floorLimit: floorLimit,
-                                                     renderingEnabled: blockRenderEnabled) {
-                        htmlPanel(extracted.cleanedHTML, index: index)
-                    }
-                    .id("\(turnSequence):\(index)")
-                }
-            }
-            ForEach(Array(extracted.prompts.enumerated()), id: \.offset) { offset, prompt in
-                StoryInlineImageCard(prompt: prompt, style: style, slot: "html-\(index)-\(offset)", ordinal: offset)
-            }
+            panelBlock(htmlFragment, index: index, fallback: nil, renderHTMLPanels: renderHTMLPanels)
         case .details(let summary, let body):
             StoryDetailsDisclosureCard(
                 summary: summary,
@@ -2875,35 +3028,56 @@ struct StoryTurnNarrationContentView: View {
     }
 }
 
+extension StoryTurnNarrationContentView {
+    @ViewBuilder
+    private func panelBlock(_ source: String, index: Int, fallback: String?, renderHTMLPanels: Bool) -> some View {
+        let content = preparedPanels[index] ?? StoryInlinePanelContent(source, inlineFallback: fallback)
+        if content.isVisible {
+            if renderHTMLPanels {
+                htmlPanel(content.cleanedHTML, index: index, inline: fallback != nil)
+            } else {
+                StoryCollapsedHistoricalHTMLCard(source: source, style: style, floorLimit: floorLimit,
+                                                 renderingEnabled: blockRenderEnabled, fallback: content.fallback) {
+                    htmlPanel(content.cleanedHTML, index: index, inline: fallback != nil)
+                }
+                .id("\(turnSequence):\(index)")
+            }
+        }
+        ForEach(Array(content.prompts.enumerated()), id: \.offset) { offset, prompt in
+            StoryInlineImageCard(prompt: prompt, style: style, slot: "html-\(index)-\(offset)", ordinal: offset)
+        }
+    }
+}
+
 @MainActor private struct StoryCollapsedHistoricalHTMLCard<Panel: View>: View {
     let source: String, style: StoryResolvedStyle, floorLimit: Int, renderingEnabled: Bool
+    var fallback: String? = nil
     @ViewBuilder let panel: () -> Panel
-    private enum Mode { case folded, panel, source }
-    @State private var mode: Mode = .folded
+    @State private var expanded = false
+    @State private var showSource = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let fallback, !expanded || !renderingEnabled {
+                StoryFormattedProseView(text: fallback, style: style)
+            }
             Text(renderingEnabled ? "历史前端面板已收起（保留最近 \(floorLimit) 幕自动渲染）" : "前端渲染已关闭")
                 .font(.footnote).foregroundStyle(style.secondary)
             StoryFittingRow {
                 if renderingEnabled {
-                    Button { mode = mode == .panel ? .folded : .panel } label: {
-                        Text(mode == .panel ? "收起交互视图" : "展开交互视图")
+                    Button { expanded.toggle() } label: {
+                        Text(expanded ? "收起交互视图" : "展开交互视图")
                             .frame(minWidth: 44, minHeight: 44)
                     }
                 }
-                Button { mode = mode == .source ? .folded : .source } label: {
-                    Text(mode == .source ? "收起源码" : "查看源码")
-                        .frame(minWidth: 44, minHeight: 44)
+                Button { showSource = true } label: {
+                    Text("查看源码").frame(minWidth: 44, minHeight: 44)
                 }
             }
             .buttonStyle(.bordered).font(.caption)
-            if mode == .panel && renderingEnabled { panel() }
-            if mode == .source {
-                ScrollView { Text(verbatim: source).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
-                    .frame(maxHeight: 260)
-            }
+            if expanded && renderingEnabled { panel() }
         }
+        .sheet(isPresented: $showSource) { StoryHTMLSourceSheet(source: source) }
         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
         .background(style.subtleSurface, in: RoundedRectangle(cornerRadius: 12))
     }
@@ -3565,6 +3739,7 @@ struct StoryFormattedProseView: View {
             let text: String
             switch segment {
             case .prose(let value), .comment(let value), .details(_, let value): text = value
+            case .inlineHTML(_, let fallback): text = fallback
             case .html(let value):
                 if let panel = panels[index] {
                     for prompt in panel.prompts { count(prompt) }

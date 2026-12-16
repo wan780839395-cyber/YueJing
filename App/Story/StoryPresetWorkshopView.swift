@@ -2,6 +2,24 @@ import Foundation
 import ReaderDomain
 import SwiftUI
 
+private struct StoryInitialRegexChoice: View {
+    static let key = "story.preset.allowNewRegex"
+    @AppStorage(Self.key) private var allowNewRegex = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("导入或首次选用时允许预设正则", isOn: $allowNewRegex)
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("story.preset.regex.initial")
+            Text("正则可调整显示和发给模型的文字。只对尚未决定的版本生效，保留已有授权、拒绝和每条规则的开关。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// Native iOS 16.6 SwiftUI workshop for importing, inspecting, and optionally selecting
 /// SillyTavern Chat Completion JSON narrative presets inside AI Story.
 /// Never parses files locally or logs file contents; delegates security-scoped reading to `LibraryService`.
@@ -18,6 +36,8 @@ struct StoryPresetWorkshopView: View {
 
     @AppStorage("story.globalPresetID") private var globalPresetID = ""
     @AppStorage("story.globalPresetDisabled") private var globalPresetDisabled = false
+    @AppStorage(StoryInitialRegexChoice.key) private var allowNewRegex = true
+    @State private var choosing: StoryPresetSummary?
     @State private var presetSearch = ""
     @FocusState private var searchingPresets: Bool
     @State private var presets: [StoryPresetSummary] = []
@@ -132,6 +152,11 @@ struct StoryPresetWorkshopView: View {
                 }
             }
         }
+        .disabled(choosing != nil)
+        .overlay { if choosing != nil { ProgressView("正在选用预设…").padding().yuePaper(appearance) } }
+        .task(id: choosing?.id) {
+            if let choosing { await finishSelection(choosing) }
+        }
         .sheet(item: $pickerHandoff.pickerAttempt, onDismiss: {
             pickerHandoff.handleSheetDismissed()
         }) { attempt in
@@ -169,6 +194,7 @@ struct StoryPresetWorkshopView: View {
         .onDisappear {
             guard !pickerHandoff.isPresenting else { return }
             isViewActive = false
+            choosing = nil
             cancelAllTasks()
             pickerHandoff.reset()
         }
@@ -180,6 +206,8 @@ struct StoryPresetWorkshopView: View {
     private var presetListContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                StoryInitialRegexChoice()
+                    .disabled(isImporting)
                 importActionCard
                 Label("导入和编辑会保留当前选择。设为全局后，所有使用全局预设的对话都会按现有权限加载该预设的任务和脚本。",
                       systemImage: "globe")
@@ -384,8 +412,8 @@ struct StoryPresetWorkshopView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     inspectButton(summary)
-                    if case .pick(_, let onSelect) = mode {
-                        choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                    if case .pick = mode {
+                        choosePresetButton(summary, isSelected: isSelected)
                     } else if summary.canSelect {
                         toggleGlobalPresetButton(summary, isSelected: isSelected)
                     }
@@ -394,8 +422,8 @@ struct StoryPresetWorkshopView: View {
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
                         inspectButton(summary)
-                        if case .pick(_, let onSelect) = mode {
-                            choosePresetButton(summary, isSelected: isSelected, onSelect: onSelect)
+                        if case .pick = mode {
+                            choosePresetButton(summary, isSelected: isSelected)
                         } else if summary.canSelect {
                             toggleGlobalPresetButton(summary, isSelected: isSelected)
                         }
@@ -413,7 +441,7 @@ struct StoryPresetWorkshopView: View {
 
     private func toggleGlobalPresetButton(_ summary: StoryPresetSummary, isSelected: Bool) -> some View {
         Button {
-            setGlobalPreset(isSelected ? nil : summary)
+            choose(summary)
         } label: {
             Label(isSelected ? "取消全局" : "设为全局", systemImage: isSelected ? "checkmark.circle.fill" : "globe")
                 .font(.caption.weight(.semibold))
@@ -455,12 +483,10 @@ struct StoryPresetWorkshopView: View {
 
     private func choosePresetButton(
         _ summary: StoryPresetSummary,
-        isSelected: Bool,
-        onSelect: @escaping (StoryPresetSummary?) -> Void
+        isSelected: Bool
     ) -> some View {
         Button {
-            onSelect(summary)
-            dismiss()
+            choose(summary)
         } label: {
             Text(summary.canSelect ? (isSelected ? "已选用" : "设为全局") : "不可选")
                 .font(.caption.weight(.semibold))
@@ -606,11 +632,34 @@ struct StoryPresetWorkshopView: View {
 
     private func pickActionFor(_ summary: StoryPresetSummary) -> (() -> Void)? {
         guard summary.canSelect else { return nil }
-        switch mode {
-        case .pick(_, let onSelect):
-            return { onSelect(summary); dismiss() }
-        case .manage:
-            return { setGlobalPreset(selectedPresetID == summary.id ? nil : summary) }
+        return { choose(summary) }
+    }
+
+    private func choose(_ summary: StoryPresetSummary) {
+        if isManaging && selectedPresetID == summary.id {
+            setGlobalPreset(nil)
+        } else {
+            choosing = summary
+        }
+    }
+
+    private func finishSelection(_ summary: StoryPresetSummary) async {
+        defer { if !Task.isCancelled { choosing = nil } }
+        do {
+            guard let service = model.service else { throw StoryPresetStorageError.unavailable }
+            let version = try await service.storyPresetForPlayerSelection(id: summary.id, allowNewRegex: allowNewRegex)
+            guard !Task.isCancelled, isViewActive else { return }
+            if inspectingVersion?.summary.id == summary.id { inspectingVersion = version }
+            switch mode {
+            case .pick(_, let onSelect):
+                onSelect(version.summary)
+                dismiss()
+            case .manage:
+                setGlobalPreset(version.summary)
+            }
+        } catch {
+            guard !Task.isCancelled, isViewActive else { return }
+            importFeedback = (true, "未切换预设。\(error.localizedDescription)")
         }
     }
 
@@ -704,7 +753,7 @@ struct StoryPresetWorkshopView: View {
                 }
             }
             do {
-                let version = try await service.importStoryPreset(from: url)
+                let version = try await service.importStoryPreset(from: url, allowNewRegex: allowNewRegex)
                 guard !Task.isCancelled, importRequestID == reqID, isViewActive else { return }
                 presets.removeAll { $0.id == version.summary.id }
                 presets.insert(version.summary, at: 0)
@@ -981,6 +1030,9 @@ struct StoryPresetDetailView: View {
                         .font(.footnote)
                         .foregroundStyle(appearance.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if !(managingGlobal && isGlobalDefault), version.presetRegexAuthorization == nil, !version.regexRules.isEmpty {
+                        StoryInitialRegexChoice()
+                    }
                     Button(action: pickAction) {
                         Label(managingGlobal && isGlobalDefault ? "取消全局预设" : "设为全局预设", systemImage: "globe")
                             .font(.subheadline.weight(.semibold))
@@ -2566,7 +2618,7 @@ private struct StoryPresetSampleOutput: View {
                         if !trimmed.isEmpty {
                             StoryFormattedProseView(text: trimmed, style: previewStyle)
                         }
-                    case .html(let htmlFragment):
+                    case .html(let htmlFragment), .inlineHTML(let htmlFragment, _):
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 5) {
                                 Image(systemName: "chevron.left.forwardslash.chevron.right")

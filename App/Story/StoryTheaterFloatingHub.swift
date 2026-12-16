@@ -52,12 +52,13 @@ struct StoryTheaterFloatingQuickOrb: View {
     let isVariablesExpanded: Bool
     let isBusy: Bool
     let isComposing: Bool
-    var scriptButtons: [String] = []
+    let sessionID: UUID
+    let hasScriptButtons: Bool
     let onOpenMenu: () -> Void
     let onOpenCharacterDeck: () -> Void
     let onOpenExtensionsAndTasks: () -> Void
     let onToggleVariables: () -> Void
-    var onTriggerScriptButton: ((String) -> Void)? = nil
+    let onOpenPlugin: (StoryTheaterPluginShortcut) -> Void
 
     @AppStorage("story.floatingOrb.dockRight") private var dockRight = true
     @AppStorage("story.floatingOrb.verticalFraction") private var verticalFraction = 0.56
@@ -66,7 +67,8 @@ struct StoryTheaterFloatingQuickOrb: View {
     @State private var tapReleaseTask: Task<Void, Never>?
     @State private var suppressTap = false
     @State private var isExpanded = false
-    @State private var showAllScripts = false
+    @State private var plugins: [StoryTheaterPluginShortcut] = []
+    @State private var refresh = UUID()
     private var isDragging: Bool { origin != nil }
     private var tucked: Bool { !isExpanded && !isDragging }
     // The visible tab fits inside the current text margin. Keep a 48 pt
@@ -136,7 +138,8 @@ struct StoryTheaterFloatingQuickOrb: View {
             let safeHeight = geo.size.height
             let currentX = center.x
             let currentY = center.y
-            let menuHeight = min(max(0, safeHeight - 16), CGFloat(174 + min(scriptButtons.count, 4) * 50 + (scriptButtons.count > 4 ? 54 : 0)))
+            let extras = plugins.count + (plugins.isEmpty ? 0 : 1) + (hasScriptButtons ? 1 : 0)
+            let menuHeight = min(max(0, safeHeight - 16), CGFloat(174 + min(extras, 4) * 50))
 
             ZStack {
                 if isExpanded {
@@ -242,10 +245,19 @@ struct StoryTheaterFloatingQuickOrb: View {
         .background(style.surface, in: RoundedRectangle(cornerRadius: 16))
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .accessibilityIdentifier("story.floatingOrb.menu")
+        .task(id: refresh) {
+            let entries = await StoryTheaterPluginShortcut.installed(in: sessionID)
+            if !Task.isCancelled { plugins = entries }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .storyTavernSettingsDidChange)) { _ in
+            plugins = []
+            refresh = UUID()
+        }
+        .onDisappear { plugins = [] }
     }
 
     private var quickMenuContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        LazyVStack(alignment: .leading, spacing: 6) {
             quickMenuRow(
                 icon: "person.crop.rectangle.stack",
                 title: "角色卡手牌",
@@ -282,32 +294,30 @@ struct StoryTheaterFloatingQuickOrb: View {
                 onToggleVariables()
             }
 
-            if !scriptButtons.isEmpty {
+            if !plugins.isEmpty || hasScriptButtons {
                 Divider()
                     .overlay(orbAccent.opacity(0.22))
-                if scriptButtons.count > 4 {
-                    Button(showAllScripts ? "只看前四项" : "全部脚本 · \(scriptButtons.count)") { showAllScripts.toggle() }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(StoryDeckButtonStyle())
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(style.accent)
+                ForEach(plugins) { plugin in
+                    pluginRow(plugin, icon: "puzzlepiece", badge: "菜单")
                 }
-                ForEach(scriptButtons.prefix(showAllScripts ? scriptButtons.count : 4), id: \.self) { buttonTitle in
-                    quickMenuRow(
-                        icon: "bolt.circle",
-                        title: buttonTitle,
-                        badge: "触发",
-                        isHighlighted: false,
-                        disabled: isBusy,
-                        accessibilityID: "story.floatingOrb.scriptButton.\(buttonTitle)"
-                    ) {
-                        collapseMenu()
-                        onTriggerScriptButton?(buttonTitle)
-                    }
+                if !plugins.isEmpty {
+                    pluginRow(.tools(in: sessionID), icon: "wrench.and.screwdriver", badge: "共用")
+                }
+                if hasScriptButtons {
+                    pluginRow(.buttons(in: sessionID), icon: "rectangle.grid.2x2", badge: "共用")
                 }
             }
         }
         .padding(10)
+    }
+
+    private func pluginRow(_ shortcut: StoryTheaterPluginShortcut, icon: String, badge: String) -> some View {
+        quickMenuRow(icon: icon, title: shortcut.title, badge: badge, isHighlighted: false, disabled: isBusy,
+                     accessibilityID: shortcut.accessibilityID) {
+            guard isExpanded, !isDragging, !suppressTap else { return }
+            collapseMenu()
+            onOpenPlugin(shortcut)
+        }
     }
 
     private func quickMenuRow(

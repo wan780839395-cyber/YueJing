@@ -2,6 +2,11 @@ import Foundation
 import GRDB
 
 extension StoryTurn {
+    /// The player's side is shared. Only the selected, visible reply owns a swipe.
+    public func messageSwipeIndex(isUser: Bool) -> Int {
+        isUser || isHearingProjection ? 0 : (envelope?.swipeIndex ?? 0)
+    }
+
     /// JSON bytes cross actor boundaries. The decoded dictionary is a local
     /// snapshot for a web host or the inspector, never a reference to live state.
     public func messageVariablesJSON(isUser: Bool) -> Data {

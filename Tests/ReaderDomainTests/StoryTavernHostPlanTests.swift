@@ -426,6 +426,52 @@ struct StoryTavernHostPlanTests {
         }
     }
 
+    // A trusted first install may start immediately. A later reimport must
+    // never revive a revoked grant, reuse it for a new graph or duplicate setup.
+    @Test func workshopInstallAndMenuRespectLocalChoicesAcrossReopens() throws {
+        typealias Store = StoryDeclarativePluginStorage
+        let suite = "story-menu-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        func install(_ id: String, enabled: Bool = true, data: String = "v1") throws -> StoryDeclarativePluginSpec {
+            let spec = StoryDeclarativePluginSpec(id: id, name: "山岚", enabled: !enabled, tools: [], rules: [],
+                                                  scriptSource: "void 0;")
+            var bundle = StoryPluginBundleStorage.Bundle(pluginID: id, files: [
+                "index.js": Data("void 0;".utf8), "settings.js": Data(data.utf8)
+            ])
+            bundle.manifest = .init(json: #"{"js":"index.js","hooks":{"install":"first","enable":"open"}}"#)
+            return try Store.install(spec, bundle: bundle, defaults: defaults, directory: dir,
+                                     bundleDirectory: dir, enableNew: enabled)
+        }
+        func entries() -> [String] { Store.panelEntries(defaults: defaults, directory: dir).map(\.id) }
+        let first = try install("north")
+        let second = try install("south")
+        let off = try install("west", enabled: false)
+        #expect(first.enabled && second.enabled && !off.enabled)
+        #expect(entries() == ["north", "south"])
+        let ticket = try #require(Store.lifecycleTicket(forPluginID: first.id, defaults: defaults))
+        #expect(Store.claimLifecycle(forPluginID: first.id, revision: ticket.revision, defaults: defaults) == ["install", "enable"])
+        let same = try install(first.id, enabled: false)
+        #expect(same.enabled)
+        #expect(Store.lifecycleTicket(forPluginID: first.id, defaults: defaults) == nil)
+        _ = try Store.change(same, enabled: false, defaults: defaults, directory: dir, bundleDirectory: dir)
+        let again = try install(first.id)
+        #expect(!again.enabled && entries() == ["south"])
+        let changed = try install(second.id, data: "v2")
+        #expect(!changed.enabled && entries().isEmpty)
+        let old = try #require(try Store.pendingRollback(forPluginID: second.id, directory: dir))
+        let restored = try Store.install(old.spec, bundle: old.bundle, version: old.version, defaults: defaults,
+                                         directory: dir, bundleDirectory: dir, restoring: old.revision, enableNew: true)
+        #expect(!restored.enabled && Store.loadEnabled(defaults: defaults, directory: dir).isEmpty)
+        _ = try Store.change(restored, enabled: true, defaults: defaults, directory: dir, bundleDirectory: dir)
+        #expect(entries() == ["south"])
+        #expect(Store.lifecycleTicket(forPluginID: second.id, defaults: defaults)?.pending == ["enable"])
+    }
+
     @Test func pluginInstallationSeparatesConsentFromImportedFlags() throws {
         let suite = "story-plugin-review-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))

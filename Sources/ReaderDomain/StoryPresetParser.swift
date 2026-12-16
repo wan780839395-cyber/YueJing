@@ -306,6 +306,12 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
         copy.presetRegexAuthorization = allowed
         return copy
     }
+
+    func applyingInitialRegexChoice(_ allowed: Bool?) -> Self {
+        guard let allowed, presetRegexAuthorization == nil, !regexRules.isEmpty else { return self }
+        return authorizingPresetRegex(allowed)
+    }
+
     public var scheduledTasks: [StoryPresetScheduledTask] = []
     public var chatFormat: StoryPresetChatFormat?
     /// Only the scrubbed extension subtrees are exposed to the plugin bridge.

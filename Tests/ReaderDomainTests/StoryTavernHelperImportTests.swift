@@ -10,6 +10,108 @@ struct StoryTavernHelperImportTests {
         return try #require(items.first)
     }
 
+    // A second script must not silently remove the first menu. Local copies
+    // may be renamed by the picker, while a signed link can change every time.
+    @Test func standaloneScriptsCoexistAndOnlyReviewedUpdatesCanStart() async throws {
+        typealias Store = StoryDeclarativePluginStorage
+        let suite = "standalone-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let inbox = dir.appendingPathComponent("unshared-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        func local(_ name: String, _ text: String) async throws -> StoryDeclarativePluginSpec {
+            let url = inbox.appendingPathComponent(name)
+            try Data(text.utf8).write(to: url)
+            guard case .script(let item) = try await Import.inspectScript(url) else { throw Import.Failure.unsupported }
+            let mapping = item.mapping
+            return try Store.install(mapping.spec, defaults: defaults, directory: dir, bundleDirectory: dir,
+                                     enableNew: mapping.format.allowsInitialActivation(of: mapping.spec))
+        }
+        func remote(_ path: String, _ code: String) async throws -> StoryDeclarativePluginSpec {
+            let prepared = try await StoryTavernRemoteInstaller.prepareForURLInstallation(
+                from: "https://fixture.invalid/private-folder/" + path, fetch: { _ in Data(code.utf8) })
+            let item = try #require(prepared.first)
+            return try Store.install(item.spec, bundle: item.bundle, version: item.version, defaults: defaults,
+                                     directory: dir, bundleDirectory: dir,
+                                     enableNew: item.format.allowsInitialActivation(of: item.spec))
+        }
+        func active() -> [String] { Store.panelEntries(defaults: defaults, directory: dir).map(\.id) }
+        let north = try await local("clock.js", "window.tick=1")
+        let south = try await local("weather.js", "window.cloud=1")
+        #expect(north.id != south.id && north.name == "clock" && south.name == "weather")
+        #expect(active() == [north.id, south.id] && !north.id.contains("unshared-folder"))
+        _ = try Store.change(north, enabled: false, defaults: defaults, directory: dir, bundleDirectory: dir)
+        let renamed = try await local("clock-copy.js", "window.tick=1")
+        let different = try await local("clock.js", "window.tick=2")
+        #expect(renamed.id == north.id && !renamed.enabled && !different.enabled && different.id != north.id)
+        let atlas = try await remote("panel.js?signature=alpha", "window.atlas=1")
+        let frost = try await remote("second/panel.js", "window.frost=1")
+        let plain = try await remote("plain?key=alpha", "window.plain=1")
+        #expect(atlas.id != frost.id && atlas.name == frost.name)
+        #expect(active() == [south.id, atlas.id, frost.id, plain.id])
+        #expect(!atlas.id.contains("alpha") && !atlas.id.contains("folder") && !plain.id.contains("alpha"))
+        let repeatInstall = try await remote("panel.js?signature=beta", "window.atlas=1")
+        #expect(repeatInstall.enabled && repeatInstall.id == atlas.id)
+        let update = try await remote("panel.js?signature=gamma", "window.atlas=2")
+        #expect(!update.enabled && update.id == atlas.id && active() == [south.id, frost.id, plain.id])
+        #expect(try Store.pendingRollback(forPluginID: atlas.id, directory: dir)?.spec.scriptSource == "window.atlas=1")
+        let old = StoryDeclarativePluginSpec(id: "tavern:Tavern Plugin", name: "Tavern Plugin", enabled: true,
+                                             tools: [], rules: [], scriptSource: "window.bell=1")
+        _ = try Store.install(old, defaults: defaults, directory: dir, bundleDirectory: dir)
+        let recovered = try await local("bell.js", "window.bell=1")
+        #expect(!recovered.enabled && recovered.id == old.id)
+        let disguised = inbox.appendingPathComponent("export.txt")
+        try Data(#"{"type":"script","id":"clock","enabled":false,"content":"void 0;"}"#.utf8).write(to: disguised)
+        guard case .json = try await Import.inspectScript(disguised) else {
+            Issue.record("A helper export still needs JSON review")
+            return
+        }
+        let tooLarge = inbox.appendingPathComponent("oversize.js")
+        try Data().write(to: tooLarge)
+        let stream = try FileHandle(forWritingTo: tooLarge)
+        try stream.truncate(atOffset: UInt64(StoryTavernPluginMapper.scriptLimit) + 1)
+        try stream.close()
+        await #expect(throws: Import.Failure.tooLarge) { try await Import.inspectScript(tooLarge) }
+        await #expect(throws: Import.Failure.invalidScript) { try await local("empty.js", " \n") }
+        #expect(Store.loadAll(defaults: defaults, directory: dir).first(where: { $0.id == old.id })?.scriptSource == old.scriptSource)
+        #expect(Store.loadLight(defaults: defaults).count == 7)
+    }
+
+    // The install choice is separate from an author's script switch and
+    // button visibility. Neither a file nor a hidden button grants authority.
+    @Test func firstHelperInstallKeepsInactiveScriptsAndPrivateButtonsOff() throws {
+        let json = #"""
+        [{"type":"script","id":"night","content":"void 1;","enabled":false},
+         {"type":"script","id":"morning","content":"void 2;","button":{"buttons":[{"name":"ring"},{"name":"hide","visible":false}]}},
+         {"type":"script","id":"midday","enabled":true,"content":"void 3;","button":{"enabled":false,"buttons":[{"name":"rest"}]}}]
+        """#
+        let items = try Import.inspect(Data(json.utf8))
+        let suite = "helper-switches-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        for item in items {
+            let m = item.mapping
+            try StoryDeclarativePluginStorage.install(m.spec, bundle: m.helperBundle, defaults: defaults,
+                directory: dir, bundleDirectory: dir, enableNew: m.format.allowsInitialActivation(of: m.spec))
+        }
+        #expect(items.map(\.mapping.scriptButtons) == [[], ["ring"], []])
+        let active = StoryDeclarativePluginStorage.loadEnabled(defaults: defaults, directory: dir)
+        #expect(active.map(\.id) == ["morning", "midday"])
+        let night = try #require(StoryDeclarativePluginStorage.loadAll(defaults: defaults, directory: dir).first)
+        _ = try StoryDeclarativePluginStorage.change(night, enabled: true, defaults: defaults,
+                                                     directory: dir, bundleDirectory: dir)
+        let reopened = StoryDeclarativePluginStorage.panelEntries(defaults: defaults, directory: dir)
+        #expect(reopened.map(\.id) == ["night", "morning", "midday"])
+    }
+
     @Test func aHelperTakesPriorityOverExtraDeclarativeKeysAndKeepsTheExactSource() throws {
         let item = try inspect(#"""
         {"type":"script","enabled":true,"id":"  pack  ","name":"Kit","tools":[],"rules":[],

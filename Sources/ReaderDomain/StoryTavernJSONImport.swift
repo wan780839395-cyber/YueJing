@@ -71,7 +71,7 @@ public struct StoryTavernHelperSummary: Codable, Equatable, Sendable {
 /// fields. Saving must not reopen the picker URL or reparse a potentially changed file.
 public enum StoryTavernJSONImport {
     public enum Failure: LocalizedError, Equatable {
-        case unreadable, tooLarge, malformed, unsupported, preset, invalidControls
+        case unreadable, tooLarge, malformed, unsupported, preset, invalidControls, invalidScript
         case missingScript, missingIdentity, duplicateID, reservedID, damagedMetadata
 
         public var errorDescription: String? {
@@ -79,6 +79,7 @@ public enum StoryTavernJSONImport {
             case .unreadable: return "无法读取文件，请先在「文件」中下载到本机。"
             case .tooLarge: return "文件超过当前插件宿主的 64 MiB 读取上限。请按脚本分别导出。"
             case .malformed: return "无法解析 JSON，请检查文件是否完整。"
+            case .invalidScript: return "没有读到可用的脚本，请选择包含正文的 UTF-8 文件。"
             case .unsupported: return "没有识别到酒馆助手脚本、插件规则、扩展清单或工具声明。"
             case .preset: return "这是带提示词顺序的完整预设，请从「叙事预设」导入。"
             case .invalidControls: return "脚本开关或按钮设置格式有误。请检查 enabled、buttons 和 visible。"
@@ -115,7 +116,7 @@ public enum StoryTavernJSONImport {
         }
     }
 
-    public static func inspect(_ url: URL) async throws -> [Item] {
+    private static func readFile(_ url: URL) throws -> Data {
         try Task.checkCancellation()
         guard url.isFileURL else { throw Failure.unreadable }
         let access = url.startAccessingSecurityScopedResource()
@@ -124,7 +125,34 @@ public enum StoryTavernJSONImport {
               properties.isRegularFile == true, properties.isSymbolicLink != true else { throw Failure.unreadable }
         if let size = properties.fileSize, size > StoryTavernPluginMapper.scriptLimit { throw Failure.tooLarge }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { throw Failure.unreadable }
+        return data
+    }
+
+    public static func inspect(_ url: URL) async throws -> [Item] {
+        let data = try readFile(url)
         return try inspect(data, fallbackName: url.deletingPathExtension().lastPathComponent)
+    }
+
+    public enum ScriptFile: Sendable {
+        case script(Item), json
+    }
+
+    /// Keep file access, source hashing and the capability scan outside the
+    /// picker actor. A JSON export disguised as text still needs JSON review.
+    public static func inspectScript(_ url: URL) async throws -> ScriptFile {
+        let data = try readFile(url)
+        guard data.count <= StoryTavernPluginMapper.scriptLimit else { throw Failure.tooLarge }
+        guard let text = String(data: data, encoding: .utf8) else { throw Failure.invalidScript }
+        try Task.checkCancellation()
+        let mapping = StoryTavernPluginMapper.map(manifestJSON: nil, scriptSource: text, standaloneURL: url)
+        guard mapping.format == .rawScript else { return .json }
+        guard mapping.spec.scriptSource?.isEmpty == false else { throw Failure.invalidScript }
+        try Task.checkCancellation()
+        let tier = StoryTavernPluginMapper.compatibilityTier(
+            for: mapping.spec, unmappedFeatures: mapping.unmappedFeatures, format: mapping.format
+        )
+        return .script(.init(mapping: mapping, tier: tier,
+                             highlights: StoryTavernPluginMapper.unsupportedHighlights(for: mapping, tier: tier)))
     }
 
     public static func inspect(_ data: Data, fallbackName: String = "Tavern Plugin") throws -> [Item] {

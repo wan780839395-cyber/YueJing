@@ -7,6 +7,13 @@ public enum StoryTavernPluginFormat: String, Codable, Equatable, Sendable {
     case toolDeclarations
     case rawScript
 
+    /// A file may opt out, but its enabled flag can never supply player consent.
+    /// A raw browser script often has no statically mappable rules or tools.
+    public func allowsInitialActivation(of spec: StoryDeclarativePluginSpec) -> Bool {
+        if (self == .tavernHelperScript || self == .declarativeSpec) && !spec.enabled { return false }
+        return spec.scriptSource?.isEmpty == false || !spec.rules.isEmpty || !spec.tools.isEmpty
+    }
+
     public var displayTitle: String {
         switch self {
         case .declarativeSpec: return "声明式插件规则"
@@ -169,7 +176,7 @@ public enum StoryTavernPluginMapper {
         return try? script.presetHook()
     }
 
-    public static func map(manifestJSON: String?, scriptSource: String) -> Mapping {
+    public static func map(manifestJSON: String?, scriptSource: String, standaloneURL: URL? = nil) -> Mapping {
         var preview = Preview()
         if let manifestJSON {
             if let manifest = Preview.jsonObject(manifestJSON) {
@@ -192,6 +199,7 @@ public enum StoryTavernPluginMapper {
             }
         } else {
             preview.format = manifestJSON != nil ? .extensionManifest : .rawScript
+            if manifestJSON == nil { preview.identifyStandalone(source, at: standaloneURL) }
             preview.analyzeScript(source)
         }
         return preview.finish()
@@ -404,6 +412,26 @@ private struct Preview {
                           arguments: row["arguments"] as? [String: String] ?? [:]))
         }
     }
+    mutating func identifyStandalone(_ source: String, at url: URL?) {
+        // Picker URLs point at temporary copies. A content identity also lets
+        // unrelated local files with the same filename coexist. Remote updates
+        // follow the original location, never an expiring signature or a commit
+        // resolved for just this download.
+        if let url, !url.isFileURL, let host = url.host {
+            let locator = [url.scheme?.lowercased() ?? "", host.lowercased(),
+                           url.port.map(String.init) ?? "", url.path].joined(separator: "\u{0}")
+            explicitID = "tavern-remote:" + StoryPluginBundleStorage.pluginDigest(for: locator)
+        } else {
+            explicitID = "tavern-local:" + StoryPluginBundleStorage.pluginDigest(for: source)
+        }
+        if let url, url.isFileURL || ["js", "mjs"].contains(url.pathExtension.lowercased()) {
+            let title = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { name = title }
+        } else {
+            name = "独立脚本"
+        }
+    }
+
     mutating func analyzeScript(_ source: String) {
         guard source.contains(where: { !$0.isWhitespace }) else { return }
         if capturedScriptSource == nil { capturedScriptSource = source }

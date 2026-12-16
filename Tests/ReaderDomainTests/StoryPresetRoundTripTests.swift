@@ -17,6 +17,40 @@ struct StoryPresetRoundTripTests {
          {"id":"two","disabled":true,"findRegex":"/first/g","replaceString":"never","placement":[2],"markdownOnly":true}]}}
     """#
 
+    // The visible import choice applies once to this version. A later tap on
+    // the picker must preserve a refusal, even from another window or launch.
+    @Test func firstImportAndManualSelectionRespectPresetRegexDecisions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let service = LibraryService(store: store)
+        let file = root.appendingPathComponent("Twin.json")
+        try Data(seasonal.utf8).write(to: file)
+        let initial = try await service.importStoryPreset(from: file, allowNewRegex: true)
+        #expect(initial.presetRegexAuthorization == true)
+        #expect(initial.activePresetRegexRules.map(\.enabled) == [true, false])
+        let same = try await service.importStoryPreset(from: file, allowNewRegex: false)
+        #expect(same == initial)
+        let revoked = try await service.editStoryPreset(initial.authorizingPresetRegex(false), replacing: initial)
+        let reopened = LibraryService(store: try LibraryStore(root: root))
+        let kept = try await reopened.importStoryPreset(from: file, allowNewRegex: true)
+        let selected = try await reopened.storyPresetForPlayerSelection(id: kept.summary.id, allowNewRegex: true)
+        #expect(selected == revoked && selected.activePresetRegexRules.isEmpty)
+
+        try Data(seasonal.replacingOccurrences(of: "first", with: "next").utf8).write(to: file)
+        let other = try await reopened.importStoryPreset(from: file, allowNewRegex: false)
+        #expect(other.summary.id != initial.summary.id && other.summary.name == initial.summary.name)
+        #expect(other.presetRegexAuthorization == false && other.activePresetRegexRules.isEmpty)
+        try Data(seasonal.replacingOccurrences(of: "first", with: "older").utf8).write(to: file)
+        let legacy = try await reopened.importStoryPreset(from: file)
+        let stillPending = try await reopened.store.storyPreset(id: legacy.summary.id)
+        #expect(stillPending.presetRegexAuthorization == nil && stillPending.activePresetRegexRules.isEmpty)
+        let chosen = try await reopened.storyPresetForPlayerSelection(id: legacy.summary.id, allowNewRegex: true)
+        #expect(chosen == stillPending.authorizingPresetRegex(true))
+        let readAgain = try await reopened.store.storyPreset(id: chosen.summary.id)
+        #expect(readAgain == chosen && readAgain.activePresetRegexRules.map(\.enabled) == [true, false])
+    }
+
     @Test func oldPresetRetainsEditedPromptsAndLocalConsentIsNotSharedByNameOrExport() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -34,6 +34,95 @@ struct StoryPresetPresentationTests {
         #expect(StoryFrontendBlockParser.split(panel) == [.html(panel)])
     }
 
+    // A highlighted name is still prose when panels are folded. A hidden
+    // thought cannot be spoken or promoted into the player's choice list.
+    @Test func inlineProseSharesVisibilityWithSpeechChoicesAndFoldedHistory() {
+        let name = #"<span style="background-color:transparent; opacity:0.7; color:rgb(255,0,0)">青羽</span>"#
+        let shift = #"<span title="展开 > 收起" role="button" aria-expanded="false" style="color:transparent">密语<options>1. 偷听</options></span>"#
+        let line = "她叫\(name)，\(shift)停在门口。"
+        #expect(StoryFrontendBlockParser.split(line) == [.inlineHTML(source: line, fallback: "她叫青羽，…停在门口。")])
+        let speech = StoryFrontendBlockParser.narrativeProse(in: line)
+        #expect(speech.contains("她叫青羽") && speech.contains("停在门口"))
+        #expect(!speech.contains("密语") && !speech.contains("偷听"))
+        let draft = StoryActionSuggestions.extractSmallBlock(from: line + "<options><option>\(name)</option><option>离开</option></options>")
+        #expect(draft.prose == line)
+        #expect(draft.choices == ["青羽", "离开"])
+        let accent = #"<span title="展开 > 收起"><b>青</b>羽</span>"#
+        let example = #"<span title="<options>1. 假行动</options>">灯</span>"#
+        let visible = "她叫\(accent)。"
+        #expect(StoryFrontendBlockParser.narrativeProse(in: visible) == "她叫青羽。")
+        let actions = StoryActionSuggestions.extractSmallBlock(from: example +
+            "<options><option>\(accent)</option><option>歇脚</option></options>")
+        #expect(actions.prose == example && actions.choices == ["青羽", "歇脚"])
+        let siblings = "<span>夜<!-- </span> --><span hidden><b>密</b></span>幕</span>"
+        #expect(StoryFrontendBlockParser.split(siblings) == [.inlineHTML(source: siblings, fallback: "夜…幕")])
+        #expect(StoryFrontendBlockParser.narrativeProse(in: siblings) == "夜\n幕")
+        for style in ["color:rgba(255,0,0,0)", "color:rgb(255 0 0 / 0)", "opacity:0.00", "display:none"] {
+            let concealed = "<span style=\"\(style)\">内心</span>"
+            #expect(StoryFrontendBlockParser.split(concealed) == [.inlineHTML(source: concealed, fallback: "…")])
+            #expect(StoryFrontendBlockParser.narrativeProse(in: concealed).isEmpty)
+        }
+    }
+
+    // Inline layouts can span consecutive lines. Keep native paragraphs and
+    // complete escaped / nested illustration tags outside the web document.
+    @Test func inlineDialoguePreservesIllustrationBoundariesAndNativeParagraphs() {
+        let accent = "<span style='color:red'>光</span>"
+        let rows = (1...90).map { "第\($0)盏\(accent)" }
+        let dialogue = rows.joined(separator: "\n")
+        let fallback = dialogue.replacingOccurrences(of: accent, with: "光")
+        let panel = StoryProseSegment.inlineHTML(source: dialogue, fallback: fallback)
+        #expect(StoryFrontendBlockParser.split(dialogue) == [panel])
+        #expect(StoryFrontendBlockParser.split(dialogue + "\n幕间\n" + dialogue) == [panel, .prose("\n幕间\n"), panel])
+        for prompt in ["远山 [夜间] 船影", "月光] 渡船"] {
+            let tag = prompt.contains("[") ? "[img: \(prompt)]" : StoryImageTagParser.tag(for: prompt)
+            let scene = dialogue + tag + dialogue
+            #expect(StoryFrontendBlockParser.split(scene) == [panel, .prose(tag), panel])
+            #expect(StoryImageTagParser.split(tag) == [.imagePrompt(prompt)])
+            #expect(!StoryFrontendBlockParser.narrativeProse(in: scene).contains(prompt))
+            let source = "<span title='\(tag)'>星<b>\(tag)</b>夜</span><span hidden>\(tag)</span>"
+            let content = StoryFrontendBlockParser.inlineIllustrations(in: source, fallback: "星\(tag)夜…")
+            #expect(content.html == "<span title='\(tag)'>星<b></b>夜</span><span hidden>\(tag)</span>")
+            #expect(content.fallback == "星夜…" && content.prompts == [prompt])
+            // Equal prompts on adjacent native and inline cards still belong
+            // to different saved images after a reopen.
+            let repeated = tag + "<span>星\(tag)夜\(tag)</span>"
+            let order = StoryShotOrder(text: repeated, segments: StoryImageTagParser.split(repeated))
+            #expect(order.ordinal(proposed: nil, slot: "0-text-0", original: prompt) == 0)
+            #expect(order.ordinal(proposed: nil, slot: "1-html-1-0", original: prompt) == 1)
+            #expect(order.ordinal(proposed: nil, slot: "1-html-1-1", original: prompt) == 2)
+            #expect(order.ordinal(proposed: nil, slot: "1-html-1-2", original: prompt) == nil)
+        }
+    }
+
+    // A styled disclosure or a JS-populated mount owns a single document.
+    // Never execute a commented-out example or an incomplete streaming tail.
+    @Test func mixedPanelsKeepAuthorMarkupWithoutReplayingOrActivatingExamples() {
+        let title = "<details><summary><span>关系<span>面板</span></span></summary>故人</details>"
+        let root = "<div id='ledger'></div>"
+        let setup = "<style>#ledger{color:blue}</style>\n<script>document.querySelector('#ledger').textContent='灯塔'</script>"
+        #expect(StoryFrontendBlockParser.split("甲\(title)乙\(root)\(setup)丙") ==
+                [.prose("甲"), .html(title), .prose("乙"), .html(root + setup), .prose("丙")])
+        #expect(StoryFrontendBlockParser.split(root + "正文" + setup) == [.html(root), .prose("正文"), .html(setup)])
+        #expect(StoryFrontendBlockParser.split("前<!--<html>\(setup)</html>-->后") == [.prose("前后")])
+        #expect(StoryFrontendBlockParser.split("前<span hidden>密语\(setup)") == [.prose("前…")])
+        #expect(StoryFrontendBlockParser.narrativeProse(in: "前<span hidden>密语\(setup)") == "前")
+
+        // The prompt may itself illustrate an incomplete tag. It must not
+        // swallow the actual mask after the image when tag matches are reused.
+        let prompt = "[img: panel <span ]"
+        let mask = "<span hidden>密语</span>"
+        let mixed = root + prompt + mask + "清晨"
+        #expect(StoryFrontendBlockParser.split(mixed) == [
+            .html(root), .prose(prompt), .inlineHTML(source: mask + "清晨", fallback: "…清晨")
+        ])
+        #expect(StoryFrontendBlockParser.literalProse(in: mixed) == [prompt, "清晨"])
+        let partial = root + root + "<div>开头<div>已完整</div>"
+        #expect(StoryFrontendBlockParser.split(partial) == [
+            .html(root), .html(root), .prose("<div>开头"), .html("<div>已完整</div>")
+        ])
+    }
+
     @Test func nyaTagsGameWrapperAndFencedLiterals() {
         let result = StoryThinkingExtractor.extract(from: "<think_nya~>plan</think_nya><report_nya>report</report_nya~><!-- </think> --><game>scene</game>")
         #expect(result.thinking == "plan\n\nreport")
@@ -95,6 +184,21 @@ extension StoryPresetPresentationTests {
         let recap = StoryTurnSummaryRecap.entries(from: [a,b,c])
         #expect(recap.map(\.id) == [b.id, c.id] && recap.map(\.sequence) == [2,3])
         #expect(recap.map(\.text) == ["First", "Second"])
+
+        let heading = #"<summary class="title" role="button" aria-expanded="false" title="x > y">本幕总结</summary>"#
+        let body = "与<span style='color:red'>青羽</span>相遇。<span hidden>密语</span>"
+        let styled = "<details>\(heading)\(body)</details>"
+        #expect(StoryFrontendBlockParser.split(styled) == [.html(styled)])
+        let cases = [styled, "<details><summary>剧情总结</summary>\(body)</details>"]
+        for text in cases {
+            #expect(StoryTurnSummaryRecap.summary(in: text) == "与青羽相遇。")
+            for example in ["<div>\(text)</div>", "<span hidden>\(text)</span>",
+                            "<details hidden>\(heading)\(body)</details>",
+                            "<details><summary hidden>本幕总结</summary>\(body)</details>",
+                            "<details>\(heading)<div>网页示例</div></details>"] {
+                #expect(StoryTurnSummaryRecap.summary(in: example) == nil)
+            }
+        }
     }
 
     @Test func illustrationModesPriorityAndSourceAnchors() throws {

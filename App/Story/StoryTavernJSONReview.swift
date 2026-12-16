@@ -6,6 +6,7 @@ import SwiftUI
 struct StoryTavernJSONReview: View {
     typealias Item = StoryTavernJSONImport.Item
     let file: StoryTavernPackageFile
+    @Binding var enableNew: Bool
     let install: ([Item]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var items: [Item] = []
@@ -40,8 +41,7 @@ struct StoryTavernJSONReview: View {
                         ])
                         .yueRevealTransition()
                     }
-                    Text("仅在本机检查。保存不会运行脚本。新增或有改动的脚本默认停用，原样重导会保留本机开关。")
-                    Text("启用后，脚本可能访问当前会话、修改请求和保存数据。仅启用你信任的来源。")
+                    Text("原样重导保留本机开关。文件中已关闭的脚本和替换版本要手动启用。")
                         .foregroundStyle(.secondary)
                 }
                 .font(.footnote)
@@ -59,11 +59,13 @@ struct StoryTavernJSONReview: View {
                 }
                 if !items.isEmpty {
                     Section {
+                        if replacementCount < items.count { StoryNewPluginChoice(enableNew: $enableNew) }
                         Button {
                             if replacementCount > 0 { confirmReplacement = true }
                             else { commit() }
                         } label: {
-                            Label("保存 \(items.count) 个插件", systemImage: "square.and.arrow.down")
+                            Label(enableNew && replacementCount < items.count ? "保存 \(items.count) 项并启用新增插件" : "保存 \(items.count) 个插件",
+                                  systemImage: "square.and.arrow.down")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
