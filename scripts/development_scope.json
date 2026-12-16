@@ -377,7 +377,6 @@
           "5": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
           "6": "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d",
           "7": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
-          "8": "6fea14590b1a4b34d0ff422b7dd85fba1977a7b7592feccc2eb27c87532e0dea",
           "9": "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5",
           "10": "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4",
           "11": "f43c6391db8f48e61bcc130a08a3ba281debd55b7f0239f5bf8da255734dab1c",
@@ -457,6 +456,37 @@
         "groups": {
           "1": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23"
         }
+      },
+      {
+        "source": "9c1f6b1a1ec8b423acfa4f9389081b50a16bc9e0",
+        "run_id": "49886121939",
+        "partition": "YueJingUI",
+        "artifact_sha256": "0cf28603c590db143b968810b405e64dbfc3a3fb551c1366ea9735eaf3d664d2",
+        "evidence_sha256": "62de91c81ecd38906308d94a1a6ae006eb8ec457a4dde41455781619395a8575",
+        "groups": {
+          "2": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
+          "3": "4d27c039dc2de998479b2e0b7605501ab21cd9b223b7661a63e95ed9d7eec9ad",
+          "4": "5db26c62ddb1f4d8e64debbf6d71d55933a029fd23471b35f109313959034e94",
+          "5": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
+          "6": "20cb405d376a5faa6b4e0f7fb82bdea8a7250d729f4e505fbf68666d36cfe0ea"
+        }
+      },
+      {
+        "source": "9c1f6b1a1ec8b423acfa4f9389081b50a16bc9e0",
+        "run_id": "49886121939",
+        "partition": "YueJingUI-2",
+        "artifact_sha256": "c8315e14df3f69e388f2b65bf1de3a75c2efc43b3e437b44d039d1fdce46ba6f",
+        "evidence_sha256": "fc615f19dd9243abbac34bf3ce2cc03ed4e092b864f3f4b27947ae8f9a7ace07",
+        "groups": {
+          "1": "bf20c8793c0d18b84a20323681e0a6c49f7e5517cbf8605bff43e7e43e3b39ee",
+          "2": "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b",
+          "3": "7424da53dfedadbcedcfc92e22548b4c0afe3cb8681a80039bfa15663587b309",
+          "4": "94b3b081e3e3c1a54c7f1a9b1d22875a6669190150d86e7934994d64a12b91de",
+          "5": "e50c3bc173c880e00648b0ded35f383d2accda1aee9eee735f3e62c3991661a5",
+          "6": "48594a6141ab017d1d0f0a59da5d231bfbdb92bfcf0a7f46401ccd1bf9313a8f",
+          "7": "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62",
+          "8": "68854607157118072003b4a8e65c2a73814f0979c5692b41fe979a210c6db77f"
+        }
       }
     ],
     "jobs": {
@@ -464,23 +494,10 @@
         6
       ],
       "YueJingUI": [
-        23,
-        44,
-        33,
-        36,
-        38,
-        52
-      ],
-      "YueJingUI-2": [
-        18,
-        46,
-        20,
-        21,
-        30,
-        34,
-        47,
-        48
+        24,
+        23
       ]
-    }
+    },
+    "single_mac": true
   }
 }
