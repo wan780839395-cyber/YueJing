@@ -234,7 +234,13 @@ enum ReadingUITestFixture {
               <button type="button" data-title="听潮" value="我停在岸边听潮。" onclick="pick(this)">听潮</button>
               <button type="button" data-title="访灯" value="我沿石阶走向灯塔。" onclick="pick(this)">访灯</button>
             </div>
+            <button type="button" onclick="toggleOptions(this)">暂停选项</button>
             <script>
+            function toggleOptions(control) {
+              const region = document.querySelector('.option-region');
+              region.hidden = !region.hidden;
+              control.textContent = region.hidden ? '恢复选项' : '暂停选项';
+            }
             async function pick(button) {
               const field = document.getElementById('send_textarea');
               field.value = button.value;
@@ -248,6 +254,7 @@ enum ReadingUITestFixture {
             }
             </script>
             </body></html>
+            <choices>1. 先在岸上等等</choices>
             """
             _ = try await service.startStory(book: book, roleKind: .original, roleName: "合成守灯人",
                                              premise: "", profile: nil, customOpening: opening)

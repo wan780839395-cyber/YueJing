@@ -352,6 +352,38 @@ async function bridge(enabled) {
     assert.equal(host.getContext().variables.local.get('room.text'),'different');
     assert.equal(host.getContext().variables.local.has('room.score'),false);
     assert.equal(host.getContext().variables.local.get('room.list.2'),12);
+
+    // A card can scroll offscreen while an event listener is suspended and
+    // a write awaits approval. Its DOM may later be mounted in a new host.
+    let resume, follow = 0;
+    host.eventOn('handoff', () => new Promise(done => { resume = done; }));
+    host.eventOn('handoff', () => { follow++; });
+    const oldEvent = host.eventEmit('handoff', 'sample');
+    field.value = 'unfinished';
+    const priorTap = host.getContext().generate();
+    local.set('room.text','unconfirmed');
+    const oldWrite = relayed.at(-1);
+    assert.equal(oldWrite.mount,'card-1');
+    const oldCommand = host.triggerSlash('/echo wait');
+    assert.equal(relayed.at(-1).mount,'card-1');
+    const count = relayed.length;
+    host.__yjReleaseInline('card-1');
+    await strict.rejects(oldCommand,/未收到操作回执/);
+    assert.equal(await priorTap,'');
+    await strict.rejects(host.triggerSlash('/echo hidden'),/未挂载/);
+    assert.equal(local.get('room.text'),'different');
+    host.__yjInlineMount = 'card-2';
+    host.__yjReleaseInline('card-1');
+    host.__yjResolveSTscript(oldWrite.id,'ok');
+    resume();
+    await oldEvent;
+    assert.equal(follow,0);
+    assert.equal(relayed.length,count);
+    assert.equal(local.get('room.text'),'different');
+    await host.eventEmit('current','sample');
+    assert.equal(relayed.length,count+1);
+    assert.equal(relayed.at(-1).mount,'card-2');
+    assert.equal(relayed.at(-1).relayEvent,'current');
   }
 }
 

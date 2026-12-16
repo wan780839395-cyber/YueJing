@@ -8,12 +8,14 @@ public enum StoryActionSuggestions {
 
         public static let key = "story.actions.presentation"
 
-        public func showsNative(in rendered: String, rendersWeb: Bool, allowsInteractions: Bool) -> Bool {
+        /// Only a live control can replace the fallback. Markup alone says
+        /// nothing about loading, permissions or the current candidate.
+        public func showsNative(hasUsablePanel: Bool, rendersWeb: Bool, allowsInteractions: Bool) -> Bool {
             switch self {
             case .hidden: return false
             case .alongside: return true
             case .automatic:
-                return !(rendersWeb && allowsInteractions && StoryFrontendBlockParser.containsInteractiveOptions(rendered))
+                return !(rendersWeb && allowsInteractions && hasUsablePanel)
             }
         }
     }
@@ -22,6 +24,20 @@ public enum StoryActionSuggestions {
         case opening
         case reply(StoryTurn)
         case waiting
+    }
+
+    public struct Scope: Equatable, Sendable {
+        public let sessionID: UUID
+        public let turnID: UUID?
+        public let turnSequence: Int
+    }
+
+    public static func scope(sessionID: UUID, turns: [StoryTurn]) -> Scope? {
+        switch source(in: turns) {
+        case .waiting: return nil
+        case .opening: return Scope(sessionID: sessionID, turnID: nil, turnSequence: 0)
+        case .reply(let turn): return Scope(sessionID: sessionID, turnID: turn.id, turnSequence: turn.sequence)
+        }
     }
 
     /// A hidden note does not advance the scene. A new player line consumes
@@ -92,7 +108,9 @@ public enum StoryActionSuggestions {
         return (choices, tips)
     }
 
-    private static let choiceBlock = try! NSRegularExpression(pattern: #"(?is)<(small|options|choices)(?:\s+[^>]*)?>(.*?)</\1\s*>"#)
+    private static let choiceBlock = try! NSRegularExpression(
+        pattern: #"(?is)<(small|options|choices)"# + StoryFrontendBlockParser.attributes + #"(.*?)</\1\s*>"#)
+    private static let choiceStart = try! NSRegularExpression(pattern: #"(?i)<(?:small|options|choices)(?=[\s/>])"#)
 
     // Examples, private markup and JSON values may contain well-formed option
     // tags. Only a literal top-level block can offer an action to the player.
@@ -100,7 +118,7 @@ public enum StoryActionSuggestions {
         pattern: #"(?is)<!--.*?(?:-->|\z)|<(code|pre|UpdateVariable|JSONPatch|json_patch|think(?:ing|_nya~?)?|report_nya~?|thought_process)\b[^>]*>.*?(?:</\1\s*>|\z)|\x60[^\r\n\x60]+\x60"#)
 
     private static func actionRanges(in text: String) -> [NSRange] {
-        let literal = StoryFrontendBlockParser.literalRanges(in: text)
+        let literal = StoryFrontendBlockParser.literalRanges(in: text, forActions: true)
         var result = [NSRange]()
         for range in literal {
             var cursor = range.location
@@ -131,7 +149,11 @@ public enum StoryActionSuggestions {
     private static let placeholder = try! NSRegularExpression(pattern: #"(?i)<(?:user|char)>|\{\{(?:user|char)\}\}"#)
 
     public static func extractSmallBlock(from narration: String) -> (prose: String, choices: [String], tips: String?) {
-        guard narration.contains("<") else { return (narration, [], nil) }
+        // Most labeled lines do not carry choices. The render pass will
+        // classify their visible text without a second full panel walk.
+        guard choiceStart.firstMatch(in: narration, range: NSRange(narration.startIndex..., in: narration)) != nil else {
+            return (narration, [], nil)
+        }
         let source = narration as NSString
         var choices: [String] = [], tips: [String] = []
         let matches = actionRanges(in: narration).flatMap { choiceBlock.matches(in: narration, range: $0) }
@@ -141,14 +163,15 @@ public enum StoryActionSuggestions {
             prose += source.substring(with: NSRange(location: start, length: match.range.location - start))
             start = NSMaxRange(match.range)
             let tag = source.substring(with: match.range(at: 1)).lowercased()
-            let block = StoryFrontendBlockParser.removingEmphasis(source.substring(with: match.range(at: 2)))
-                .replacingOccurrences(of: #"(?i)</?(?:option|li|p)\b[^>]*>|<br\s*/?>"#, with: "\n", options: .regularExpression)
-                .replacingOccurrences(of: #"(?i)</?(?:ul|ol)\b[^>]*>"#, with: "", options: .regularExpression)
-            let parsed = replyOptions(block, format: tag == "small" ? .small : .tagged)
-            if parsed.choices.isEmpty {
+            guard let block = StoryFrontendBlockParser.optionText(source.substring(with: match.range(at: 2))) else {
                 prose += source.substring(with: match.range)
                 continue
             }
+            let parsed = replyOptions(block.text, format: tag == "small" ? .small : .tagged)
+            if parsed.choices.isEmpty || block.hasControls {
+                prose += source.substring(with: match.range)
+            }
+            guard !parsed.choices.isEmpty else { continue }
             choices.append(contentsOf: parsed.choices)
             tips.append(contentsOf: parsed.tips)
         }
@@ -160,8 +183,8 @@ public enum StoryActionSuggestions {
         guard !player.isEmpty else { return [] }
         let block = extractSmallBlock(from: narration)
         if !block.choices.isEmpty { return block.choices }
-        // An unfinished explicit block is not a trailing list of choices.
-        guard block.prose.range(of: #"(?i)<(?:options|choices)(?:\s+[^>]*)?>"#, options: .regularExpression) == nil else { return [] }
+        // Incomplete blocks never reach the trailing literal range. A tag
+        // inside a page or a concealed list must not veto the real next row.
         guard let tail = actionRanges(in: block.prose).last, NSMaxRange(tail) == (block.prose as NSString).length else { return [] }
         let options = replyOptions((block.prose as NSString).substring(with: tail), format: .numbered).choices
         if !options.isEmpty { return options }

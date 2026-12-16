@@ -29,11 +29,7 @@ struct StorySessionTheaterView: View {
         let paragraphs: [String]
     }
 
-    private struct ActionSuggestionScope: Equatable {
-        let sessionID: UUID
-        let turnID: UUID?
-        let turnSequence: Int
-    }
+    private typealias ActionSuggestionScope = StoryActionSuggestions.Scope
 
     static func forkBadgeLabel(for forkSequence: Int?) -> String? {
         guard let forkSequence else { return nil }
@@ -168,6 +164,7 @@ struct StorySessionTheaterView: View {
     @State private var stageSummaryTask: Task<Void, Never>?
     @State private var batchMemoryTask: Task<Void, Never>?
     @State private var currentSuggestions: [String] = []
+    @State private var authorOptionScope: ActionSuggestionScope?
     @State private var currentSuggestionTips: String?
     @State private var currentSuggestionScope: ActionSuggestionScope?
     @State private var blockedSuggestionChoice: String?
@@ -466,22 +463,15 @@ struct StorySessionTheaterView: View {
 
     private var expectedActionSuggestionScope: ActionSuggestionScope? {
         guard hasLoadedTurns, !isLoadingTurns, loadErrorMessage == nil else { return nil }
-        switch StoryActionSuggestions.source(in: turns) {
-        case .waiting: return nil
-        case .opening: return ActionSuggestionScope(sessionID: session.id, turnID: nil, turnSequence: 0)
-        case let .reply(lastTurn):
-            return ActionSuggestionScope(
-                sessionID: session.id,
-                turnID: lastTurn.id,
-                turnSequence: lastTurn.sequence
-            )
-        }
+        return StoryActionSuggestions.scope(sessionID: session.id, turns: turns)
     }
 
     private var visibleActionSuggestions: (scope: ActionSuggestionScope, choices: [String])? {
         guard !isGeneratingRemote,
               let expected = expectedActionSuggestionScope,
               currentSuggestionScope == expected,
+              actionPresentation.showsNative(hasUsablePanel: authorOptionScope == expected,
+                                             rendersWeb: displayWebPanels, allowsInteractions: shareInlineChat),
               !currentSuggestions.isEmpty else {
             return nil
         }
@@ -1148,9 +1138,8 @@ struct StorySessionTheaterView: View {
             .onChange(of: isBusyWithTurn) { _ in presentPendingHostDraft() }
             .onChange(of: pendingDraft?.id) { _ in presentPendingHostDraft() }
             .onChange(of: isPresentingTavernWorkshop) { _ in presentPendingHostDraft() }
+            .onReceive(turnRenderCacheHolder.inlineChat.options.$presented) { authorOptionScope = $0 }
             .onChange(of: actionPresentation) { _ in refreshActionSuggestions() }
-            .onChange(of: shareInlineChat) { _ in refreshActionSuggestions() }
-            .onChange(of: displayWebPanels) { _ in refreshActionSuggestions() }
     }
 
     private func finishStateReview() {
@@ -2360,20 +2349,27 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func openingRenderInput(_ text: String) -> StoryTurnRenderCache.Input {
+        .opening(sessionID: session.id, text: text, turns: turns, pipeline: displayRegexPipeline,
+                 fingerprint: displayRegexFingerprint)
+    }
+
     private func openingReadingSection(_ prefs: StoryTurnRenderPreferences) -> some View {
         let style = resolvedStyle
         return VStack(alignment: .leading, spacing: 14) {
             if let customOpening = displayedCustomOpening {
                 if openingAdviceInText { openingNotice }
+                let input = openingRenderInput(customOpening)
                 StoryImmersiveOpeningCard(
                     openingText: customOpening,
+                    rendered: turnRenderCacheHolder.cache.render(input),
                     roleName: effectiveSession.roleName,
                     profile: effectiveSession.profile,
                     style: style,
                     showThinkingChain: prefs.showThinking,
-                    displayRegexPipeline: displayRegexPipeline.forOpening,
-                    openingDepth: turns.count,
-                    openingMessageDepth: displayRegexPipeline.hasDisplayDepthFilter ? StoryTavernChatProjection.lastMessageID(in: turns) + 1 : nil,
+                    displayRegexPipeline: input.pipeline,
+                    openingDepth: input.depth,
+                    openingMessageDepth: input.messageDepth,
                     blockRenderEnabled: prefs.renderHTML,
                     interactiveBridgeEnabled: prefs.bridge,
                     branchVariables: branchVariables,
@@ -3497,32 +3493,16 @@ struct StorySessionTheaterView: View {
                 regexFingerprint: displayRegexFingerprint
             ))
             character = lastTurn.speakerName ?? character
-            if !actionPresentation.showsNative(in: cached.renderedNarration, rendersWeb: displayWebPanels, allowsInteractions: shareInlineChat) {
-                rawChoices = []
-                extractedTips = nil
-            } else if !cached.smallBlock.choices.isEmpty {
-                rawChoices = cached.smallBlock.choices
-                extractedTips = cached.smallBlock.tips
-            } else {
-                let original = StoryActionSuggestions.extractSmallBlock(from: cached.thinkingSplit.prose)
-                rawChoices = original.choices.isEmpty
-                    ? StoryActionSuggestions.choices(for: cached.thinkingSplit.prose, player: effectiveSession.playerName)
-                    : original.choices
-                extractedTips = original.tips
-            }
+            let source = cached.actionSource
+            rawChoices = source.choices.isEmpty
+                ? StoryActionSuggestions.choices(for: cached.thinkingSplit.prose, player: effectiveSession.playerName)
+                : source.choices
+            extractedTips = source.tips
         } else if let customOpening = displayedCustomOpening {
-            let split = StoryThinkingExtractor.extract(from: customOpening, allowUnclosed: false)
-            let displayed = displayRegexPipeline.forOpening.displayText(split.prose, depth: turns.count,
-                visibleMessageDepth: StoryTavernChatProjection.lastMessageID(in: turns) + 1)
-            if !actionPresentation.showsNative(in: displayed, rendersWeb: displayWebPanels, allowsInteractions: shareInlineChat) {
-                rawChoices = []
-                extractedTips = nil
-            } else {
-                let smallBlock = StoryActionSuggestions.extractSmallBlock(from: displayed)
-                let source = smallBlock.choices.isEmpty ? StoryActionSuggestions.extractSmallBlock(from: split.prose) : smallBlock
-                rawChoices = source.choices.isEmpty ? StoryActionSuggestions.openingChoices(for: effectiveSession) : source.choices
-                extractedTips = source.tips
-            }
+            let cached = turnRenderCacheHolder.cache.render(openingRenderInput(customOpening))
+            let source = cached.actionSource
+            rawChoices = source.choices.isEmpty ? StoryActionSuggestions.openingChoices(for: effectiveSession) : source.choices
+            extractedTips = source.tips
         } else {
             rawChoices = StoryActionSuggestions.openingChoices(for: effectiveSession)
             extractedTips = nil
@@ -3543,7 +3523,7 @@ struct StorySessionTheaterView: View {
               isRouteActive,
               !isBusyWithTurn,
               !isGeneratingRemote,
-              scope == expectedActionSuggestionScope,
+              scope == visibleActionSuggestions?.scope,
               currentSuggestionScope == scope,
               currentSuggestions.contains(choice) else { return }
 
@@ -3559,7 +3539,7 @@ struct StorySessionTheaterView: View {
               isRouteActive,
               !isBusyWithTurn,
               !isGeneratingRemote,
-              scope == expectedActionSuggestionScope,
+              scope == visibleActionSuggestions?.scope,
               currentSuggestionScope == scope,
               currentSuggestions.contains(choice),
               blockedSuggestionChoice == choice,
@@ -7395,6 +7375,7 @@ struct StorySessionTheaterView: View {
 @MainActor
 private struct StoryImmersiveOpeningCard: View {
     let openingText: String
+    let rendered: StoryCachedTurnRender
     let roleName: String
     let profile: StoryCharacterProfile?
     let style: StoryResolvedStyle
@@ -7519,9 +7500,7 @@ private struct StoryImmersiveOpeningCard: View {
                 .accessibilityIdentifier("story.session.customOpening.profileTags")
             }
 
-            let extractedThinking = StoryThinkingExtractor.extract(from: openingText, allowUnclosed: false)
-            let thinkingSplit = displayRegexPipeline.displayedThinking(extractedThinking, depth: openingDepth, visibleMessageDepth: openingMessageDepth)
-            if let thinking = thinkingSplit.thinking, !thinking.isEmpty {
+            if let thinking = rendered.thinkingSplit.thinking, !thinking.isEmpty {
                 StoryThinkingChainCard(
                     thinking: thinking,
                     isStreaming: false,
@@ -7535,10 +7514,8 @@ private struct StoryImmersiveOpeningCard: View {
                         variables: branchVariables, onBridgeCommand: onBridgeCommand)
                 )
             }
-            let regexRendered = displayRegexPipeline.displayText(thinkingSplit.prose, depth: openingDepth, visibleMessageDepth: openingMessageDepth)
-            let strippedOpening = StoryActionSuggestions.extractSmallBlock(from: regexRendered).prose
             StoryTurnNarrationContentView(
-                renderedNarration: strippedOpening.isEmpty ? regexRendered : strippedOpening,
+                renderedNarration: rendered.proseNarration,
                 turnSequence: 0,
                 latestFloor: 0,
                 style: style,
@@ -7549,6 +7526,8 @@ private struct StoryImmersiveOpeningCard: View {
                 immersiveTemplateHTML: "",
                 immersiveTemplatePattern: "",
                 branchVariables: branchVariables,
+                precomputedSegments: rendered.segments,
+                preparedPanels: rendered.panels,
                 onBridgeCommand: onBridgeCommand
             )
         }
@@ -8702,6 +8681,14 @@ struct StoryCachedTurnRender: Sendable {
     let proseNarration: String
     let segments: [StoryProseSegment]
     let panels: [Int: StoryInlinePanelContent]
+
+    // A display rule can turn literal options into a widget. Keep the
+    // original alternatives available if that widget cannot be used.
+    var actionSource: StorySmallBlock {
+        guard smallBlock.choices.isEmpty, renderedNarration != thinkingSplit.prose else { return smallBlock }
+        let original = StoryActionSuggestions.extractSmallBlock(from: thinkingSplit.prose)
+        return StorySmallBlock(prose: original.prose, choices: original.choices, tips: original.tips)
+    }
 }
 
 /// Caches per-turn CoT extraction, display regex output, `<small>` action block extraction,
@@ -8726,6 +8713,14 @@ final class StoryTurnRenderCache {
         let playerDepth: Int?
         let pipeline: StoryRegexPipeline
         let regexFingerprint: String
+
+        static func opening(sessionID: UUID, text: String, turns: [StoryTurn], pipeline: StoryRegexPipeline,
+                            fingerprint: String) -> Self {
+            let depth = pipeline.hasDisplayDepthFilter ? StoryTavernChatProjection.lastMessageID(in: turns) + 1 : nil
+            return .init(turnID: sessionID, narration: text, depth: turns.count, messageDepth: depth,
+                         playerText: nil, playerDepth: nil, pipeline: pipeline.forOpening,
+                         regexFingerprint: "opening:" + fingerprint)
+        }
 
         fileprivate var key: StoryTurnRenderCacheKey {
             let usesDepth = pipeline.hasDisplayDepthFilter

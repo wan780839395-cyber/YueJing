@@ -74,7 +74,8 @@ def historical_specs(plan, revision, partition):
     specs = dev.groups.expand(plan, reviewed_files=files)
     require(dev.groups.selection_digest(specs) == plan['expanded_sha256'], 'Frozen expansion drift')
     if plan['schema'] == 3:
-        return assignment(plan, specs)[partition]  # History of history is never imported.
+        dev.schedule.impact.check_source(plan, dev.ROOT, revision, check_base=True)
+        return assignment(plan, specs, files)[partition]  # History of history is never imported.
     require(partition in plan['scheme_partitions'], 'Unknown source partition')
     return [s for s in specs if s['scheme'] == partition]
 
@@ -228,6 +229,82 @@ def exclude_host_assertion(spec, invocation, log, tree, summary, simulator, case
         failed_identifier=failed, line=first['line'], result_sha256=digest(tree))
 
 
+def paired_receipt(folder, z, plan, partition, source, run, raw_digest, simulator, *, history):
+    """Anchor each phase to the same GitHub job, but a distinct encrypted upload."""
+    from workflow_single_mac import APP, JOB, check_created, device, read
+    parent = folder.parent
+    run_meta = read(parent/'run.json')
+    jobs = read(parent/'jobs.json')
+    matches = [j for j in jobs['jobs'] if j['name'] == JOB]
+    require(len(matches) == 1 and jobs['total_count'] == len(jobs['jobs'])
+            and [j['conclusion'] for j in jobs['jobs'] if j['name'] == 'admission'] == ['success'],
+            'Missing or duplicate single Mac job or admission')
+    job = matches[0]
+    require(str(run_meta['id']) == str(job['run_id']) == run
+            and run_meta['workflow_id'] == 398234793 and run_meta['event'] == 'workflow_dispatch'
+            and run_meta['path'] == '.github/workflows/task3-validate.yml'
+            and run_meta['head_branch'] == job['head_branch'] == plan['branch']
+            and run_meta['head_sha'] == job['head_sha'] == source
+            and run_meta['run_attempt'] == job['run_attempt'] == 1
+            and run_meta['status'] == job['status'] == 'completed' and job['runner_id']
+            and run_meta['conclusion'] == job['conclusion']
+            and (job['conclusion'] == 'success' or (history and job['conclusion'] == 'failure'))
+            and all(j['conclusion'] == 'skipped' for j in jobs['jobs'] if j['name'] not in ('admission', JOB)),
+            'Job provenance, route or outcome mismatch')
+    steps = [f'Run {partition} on the shared Mac', f'Seal {partition} evidence separately',
+             f'Upload {partition} encrypted evidence']
+    if not history:
+        steps.append('Verify both isolated uploads and development results')
+    for step in steps:
+        outcomes = [s['conclusion'] for s in job['steps'] if s['name'] == step]
+        require(outcomes == ['success'] or (history and outcomes == ['failure'] and step.startswith('Run ')),
+                'Missing or failed phase step: ' + step)
+    receipt = json.loads(z.read('development/single-mac.json'))
+    start = receipt['job']
+    require(start['job'] == JOB and start['source'] == source and start['plan'] == raw_digest
+            and start['run'] == run and start['attempt'] == '1' and start['budget'] == plan['total_timeout_seconds']
+            and start['start'] <= receipt['started'] < receipt['finished'] <= start['start'] + start['budget']
+            and receipt['partition'] == partition and receipt['stage'] == 'execute' and not receipt['stop'],
+            'Phase was not executed within the approved session')
+    times = json.loads(z.read('development/runtime/timing.json'))
+    for event in ('inventory', 'selection', 'simulator-ready') + (('create','after-create') if partition == APP else ()):
+        require(times[event]['exit_code'] == 0 and not times[event]['timed_out']
+                and z.read('development/runtime/'+event+'.log').strip(), 'Incomplete simulator provenance')
+    old = json.loads(z.read('development/runtime/inventory.log'))
+    current = json.loads(z.read('task3/devices.json'))['devices']
+    template = json.loads(z.read('development/runtime/selection.log'))
+    require(simulator['udid'].encode() in z.read('development/runtime/simulator-ready.log'),
+            'Boot receipt for another device')
+    if partition == APP:
+        refreshed = json.loads(z.read('development/runtime/after-create.log'))
+        created = z.read('development/runtime/create.log').decode().strip()
+        check_created(old['devices'], current, template, created)
+        require(template == json.loads(z.read('task3/simulator-selection-before-create.json'))
+                and old['devices'] == json.loads(z.read('task3/devices-before-create.json'))['devices']
+                and refreshed['devices'] == current and dict(template, udid=created) == simulator,
+                'Missing or stale second device inventory')
+    else:
+        require(old['devices'] == current and template == simulator, 'First device inventory drifted')
+    runtime, row = device(current, simulator['udid'])
+    record, = (folder/'github').glob('*.json')
+    with zipfile.ZipFile(record.with_suffix('.zip')) as outer:
+        upload = dict(id=record.stem, cms_sha256=sha(outer.read('development-evidence.cms')))
+    return dict(job_id=job['id'], receipt=receipt, simulator=simulator,
+                model=(runtime, row['deviceTypeIdentifier']), upload=upload)
+
+
+def verify_pair(results):
+    from workflow_single_mac import check_pair
+    first, second = (result['paired'] for result in results)
+    check_pair(first['receipt'], second['receipt'], [first['upload'], second['upload']])
+    a, b = first['simulator'], second['simulator']
+    require(first['job_id'] == second['job_id'] and first['model'] == second['model']
+            and a['udid'] != b['udid'] and dict(a, udid=b['udid']) == b, 'Mixed job, device or runtime')
+    left, right = (r['environment'] for r in results)
+    require(all(left[k] == right[k] for k in left if k not in ('scheme','build','generated_scheme_sha256')),
+            'Different single Mac toolchain or execution environments')
+
+
 def audited_partition(base, revision, run, partition, *, history=False):
     """Replay every invocation from the verified archive, never a summary copied from a different run."""
     require(re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('[1-9][0-9]*', run),
@@ -339,7 +416,12 @@ def audited_partition(base, revision, run, partition, *, history=False):
                        'generated_scheme_sha256', 'architecture', 'destination', 'configuration', 'scheme')}
         environment.update(platform=digest(platform), generator=digest(generator['result']),
                            build=digest(build['command']), packages=sha(z.read('task3/dependency-resolution.json')))
-        return dict(origin=receipt, specs=specs, environment=environment, summary=summary, excluded=excluded)
+        result = dict(origin=receipt, specs=specs, environment=environment, summary=summary, excluded=excluded)
+        if dev.schedule.single_mac(plan):
+            result['paired'] = paired_receipt(folder, z, plan, partition, revision, run, sha(raw_plan),
+                                               simulator, history=history)
+            require(result['paired']['receipt']['status'] == summary['status'], 'Conflicting phase outcomes')
+        return result
 
 # An audited exception for removing two self-contained book narration types. Their only
 # declarations are TXTSpeechCursor, NarrationPhrase and a file-private Character extension.
@@ -426,7 +508,7 @@ def check_app_bump(old, new, inputs, project, updated):
 
 
 def relevant(path, target):
-    if (path.startswith(('Sources/', '.github/workflows/')) or path in ('project.yml', _HOST_PARSER)
+    if (path.startswith(('Sources/', '.github/workflows/')) or path in ('project.yml', _HOST_PARSER, 'scripts/development_schedule.py')
             or path in _POLICY_INPUTS):
         return True
     if path.startswith(('App/', 'Config/')):
@@ -577,7 +659,8 @@ def verify(base, revision, run=None):
     data = git('show', revision+':'+dev.PLAN)
     plan = json.loads(data)
     require(plan['schema'] == 3, 'Expected an audited schedule')
-    full = dev.select(baseline(plan))
+    dev.schedule.impact.check_source(plan, dev.ROOT, revision, check_base=True)
+    full = dev.schedule.scoped(plan, dev.select(baseline(plan)))
     fresh = dev.select(plan)
     results = []
     environments = {}
@@ -588,6 +671,8 @@ def verify(base, revision, run=None):
             target = scheme(job)
             require(environments.setdefault(target, result['environment']) == result['environment'],
                     'Current shards have different build or runtime environments')
+        if dev.schedule.single_mac(plan):
+            verify_pair(results)
         dev.verify_partition_reports(plan, [r['summary'] for r in results], source=revision,
                                      run_id=run, digest=sha(data))
     prior, sources = [], []
@@ -620,6 +705,7 @@ def verify(base, revision, run=None):
         prior.extend(retained)
     totals = prove_union(full, fresh, prior)
     return dict(qualification='DEVELOPMENT_ONLY', release_qualified=False,
+                impact_review=plan['schedule'].get('impact'),
                 status='planned' if run is None else 'verified', source_commit=revision,
                 plan_sha256=sha(data), run_id=run, native_executions=None if run is None else totals['fresh']['executions'],
                 coverage=totals, historical_sources=sources, current_sources=[r['origin'] for r in results],

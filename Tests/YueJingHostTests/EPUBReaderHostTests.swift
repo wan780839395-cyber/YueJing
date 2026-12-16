@@ -790,6 +790,7 @@ struct EPUBReaderHostTests {
                 UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
             }
             let imageData = mislabeledJPEG ? jpeg : webp
+            let imageCase = mislabeledJPEG ? "jpeg-mislabeled" : "webp"
             let container = "<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OPS/package.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
             let opf = "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\" unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">synthetic-image-page</dc:identifier><dc:title>Synthetic image page</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"page\" href=\"page.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/><item id=\"image\" href=\"page.webp\" media-type=\"image/webp\"/></manifest><spine toc=\"ncx\"><itemref idref=\"page\"/></spine></package>"
             // Keep the URL unchanged: acceptance must use bytes, never the suffix.
@@ -814,7 +815,8 @@ struct EPUBReaderHostTests {
             try await fixture.withHostedController(controller) {
                 let payload = try await loadAndAwaitReady(controller: controller, request: EPUBNavigationRequest(
                     id: UUID(), token: token, publication: reader.publication, targetPosition: nil,
-                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: true))
+                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: true),
+                    operation: "image-\(imageCase)-open")
                 #expect(payload.kind == .ready && payload.path == path)
                 #expect(payload.sessionID == reader.reading.session.id && payload.epoch == token.epoch)
                 #expect(payload.visibleText.contains("图片页"))
@@ -833,7 +835,8 @@ struct EPUBReaderHostTests {
             try await fixture.withHostedController(reopenController) {
                 let restored = try await loadAndAwaitReady(controller: reopenController, request: EPUBNavigationRequest(
                     id: UUID(), token: reopenToken, publication: reopened.publication, targetPosition: saved,
-                    fragment: nil, preferences: reopened.preferences, preserveTargetAnchor: true, reloadDocument: true))
+                    fragment: nil, preferences: reopened.preferences, preserveTargetAnchor: true, reloadDocument: true),
+                    operation: "image-\(imageCase)-restore")
                 #expect(restored.restoredNode == 0 && restored.restoredOffset == 0)
                 #expect(restored.visibleText.contains("图片页"))
                 try await expectSyntheticImagePageLoaded(reopenController)
@@ -1052,7 +1055,7 @@ struct EPUBReaderHostTests {
             ids.append(try await fixture.install(archive).book.id)
         }
         @MainActor
-        func openAndClose(_ id: String, expected: EPUBWebViewController? = nil,
+        func openAndClose(_ id: String, operation: String, expected: EPUBWebViewController? = nil,
                           root: URL? = nil, changedLayout: Bool = false) async throws -> (EPUBWebViewController, URL) {
             let model = EPUBReaderViewModel(bookID: id, service: fixture.service,
                 readingMode: changedLayout ? .paged : .scroll, rendererCache: cache)
@@ -1063,37 +1066,40 @@ struct EPUBReaderHostTests {
             controller.onLoadFailure = { model.handleLoadFailure($0, token: $1) }
             var actualRoot: URL?
             try await fixture.withHostedController(controller, preservingParked: true) {
+                print("EPUB_HOST_STEP operation=\(operation) stage=load")
                 await model.load()
                 let token = try #require(model.currentToken)
-                try await waitUntilReady(model: model, expectedToken: token)
+                try await waitUntilReady(model: model, expectedToken: token, operation: operation)
                 #expect(model.openingPerformanceSummary?.contains("reopen-reasons-v1") == true)
                 if expected != nil {
                     #expect(model.reader?.openingTimings.metadataReuseReason == .reused)
                     #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .takeHit)
                 }
-                try await waitForChapterWindow(controller, count: 3)
+                try await waitForChapterWindow(controller, count: 3, operation: operation)
                 actualRoot = model.reader?.publication.resourceRoot
                 if let root { #expect(actualRoot == root) }
                 #expect(controller.documentLoadCount == loads + (expected == nil ? 1 : 0))
+                print("EPUB_HOST_STEP operation=\(operation) stage=close")
                 #expect(await model.close())
+                print("EPUB_HOST_STEP operation=\(operation) stage=verify-close")
                 #expect(controller.hasParkedDocument)
                 #expect(cache.diagnostics(bookID: id, service: fixture.service).samples.last?.reason == .retained)
             }
             #expect(cache.idleCount <= 3)
             return (controller, try #require(actualRoot))
         }
-        let a = try await openAndClose(ids[0])
-        let b = try await openAndClose(ids[1])
-        _ = try await openAndClose(ids[2])
+        let a = try await openAndClose(ids[0], operation: "recent-first-A")
+        let b = try await openAndClose(ids[1], operation: "recent-switch-B")
+        _ = try await openAndClose(ids[2], operation: "recent-switch-C")
         #expect(cache.idleCount == 3)
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         #expect(cache.idleCount == 3) // Background alone does not invalidate content or pages.
-        _ = try await openAndClose(ids[0], expected: a.0, root: a.1, changedLayout: true)
+        _ = try await openAndClose(ids[0], operation: "recent-return-A-paged", expected: a.0, root: a.1, changedLayout: true)
         #expect(a.0.closedDocumentReuseCount == 1)
-        _ = try await openAndClose(ids[3])
+        _ = try await openAndClose(ids[3], operation: "recent-evict-B-with-D")
         #expect(!b.0.hasParkedDocument && cache.evictions >= 1)
         #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.contains { $0.reason == .evictedCount })
-        let bAgain = try await openAndClose(ids[1], root: b.1)
+        let bAgain = try await openAndClose(ids[1], operation: "recent-restore-B", root: b.1)
         #expect(bAgain.0 !== b.0) // Warm disk recovery after renderer eviction, same resource root.
         let opening = EPUBReaderViewModel(bookID: ids[1], service: fixture.service,
                                          readingMode: .scroll, rendererCache: cache)
@@ -1105,11 +1111,15 @@ struct EPUBReaderHostTests {
         #expect(cache.diagnostics(bookID: ids[1], service: fixture.service).samples.last?.reason == .explicitDiscard)
         #expect(duringOpen.onLocatorEvent != nil && duringOpen.onLoadFailure != nil)
         try await fixture.withHostedController(duringOpen) {
+            let operation = "recent-discard-after-take"
+            print("EPUB_HOST_STEP operation=\(operation) stage=load")
             await opening.load()
             let token = try #require(opening.currentToken)
-            try await waitUntilReady(model: opening, expectedToken: token)
+            try await waitUntilReady(model: opening, expectedToken: token, operation: operation)
             #expect(duringOpen.documentLoadCount == 2)
+            print("EPUB_HOST_STEP operation=\(operation) stage=close")
             #expect(await opening.close())
+            print("EPUB_HOST_STEP operation=\(operation) stage=verify-close")
         }
         #expect(cache.idleCount == 0)
         #expect(FileManager.default.fileExists(atPath: b.1.path))
@@ -1172,15 +1182,19 @@ struct EPUBReaderHostTests {
             controller.onLocatorEvent = { model.handleLocatorEvent($0) }
             controller.onLoadFailure = { model.handleLoadFailure($0, token: $1) }
             try await fixture.withHostedController(controller, preservingParked: true) {
+                let operation = "close-\(scenario)"
+                print("EPUB_HOST_STEP operation=\(operation) stage=load")
                 await model.load()
                 let token = try #require(model.currentToken)
-                try await waitUntilReady(model: model, expectedToken: token)
-                try await waitForChapterWindow(controller, count: 3)
+                try await waitUntilReady(model: model, expectedToken: token, operation: operation)
+                try await waitForChapterWindow(controller, count: 3, operation: operation)
                 if scenario == "invalid-state" {
                     _ = try await controller.evaluateLocatorJavaScriptForTesting(
                         "window.__yjEpub.parkForReopen = function() { return {paths: [], imageBytes: 0}; }; true;")
                 }
+                print("EPUB_HOST_STEP operation=\(operation) stage=close")
                 #expect(await model.close())
+                print("EPUB_HOST_STEP operation=\(operation) stage=verify-close")
                 let close = cache.diagnostics(bookID: bookID, service: fixture.service)
                 if scenario == "budget" {
                     let rejected = try #require(close.samples.last)
@@ -1205,6 +1219,7 @@ struct EPUBReaderHostTests {
                     try await source.abandon()
                 }
             }
+            print("EPUB_HOST_STEP operation=close-\(scenario) stage=take-after-close")
             let again = cache.take(bookID: bookID, service: fixture.service)
             #expect(again.controller == nil)
             let next = cache.diagnostics(bookID: bookID, service: fixture.service)
@@ -1281,8 +1296,11 @@ struct EPUBReaderHostTests {
         controller: EPUBWebViewController,
         request: EPUBNavigationRequest,
         expectTransitionSnapshot: Bool? = nil,
-        acknowledge: Bool = true
+        acknowledge: Bool = true,
+        operation: String = "locator",
+        sourceLocation: SourceLocation = #_sourceLocation
     ) async throws -> EPUBLocatorPayload {
+        print("EPUB_HOST_STEP operation=\(operation) stage=apply site=\(sourceLocation.line)")
         let readyExpectation = XCTestExpectation(description: "EPUB WebKit locator ready")
         var capturedPayload: EPUBLocatorPayload?
         var capturedError: Error?
@@ -1316,7 +1334,10 @@ struct EPUBReaderHostTests {
             }
         }
         let waitResult = await XCTWaiter.fulfillment(of: [readyExpectation], timeout: 15)
-        try #require(waitResult == .completed)
+        if waitResult != .completed || capturedError != nil {
+            reportReadinessFailure(controller, operation: operation, stage: "locator", site: sourceLocation)
+        }
+        try #require(waitResult == .completed, "EPUB \(operation) did not finish locator delivery", sourceLocation: sourceLocation)
         if let capturedError {
             throw capturedError
         }
@@ -1348,11 +1369,28 @@ struct EPUBReaderHostTests {
         return try #require(capturedPayload)
     }
 
+    // Synthetic operations only. An evaluated configuration, an accepted locator
+    // and a restored position are separate observations, even for the same book.
+    private func reportReadinessFailure(_ page: EPUBWebViewController?, operation: String,
+                                        stage: String, site: SourceLocation) {
+        print("EPUB_HOST_FAILURE operation=\(operation) stage=\(stage) site=\(site.line)")
+        #if DEBUG
+        if let page {
+            print("EPUB_SYNTHETIC_PHASE phase=\(page.debugReadinessPhase) nav=\(page.debugNavigationOutcome) " +
+                  "configure=\(page.debugConfigureOutcome) locator=\(page.debugLastLocatorKind) " +
+                  "apply=\(page.debugApplyPath) deadline=\(page.lastReadinessFailure != nil) mounted=\(page.viewIfLoaded?.window != nil)")
+        }
+        #endif
+    }
+
     private func waitUntilReady(
         model: EPUBReaderViewModel,
         expectedToken: EPUBNavigationToken,
-        minimumNode: Int? = nil
+        minimumNode: Int? = nil,
+        operation: String = "navigation",
+        sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
+        print("EPUB_HOST_STEP operation=\(operation) stage=wait-ready site=\(sourceLocation.line)")
         print("EPUB_SYNTHETIC_READY_WAIT expected=\(expectedToken) minimumNode=\(String(describing: minimumNode))")
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         // DOM ready and the asynchronous scroll-position report are separate callbacks.
@@ -1365,16 +1403,11 @@ struct EPUBReaderHostTests {
         }
         if !(model.ready && !model.loading && model.currentToken == expectedToken && positionReady()) {
             print("EPUB_SYNTHETIC_READY_FAILURE expected=\(expectedToken) current=\(String(describing: model.currentToken)) position=\(String(describing: model.currentPosition)) minimumNode=\(String(describing: minimumNode))")
-            #if DEBUG
-            if let page = model.webView.controller {
-                print("EPUB_SYNTHETIC_PHASE phase=\(page.debugReadinessPhase) nav=\(page.debugNavigationOutcome) " +
-                      "configure=\(page.debugConfigureOutcome) locator=\(page.debugLastLocatorKind) " +
-                      "apply=\(page.debugApplyPath) deadline=\(page.lastReadinessFailure != nil) mounted=\(page.viewIfLoaded?.window != nil)")
-            }
-            #endif
+            reportReadinessFailure(model.webView.controller, operation: operation, stage: "wait-ready", site: sourceLocation)
         }
-        try #require(model.ready && !model.loading && model.currentToken == expectedToken)
-        try #require(positionReady())
+        try #require(model.ready && !model.loading && model.currentToken == expectedToken,
+                     "EPUB \(operation) did not confirm the requested page", sourceLocation: sourceLocation)
+        try #require(positionReady(), "EPUB \(operation) did not reach the requested position", sourceLocation: sourceLocation)
     }
 
     private func waitForNewToken(
@@ -1494,12 +1527,14 @@ struct EPUBReaderHostTests {
                 let firstToken = try await reader.beginNavigation(path: "OPS/long.xhtml")
                 _ = try await loadAndAwaitReady(controller: controller, request: EPUBNavigationRequest(
                     id: UUID(), token: firstToken, publication: reader.publication, targetPosition: nil,
-                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: true))
+                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: true),
+                    operation: "clamped-open-long")
                 try await waitForChapterWindow(controller, count: 2)
                 let shortToken = try await reader.beginNavigation(path: "OPS/short.xhtml")
                 let payload = try await loadAndAwaitReady(controller: controller, request: EPUBNavigationRequest(
                     id: UUID(), token: shortToken, publication: reader.publication, targetPosition: nil,
-                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: false))
+                    fragment: nil, preferences: reader.preferences, preserveTargetAnchor: false, reloadDocument: false),
+                    operation: "clamped-navigate-short")
                 #expect(payload.path == shortToken.path && payload.epoch == shortToken.epoch)
                 #expect(payload.restoredNode == 0 && payload.restoredOffset == 0)
                 #expect(controller.documentLoadCount == 1)
@@ -1857,13 +1892,19 @@ struct EPUBReaderHostTests {
         }
     }
 
-    private func waitForChapterWindow(_ controller: EPUBWebViewController, count: Int) async throws {
+    private func waitForChapterWindow(_ controller: EPUBWebViewController, count: Int,
+                                      operation: String = "chapter-window",
+                                      sourceLocation: SourceLocation = #_sourceLocation) async throws {
         let deadline = Date().addingTimeInterval(12)
         while controller.renderedChapterPaths.count != count && Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(controller.renderedChapterPaths.count == count)
-        #expect(controller.renderedChapterPaths.count <= EPUBChapterWindow.maximumChapters)
+        if controller.renderedChapterPaths.count != count {
+            reportReadinessFailure(controller, operation: operation, stage: "chapter-window", site: sourceLocation)
+        }
+        #expect(controller.renderedChapterPaths.count == count,
+                "EPUB \(operation) chapter window differs", sourceLocation: sourceLocation)
+        #expect(controller.renderedChapterPaths.count <= EPUBChapterWindow.maximumChapters, sourceLocation: sourceLocation)
     }
 
     private func verifyHorizontalPagination() async throws {

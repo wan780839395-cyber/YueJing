@@ -187,9 +187,11 @@ struct StoryDirectCinema: Equatable, Sendable {
     /// Stop at this tag. Never use a string search for the first matching sentence.
     private static func prefix(_ text: String, scene: StoryIllustrationScene, tag: String?)
         -> (text: String, occurrence: Int, total: Int)? {
-        let segments = StoryImageTagParser.split(text)
+        var locations: [(range: Range<String.Index>, raw: String)] = []
+        let segments = StoryImageTagParser.split(text) { locations.append(($0, $1)) }
         let order = StoryShotOrder(text: text, segments: segments)
-        guard let target = order.ordinal(proposed: scene.imageIndex, slot: scene.slot, original: scene.originalPrompt) else { return nil }
+        guard let target = order.ordinal(proposed: scene.imageIndex, slot: scene.slot, original: scene.originalPrompt),
+              locations.indices.contains(target) else { return nil }
         var count = 0, occurrence = 0, ordinal = 0
         for case .imagePrompt(let prompt) in segments {
             if prompt.utf8.elementsEqual(scene.originalPrompt.utf8) {
@@ -198,26 +200,14 @@ struct StoryDirectCinema: Equatable, Sendable {
             }
             ordinal += 1
         }
-        var index = 0
-        var cursor = text.startIndex
-        while let open = text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex),
-              let parsed = StoryImageTagParser.readPrompt(in: text, from: open.upperBound) {
-            cursor = parsed.end
-            if parsed.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            if index == target {
-                let before = text[..<open.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-                if let tag {
-                    guard text[open.lowerBound..<cursor].utf8.elementsEqual(tag.utf8),
-                          before.hasSuffix(scene.originalPrompt) else { return nil }
-                } else {
-                    guard parsed.prompt.trimmingCharacters(in: .whitespacesAndNewlines).utf8.elementsEqual(scene.originalPrompt.utf8),
-                          !before.isEmpty else { return nil }
-                }
-                return (before, occurrence, count)
-            }
-            index += 1
+        let source = locations[target]
+        let before = text[..<source.range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        if let tag {
+            guard text[source.range].utf8.elementsEqual(tag.utf8), before.hasSuffix(scene.originalPrompt) else { return nil }
+        } else {
+            guard source.raw.utf8.elementsEqual(scene.originalPrompt.utf8), !before.isEmpty else { return nil }
         }
-        return nil
+        return (before, occurrence, count)
     }
 
     static func lines(in prefix: String) -> [String] {

@@ -15,6 +15,8 @@ MODE = 'DISPLAY_ONLY'
 MAX_BYTES = 32 * 1024 * 1024
 SOURCE = re.compile(r'(?P<file>(?:[A-Za-z]:)?[^\s]+\.(?:swift|m|mm|c|cc|cpp|h)):(?P<line>\d+)(?::(?P<column>\d+))?:')
 CASE = re.compile(r'-\[([^\]]+)\]')
+SWIFT_ISSUE = re.compile(r'\bTest ([A-Za-z_]\w*)\([^)]*\) recorded an issue at ')
+EPUB_STEP = re.compile(r'^EPUB_HOST_(STEP|FAILURE) operation=([\w-]+) stage=([\w-]+)(?: site=(\d+))?$')
 ASSERTION = re.compile(r'XCTAssert\w* failed|XCTFail\b|Expectation failed:|recorded an issue at|Assertion Failure', re.I)
 TIMEOUT = re.compile(r'exceeded execution time allowance', re.I)
 QUERY = re.compile(r'(?:xcodebuild|xcrun|swift|xcodegen).*?(?:-version|--version|-showBuildSettings|-showdestinations|simctl.*?list)', re.I)
@@ -102,6 +104,7 @@ def failure_details(group, *, logs=(), summaries=(), receipts=(), provenance=Non
     No counts/qualification fields are consumed or produced.
     """
     errors, evidence, records, documents = [], [], [], []
+    epub_steps = []
 
     def read(path, json_object=False):
         path = Path(path)
@@ -130,10 +133,17 @@ def failure_details(group, *, logs=(), summaries=(), receipts=(), provenance=Non
         lines = text.splitlines()
         active_case = None
         for index, line in enumerate(lines):
+            marker = EPUB_STEP.fullmatch(line)
+            if marker:
+                # These observations may arrive on either side of a Swift Testing
+                # diagnostic. Never attach the last operation to an unrelated failure.
+                epub_steps.append(dict(event=marker[1], operation=marker[2], stage=marker[3],
+                                       site=int(marker[4]) if marker[4] else None, path=str(path), line=index+1))
             if 'Test Case ' in line and " started." in line:
                 match = CASE.search(line)
                 active_case = match[1] if match else None
-            item = _diagnostic(line, path, {'line': index + 1}, case=active_case)
+            swift = SWIFT_ISSUE.search(line)
+            item = _diagnostic(line, path, {'line': index + 1}, case=swift[1] if swift else active_case)
             if item:
                 # Preserve generated location and the compiler's adjacent expansion note.
                 if item['kind'] == 'compile_error' and '@__swiftmacro_' in item['source']['file']:
@@ -210,7 +220,7 @@ def failure_details(group, *, logs=(), summaries=(), receipts=(), provenance=Non
                 source_location_basis='run evidence only; current source not read',
                 ordering='explicit log order, then xcresult, then receipts; not cross-file chronology',
                 first_failure=first, first_by_kind=list(first_by_kind.values()),
-                evidence_errors=errors, evidence=evidence)
+                 evidence_errors=errors, evidence=evidence, **({'epub_steps': epub_steps} if epub_steps else {}))
 
 
 def group_failure_details(folder, target, *, group=None, provenance=None):
@@ -241,6 +251,10 @@ def failure_markdown(details):
             lines.append('  - comparison operands (roles unknown): ' + safe(item['comparison_operands']))
         for entry in item['evidence']:
             lines.append('  - evidence: ' + safe(entry['path']) + ':' + safe(entry.get('line', entry.get('json_pointer'))))
+        for entry in detail.get('epub_steps', ()):
+            if entry['event'] == 'FAILURE':
+                lines.append('  - EPUB ' + safe(entry['operation']) + ' / ' + safe(entry['stage'])
+                             + ' (log line ' + str(entry['line']) + ')')
         for error in detail['evidence_errors']:
             lines.append('  - evidence_error: ' + safe(error['path']) + ' — ' + safe(error['message']))
     return '\n'.join(lines) + '\n'

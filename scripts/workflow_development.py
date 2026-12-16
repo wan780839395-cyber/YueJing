@@ -188,6 +188,7 @@ def preflight(root=ROOT):
     inventory.validate_source(root)
     check_identity(plan, os.environ, git(root, 'rev-parse', 'HEAD'),
                    not git(root, 'status', '--porcelain', '--untracked-files=all'), sha(path))
+    schedule.impact.check_source(plan, root, 'HEAD', check_base=False)
     return plan
 
 
@@ -391,7 +392,7 @@ def export_results(folder, bundle, *, deadline, root, runner):
 
 
 def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, parser=None, exporter=None,
-            partition=None):
+            partition=None, deadline=None):
     from workflow_process import run_logged, ProcessCleanupError
     from workflow_failure_details import failure_details
     import run_epub_freeze_validation as freeze
@@ -413,6 +414,8 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                   approved_plan_sha256=os.environ.get('DEVELOPMENT_PLAN_SHA256','unknown'),
                   plan_canonical_sha256=hashlib.sha256(json.dumps(plan,sort_keys=True).encode()).hexdigest())
     start = time.monotonic()
+    shared = deadline is not None
+    deadline = min(deadline, start + plan['total_timeout_seconds']) if shared else start + plan['total_timeout_seconds']
     builds, broken = {}, set()
     current = active_record = None
     frozen_identities = {}
@@ -435,7 +438,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
 
     def invoke(cmd, log, budget, record):
         nonlocal active_record
-        remaining = plan['total_timeout_seconds'] - (time.monotonic() - start)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise BudgetExhausted('Development total budget exhausted')
         active_record = record
@@ -456,7 +459,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
         source_anchor = tracked_fingerprints(root) if identity_factory is None else None
         if identity_factory is None:
             from workflow_tools import inspect_toolchain
-            tools = inspect_toolchain(root, output/'tools')
+            tools = inspect_toolchain(root, output/'tools', **({'deadline': deadline} if shared else {}))
             identity_factory = lambda scheme: build_identity(root,plan,GENERIC_SIM,scheme,tools)
         frozen_identities.update({s:copy.deepcopy(identity_factory(s)) for s in dict.fromkeys(x['scheme'] for x in specs)})
         if source_anchor is not None and any(v['source'] != source_anchor for v in frozen_identities.values()):
@@ -506,7 +509,8 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
             result['cases'].append(row)
         if any(row['status'] == 'not_run' for row in result['cases']):
             active_record = result['simulator_setup'] = dict(status='running')
-            destination = prepare_runtime(root, phase='simulator', deadline=start+plan['total_timeout_seconds'])
+            destination = prepare_runtime(root, phase='simulator', deadline=deadline,
+                                          fresh_device=schedule.single_mac(plan) and partition == 'YueJingUI')
             require(preflight(root) == plan, 'Plan changed during simulator preparation')
             active_record.update(status='passed')
             result['test_destination'] = destination
@@ -534,7 +538,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
                 if (folder/'test.xcresult').is_dir():
                     before_export = time.monotonic()
                     try:
-                        exporter(folder, folder/'test.xcresult', deadline=start+plan['total_timeout_seconds'], root=root, runner=runner)
+                        exporter(folder, folder/'test.xcresult', deadline=deadline, root=root, runner=runner)
                     except (ValueError, OSError, subprocess.SubprocessError) as exc:
                         current['export_error'] = str(exc)
                         raise
@@ -617,7 +621,7 @@ def execute(plan, output, *, root=ROOT, runner=None, identity_factory=None, pars
         write_json(output/'development-summary.json', result)
     return result
 
-def prepare_runtime(root=ROOT, *, phase='all', deadline=None):
+def prepare_runtime(root=ROOT, *, phase='all', deadline=None, fresh_device=False):
     """Other native scopes keep their one-call warmup/resolve/discover/boot path."""
     from workflow_process import run_logged
     import validate_task3 as validation
@@ -687,6 +691,9 @@ def prepare_runtime(root=ROOT, *, phase='all', deadline=None):
         if phase == 'simulator':
             require(re.fullmatch(r'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}', udid), 'Invalid selected UDID')
         devices = json.loads((root/'artifacts/task3/devices.json').read_bytes())['devices']
+        if fresh_device:
+            from workflow_single_mac import provision
+            udid, devices = provision(root, selected, devices, run)
         state = next(d['state'] for group in devices.values() for d in group if d['udid'] == udid)
         # bootstatus -b requests boot if necessary, then waits for real readiness.
         # Avoid a separate short boot request racing the system's asynchronous startup.
@@ -728,6 +735,7 @@ def main():
         print(json.dumps(selection_summary(json.loads((ROOT/PLAN).read_text())), indent=2))
         return
     plan = preflight()
+    require(not schedule.single_mac(plan), 'Use the single Mac coordinator for this plan')
     partition = os.environ.get('DEVELOPMENT_PARTITION', 'all')
     require(partition in plan_partitions(plan), 'Unbound development partition')
     if args.action == 'preflight':

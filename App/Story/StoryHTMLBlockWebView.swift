@@ -801,9 +801,19 @@ enum StoryHTMLDocumentBuilder {
                   entry.resolve(value == null ? '' : String(value));
                 }
               };
+              window.__yjReleaseInline = function(mount) {
+                if (window.__yjInlineMount !== mount) return;
+                window.__yjInlineMount = null;
+                lastUserActionTs = 0;
+                inputWrite = null;
+                for (const id of Object.keys(pending)) {
+                  window.__yjResolveSTscript(id, '', '页面已离开，未收到操作回执。请核对保存结果。');
+                }
+              };
               function invokeSTscript(command, input) {
                 var text = (command == null) ? '' : String(command).trim();
                 if (!text) return Promise.resolve('');
+                if (!window.__yjInlineMount) return Promise.reject(new Error('页面未挂载，未执行操作。'));
                 var id = nextId++;
                 var activated = false;
                 try {
@@ -818,6 +828,7 @@ enum StoryHTMLDocumentBuilder {
                   pending[id] = { resolve: resolve, reject: reject };
                   try {
                     window.webkit.messageHandlers.yjSTscript.postMessage({
+                      mount: window.__yjInlineMount,
                       id: id,
                       command: text,
                       userTriggered: activated,
@@ -924,8 +935,10 @@ enum StoryHTMLDocumentBuilder {
             catch (_) {}
           }
           async function deliverEvent(name, args) {
+            const mount = window.__yjInlineMount;
             var handlers = (eventListeners[eventKey(name)] || []).slice();
             for (var i = 0; i < handlers.length; i++) {
+              if (bridgeEnabled && (!mount || window.__yjInlineMount !== mount)) return;
               try { await handlers[i].apply(eventSource, args); } catch (_) {}
             }
           }
@@ -933,16 +946,17 @@ enum StoryHTMLDocumentBuilder {
             if (bridgeEnabled && !startupNames.has(name)) return deliverEvent(name, Array.isArray(args) ? args : []);
           };
           function relayCardEvent(eventName,args) {
-            if (!bridgeEnabled || !eventName || eventName === 'variables_updated' || startupNames.has(eventName)) return;
+            if (!bridgeEnabled || !window.__yjInlineMount || !eventName || eventName === 'variables_updated' || startupNames.has(eventName)) return;
             try {
               window.webkit.messageHandlers.\(StorySandboxedWKWebView.stscriptMessageName).postMessage({
-                id: 0, relayEvent: eventKey(eventName), args: args
+                mount: window.__yjInlineMount, id: 0, relayEvent: eventKey(eventName), args: args
               });
             } catch (_) {}
           }
           async function emitEvent(eventName,...args) {
+            const mount = window.__yjInlineMount;
             await deliverEvent(eventName, args);
-            relayCardEvent(eventName,args);
+            if (mount === window.__yjInlineMount) relayCardEvent(eventName,args);
           }
           function emitNow(eventName,...args) {
             var list=(eventListeners[eventKey(eventName)] || []).slice();
@@ -1472,6 +1486,16 @@ enum StoryHTMLDocumentBuilder {
           var virtualSendButton = null;
           var lastSyncedInput = '';
           var inputWrite = null;
+          // Form events have no promise consumer. A detached editor returns
+          // the same empty receipt as a dismissed draft, never a positive
+          // acknowledgement. Explicit script callers still receive errors.
+          function editorCommand(command, form) {
+            const mount = window.__yjInlineMount;
+            return invokeSTscript(command, form).catch(error => {
+              if (!mount || mount !== window.__yjInlineMount) return '';
+              throw error;
+            });
+          }
           function syncInput(nextVal) {
             var text = nextVal == null ? '' : String(nextVal);
             if (inputWrite && inputWrite.text === text) return inputWrite.result;
@@ -1482,7 +1506,7 @@ enum StoryHTMLDocumentBuilder {
             // A card may clear its own textarea first. That must not consume
             // the tap or clear a player's draft.
             var write = { text: text, result: text.trim()
-              ? invokeSTscript('/setinput', { value: text, previous: previous, mount: window.__yjInlineMount }) : Promise.resolve('') };
+              ? editorCommand('/setinput', { value: text, previous: previous, mount: window.__yjInlineMount }) : Promise.resolve('') };
             inputWrite = write;
             setTimeout(function() { if (inputWrite === write) inputWrite = null; }, 0);
             return write.result;
@@ -1491,7 +1515,7 @@ enum StoryHTMLDocumentBuilder {
             var raw = virtualTextarea ? String(virtualTextarea.value) : lastSyncedInput;
             if (inputWrite && inputWrite.text === raw) return inputWrite.result;
             var val = raw.trim();
-            return val ? invokeSTscript('/send ' + quoteValue(val)) : invokeSTscript('/trigger');
+            return val ? editorCommand('/send ' + quoteValue(val)) : editorCommand('/trigger');
           }
           function ensureVirtualTavernDOM() {
             if (virtualTextarea && virtualSendButton) return;
@@ -1672,6 +1696,7 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         let interactiveBridgeEnabled: Bool
         let hearingScope: String?
         let accessID: UUID?
+        var turnID: UUID? = nil
     }
 
     final class Entry {
@@ -1824,6 +1849,7 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         config.userContentController.add(proxy, name: StorySandboxedWKWebView.stscriptMessageName)
         if entry.key.interactiveBridgeEnabled {
             config.userContentController.add(proxy, contentWorld: .defaultClient, name: StorySandboxedWKWebView.clickMessageName)
+            config.userContentController.add(proxy, contentWorld: .defaultClient, name: StorySandboxedWKWebView.optionMessageName)
         }
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -1846,6 +1872,7 @@ final class StoryLiveWKWebViewPool: ObservableObject {
         controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.heightMessageName)
         controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.stscriptMessageName)
         controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.clickMessageName, contentWorld: .defaultClient)
+        controller.removeScriptMessageHandler(forName: StorySandboxedWKWebView.optionMessageName, contentWorld: .defaultClient)
         controller.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -1872,6 +1899,7 @@ final class StoryWeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
 /// Owned by one theater. Raw turns never enter the environment or the pool.
 @MainActor
 final class StoryInlineChatCache {
+    let options = StoryInlineActionPanels()
     private var cached: (session: StorySession, turns: [StoryTurn], snapshot: StoryInlineChatSnapshot)?
 
     func snapshot(session: StorySession, turns: [StoryTurn], allowsSharing: Bool) -> StoryInlineChatSnapshot {
@@ -1897,7 +1925,8 @@ final class StoryInlineChatCache {
                 && previous?.projection.hearingScopeKey == projection.hearingScopeKey
             let access = sameAccess ? previous?.access : nil
             previous?.invalidate()
-            snapshot = StoryInlineChatSnapshot(sessionID: session.id, projection: projection, access: access ?? .init())
+            snapshot = StoryInlineChatSnapshot(sessionID: session.id, projection: projection, access: access ?? .init(),
+                turns: allowsSharing ? turns : [], options: options)
         }
         cached = (session, turns, snapshot)
         return snapshot
@@ -1926,15 +1955,24 @@ final class StoryInlineChatSnapshot {
     let sessionID: UUID
     fileprivate let projection: StoryTavernChatProjection
     fileprivate let access: Access
+    fileprivate let options: StoryInlineActionPanels
+    fileprivate let actionScope: StoryActionSuggestions.Scope?
+    fileprivate let turnIDs: [Int: UUID]
     private let id = UUID()
     private var variables = (branch: [String: String](), global: [String: String](), id: UUID())
     private var pending: Task<StoryTavernChatProjection.PreparedContext, Never>?
     private(set) var isCurrent = true
 
-    fileprivate init(sessionID: UUID, projection: StoryTavernChatProjection, access: Access) {
+    fileprivate init(sessionID: UUID, projection: StoryTavernChatProjection, access: Access,
+                     turns: [StoryTurn], options: StoryInlineActionPanels) {
         self.sessionID = sessionID
         self.projection = projection
         self.access = access
+        self.options = options
+        actionScope = projection.allowsSharing ? StoryActionSuggestions.scope(sessionID: sessionID, turns: turns) : nil
+        // Alternative replies can have identical HTML at the same sequence.
+        // Reuse the DOM for a remount or edit, never for a different reply.
+        turnIDs = turns.reduce(into: [:]) { $0[$1.sequence] = $1.id }
     }
 
     func allowsCardBridge(sessionID: UUID?, sequence: Int) -> Bool {
@@ -1958,6 +1996,7 @@ final class StoryInlineChatSnapshot {
 
     fileprivate func invalidate() {
         isCurrent = false
+        options.reset()
         pending?.cancel()
         pending = nil
     }
@@ -2000,10 +2039,12 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
     let onHeightChange: @MainActor (CGFloat) -> Void
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
     var onPageFailure: (@MainActor () -> Void)? = nil
+    var tracksActionOptions = false
 
     nonisolated static let heightMessageName = "yjHeight"
     nonisolated static let stscriptMessageName = "yjSTscript"
     nonisolated static let clickMessageName = "yjCardClick"
+    nonisolated static let optionMessageName = "yjCardOptions"
 
     // This observer runs in WebKit's isolated client world. Page messages may
     // request a review, but a self-reported userTriggered flag never grants a tap.
@@ -2047,7 +2088,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: branchVariables,
             globalVariables: globalVariables,
             latestFloor: latestFloor,
-            projection: webChat
+            projection: webChat,
+            tracksActionOptions: tracksActionOptions
         )
         return host
     }
@@ -2073,7 +2115,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: branchVariables,
             globalVariables: globalVariables,
             latestFloor: latestFloor,
-            projection: webChat
+            projection: webChat,
+            tracksActionOptions: tracksActionOptions
         )
     }
 
@@ -2102,6 +2145,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         private var globalVariables: [String: String] = [:]
         private var needsHeightDelivery = true
         private var acceptsCardChoice = false
+        private var tracksActionOptions = false
+        private var optionTicket: UUID?
         // A pooled WKWebView retains its DOM, not permission to replay a tap
         // queued while the previous owner still had it on screen.
         private var mountID = UUID().uuidString
@@ -2135,7 +2180,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             branchVariables: [String: String],
             globalVariables: [String: String],
             latestFloor: Int,
-            projection candidate: StoryInlineChatSnapshot?
+            projection candidate: StoryInlineChatSnapshot?,
+            tracksActionOptions: Bool = false
         ) {
             let enabled = interactiveBridgeEnabled
                 && candidate?.allowsCardBridge(sessionID: sessionID, sequence: latestFloor) == true
@@ -2143,15 +2189,20 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             let desiredKey = StoryLiveWKWebViewPool.Key(
                 sessionID: sessionID, blockID: blockID, html: html, tokens: tokens,
                 interactiveBridgeEnabled: enabled, hearingScope: projection?.projection.hearingScopeKey,
-                accessID: candidate?.access.id
+                accessID: candidate?.access.id, turnID: projection?.turnIDs[latestFloor]
             )
             let revision = projection?.revision(branch: branchVariables, global: globalVariables, floor: latestFloor)
             let sameMount = self.host === host && currentEntry?.key == desiredKey
             self.interactiveBridgeEnabled = enabled
             isDetached = false
+            if self.projection !== projection || self.tracksActionOptions != tracksActionOptions {
+                stopWatchingOptions()
+            }
+            self.tracksActionOptions = tracksActionOptions
             if sameMount, self.revision == revision {
                 if let webView, let entry = currentEntry {
                     syncScrollCapability(in: webView, measuredHeight: entry.latestMeasuredHeight)
+                    watchOptionsIfNeeded()
                 }
                 return
             }
@@ -2198,7 +2249,10 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             preparation = nil
             guard let entry = currentEntry, let host, entry.navigation == nil else { return }
             let loading = !entry.hasLoadedContent
-            guard loading || entry.revision != revision else { return }
+            guard loading || entry.revision != revision else {
+                watchOptionsIfNeeded()
+                return
+            }
             let includeChat = loading || entry.revision?.chat != revision?.chat || entry.revision?.floor != revision?.floor
             let transcript = includeChat ? projection?.prepare() : nil
             let key = entry.key
@@ -2230,7 +2284,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                 controller.removeAllUserScripts()
                 entry.builtinsInstalled = StoryTavernBuiltins.install(into: controller, inline: true)
                 if key.interactiveBridgeEnabled {
-                    controller.addUserScript(WKUserScript(source: mountScript + StorySandboxedWKWebView.clickObserver,
+                    controller.addUserScript(WKUserScript(source: mountScript + StorySandboxedWKWebView.clickObserver
+                        + "\n" + StoryInlineActionPanels.observer,
                         injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
                 }
                 let bootstrap = (key.interactiveBridgeEnabled ? mountScript : "") + source.script
@@ -2246,6 +2301,7 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
                 view.evaluateJavaScript(script, completionHandler: nil)
             }
             entry.revision = revision
+            watchOptionsIfNeeded()
         }
 
         private struct Source: Sendable {
@@ -2296,7 +2352,34 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             }
         }
 
+        private func watchOptionsIfNeeded() {
+            guard tracksActionOptions, optionTicket == nil, permitsChatDelivery,
+                  let webView, let entry = currentEntry, entry.hasLoadedContent, entry.revision == revision,
+                  let scope = projection?.actionScope, scope.turnSequence == revision?.floor,
+                  scope.turnID == entry.key.turnID else { return }
+            let ticket = UUID()
+            optionTicket = ticket
+            webView.__evaluateJavaScript("window.__yjWatchOptions?.('\(ticket.uuidString)'); void 0;",
+                                         inFrame: nil, in: .defaultClient, completionHandler: nil)
+        }
+
+        private func stopWatchingOptions() {
+            guard let ticket = optionTicket else { return }
+            optionTicket = nil
+            if let projection, let scope = projection.actionScope {
+                projection.options.update(ticket, in: scope, available: false)
+            }
+            webView?.__evaluateJavaScript("window.__yjWatchOptions?.(null); void 0;",
+                                          inFrame: nil, in: .defaultClient, completionHandler: nil)
+        }
+
         private func cancelPendingCommands() {
+            stopWatchingOptions()
+            if let entry = currentEntry, entry.hasLoadedContent, entry.key.interactiveBridgeEnabled {
+                // Settle outstanding JS promises before the cached page can
+                // acquire a new mount. No script or command is replayed.
+                webView?.evaluateJavaScript("window.__yjReleaseInline?.('\(mountID)'); void 0;", completionHandler: nil)
+            }
             mountID = UUID().uuidString
             acceptsCardChoice = false
             preparation?.cancel()
@@ -2337,6 +2420,14 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
         func handleScriptMessage(_ message: WKScriptMessage) {
             guard !isDetached, message.frameInfo.isMainFrame, let active = webView, message.webView === active else { return }
 
+            if message.name == StorySandboxedWKWebView.optionMessageName {
+                guard permitsChatDelivery, let ticket = optionTicket, let projection, let scope = projection.actionScope,
+                      let report = message.body as? [String: Any], report["ticket"] as? String == ticket.uuidString,
+                      let available = report["available"] as? Bool else { return }
+                projection.options.update(ticket, in: scope, available: available)
+                return
+            }
+
             if message.name == StorySandboxedWKWebView.clickMessageName {
                 guard let click = message.body as? [String: Any], click["mount"] as? String == mountID else { return }
                 acceptsCardChoice = permitsChatDelivery && (click["active"] as? Bool) == true
@@ -2366,7 +2457,8 @@ struct StorySandboxedWKWebView: UIViewRepresentable {
             }
 
             if message.name == StorySandboxedWKWebView.stscriptMessageName {
-                guard permitsChatDelivery, let dict = message.body as? [String: Any] else { return }
+                guard permitsChatDelivery, let dict = message.body as? [String: Any],
+                      dict["mount"] as? String == mountID else { return }
                 if let relayEvent = dict["relayEvent"] as? String, !relayEvent.isEmpty,
                    let sessionID = currentEntry?.key.sessionID {
                     let args = dict["args"] as? [Any] ?? []
@@ -2639,6 +2731,7 @@ struct StoryHTMLBlockWebView: View {
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let accessibilityID: String?
+    let tracksActionOptions: Bool
     let onBridgeCommand: @MainActor (StorySTscriptBridgeRequest) async -> String
 
     @State private var showSource = false
@@ -2660,6 +2753,7 @@ struct StoryHTMLBlockWebView: View {
         minHeight: CGFloat = 80,
         maxHeight: CGFloat? = nil,
         accessibilityID: String? = nil,
+        tracksActionOptions: Bool = false,
         onBridgeCommand: @escaping @MainActor (StorySTscriptBridgeRequest) async -> String
     ) {
         self.html = html
@@ -2674,6 +2768,7 @@ struct StoryHTMLBlockWebView: View {
         self.minHeight = inline ? 1 : minHeight
         self.maxHeight = maxHeight ?? (inline ? CGFloat(StoryHTMLDocumentBuilder.maximumAutomaticHeight) : 2400)
         self.accessibilityID = accessibilityID
+        self.tracksActionOptions = tracksActionOptions
         self.onBridgeCommand = onBridgeCommand
     }
 
@@ -2740,7 +2835,8 @@ struct StoryHTMLBlockWebView: View {
                         webChat?.access.heights.store(updated)
                     },
                     onBridgeCommand: onBridgeCommand,
-                    onPageFailure: { failedLayout = layout }
+                    onPageFailure: { failedLayout = layout },
+                    tracksActionOptions: tracksActionOptions
                 )
                 .frame(maxWidth: .infinity)
                 .frame(height: max(minHeight, min(measuredHeight, maxHeight)))
@@ -2905,6 +3001,7 @@ struct StoryTurnNarrationContentView: View {
             badgeTitle: "沉浸模板",
             badgeIcon: StorySafeSymbol.resolved("sparkles.rectangle.stack", fallback: "sparkles"),
             accessibilityID: "story.turn.template.\(turnSequence)",
+            tracksActionOptions: true,
             onBridgeCommand: onBridgeCommand
         )
     }
@@ -2942,16 +3039,15 @@ struct StoryTurnNarrationContentView: View {
         if hasMediaOrInteractive {
             return false
         }
+        // A mount may deliberately start hidden until its own script has
+        // populated it. Data islands and scripts without a mount stay inert.
+        if dynamicRoot.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil,
+           initializer.firstMatch(in: executable, range: scriptRange) != nil { return false }
         if let tagRegex = blankTagStripRegex {
             let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             let visibleText = tagRegex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if visibleText.isEmpty {
-                // Keep a mount initialized by the same document. A comment,
-                // data island, inert template or script alone isn't a panel.
-                guard dynamicRoot.firstMatch(in: trimmed, range: range) != nil,
-                      initializer.firstMatch(in: executable, range: scriptRange) != nil else { return true }
-            }
+            if visibleText.isEmpty { return true }
         }
         if lowered.contains("display:none") || lowered.contains("display: none") || lowered.contains(" hidden") {
             let withoutHiddenTags = trimmed.replacingOccurrences(
@@ -2990,6 +3086,7 @@ struct StoryTurnNarrationContentView: View {
                               globalVariables: interactiveBridgeEnabled ? inlineGlobals : [:],
                               latestFloor: interactiveBridgeEnabled ? turnSequence : 0, badgeTitle: "前端视图",
                               badgeIcon: "rectangle.3.group", inline: inline, accessibilityID: "story.turn.html.\(turnSequence).\(index)",
+                              tracksActionOptions: !inline,
                               onBridgeCommand: onBridgeCommand)
     }
 

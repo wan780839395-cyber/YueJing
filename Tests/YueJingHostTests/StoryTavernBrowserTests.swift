@@ -1576,12 +1576,135 @@ struct StoryTavernBrowserTests {
 
     // Empty dynamic panels share their script and style. A stale or failed
     // navigation must not initialize the panel again or affect its successor.
+    @Test func twoLiveOptionPanelsReleaseTheNativeBarOnlyAfterTheLastOneLeaves() async throws {
+        let scope = try #require(StoryActionSuggestions.scope(sessionID: UUID(), turns: []))
+        let panels = StoryInlineActionPanels()
+        let first = UUID(), second = UUID()
+        panels.update(first, in: scope, available: true)
+        panels.update(second, in: scope, available: true)
+        panels.update(first, in: scope, available: false)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while panels.presented == nil && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(panels.presented == scope)
+        panels.update(second, in: scope, available: false)
+        while panels.presented != nil && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(panels.presented == nil)
+    }
+
+    @Test func webKitChoicesFollowLiveControlsAndCannotCrossCandidateOrMount() async throws {
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "Choices", roleKind: .original,
+            roleName: "Player", premise: "", opening: "", presetID: nil, createdAt: Date())
+        let html = """
+        <style>main {height:120px} main[data-tab=log] .option-region, input:checked ~ .option-region {visibility:hidden}</style>
+        <main><input type="checkbox">
+        <div class="option-region"><button type="button">Go</button></div>
+        </main>
+        <script>window.opens=(window.opens||0)+1</script>
+        """
+        let turn = StoryTurn(id: UUID(), sequence: 1, action: "ask", narration: html)
+        let other = StoryTurn(id: UUID(), sequence: 1, action: "ask", narration: html)
+        let cache = StoryInlineChatCache()
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.isHidden = false
+        let view = StoryWKHostContainerView(frame: window.bounds)
+        root.view.addSubview(view)
+        let style = StoryResolvedStyle.resolve(recipe: .standard, base: LibraryAppearance(colorScheme: .light, appAppearance: .mist))
+        var commands: [StorySTscriptBridgeRequest] = []
+        let coordinator = StorySandboxedWKWebView.Coordinator(interactiveBridgeEnabled: true, minHeight: 80, maxHeight: 2400,
+            onHeightChange: { _ in }, onBridgeCommand: { commands.append($0); return "accepted" })
+        defer {
+            coordinator.detachToPool(from: view)
+            cache.clear()
+            StoryLiveWKWebViewPool.shared.retireChatPages(sessionID: session.id)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        @MainActor func show(_ reply: StoryTurn) {
+            let chat = cache.snapshot(session: session, turns: [reply], allowsSharing: true)
+            coordinator.attachOrReload(in: view, sessionID: session.id, blockID: "action", html: html,
+                tokens: StoryHTMLStyleTokens.cached(for: style), interactiveBridgeEnabled: true, branchVariables: [:],
+                globalVariables: [:], latestFloor: 1, projection: chat, tracksActionOptions: true)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        @MainActor func expectPanel(_ turnID: UUID?, at stage: String) async throws {
+            while cache.options.presented?.turnID != turnID && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(cache.options.presented?.turnID == turnID, "Option availability at \(stage)")
+        }
+        show(turn)
+        try await expectPanel(turn.id, at: "first document")
+        let web = try #require(view.attachedWebView)
+        let firstMount = try await requireMatchingMount(web)
+        try await requireInlineJS(web, """
+            window.control=document.querySelector('button'); control.disabled=true;
+            window.oldMount=window.__yjInlineMount; window.opens===1 && typeof window.__yjWatchOptions==='undefined'
+            """)
+        try await expectPanel(nil, at: "disabled")
+        try await requireInlineJS(web, "control.disabled=false; true")
+        try await expectPanel(turn.id, at: "enabled")
+        try await requireInlineJS(web, "control.remove(); true")
+        try await expectPanel(nil, at: "empty")
+        try await requireInlineJS(web, "document.querySelector('.option-region').append(control); true")
+        try await expectPanel(turn.id, at: "late insertion")
+        try await requireInlineJS(web, "document.querySelector('main').dataset.tab='log'; true")
+        try await expectPanel(nil, at: "custom tab without resizing")
+        try await requireInlineJS(web, "document.querySelector('main').dataset.tab='play'; true")
+        try await expectPanel(turn.id, at: "return to play")
+        try await requireInlineJS(web, """
+            window.flag=document.querySelector('main input'); flag.checked=true;
+            flag.dispatchEvent(new Event('change',{bubbles:true})); true
+            """)
+        try await expectPanel(nil, at: "checked CSS state")
+        try await requireInlineJS(web, "flag.checked=false; flag.dispatchEvent(new Event('input',{bubbles:true})); true")
+        try await expectPanel(turn.id, at: "unchecked CSS state")
+        try await requireInlineJS(web, """
+            window.region=control.parentElement; region.style.cssText='max-height:0;overflow:hidden';
+            control.getBoundingClientRect().height>0 && region.clientHeight===0
+            """)
+        try await expectPanel(nil, at: "collapsed panel with full-sized child")
+        try await requireInlineJS(web, "region.style.removeProperty('max-height'); true")
+        try await expectPanel(turn.id, at: "expanded panel")
+        #expect(commands.isEmpty)
+        coordinator.detachToPool(from: view)
+        try await expectPanel(nil, at: "unmounted")
+        show(turn)
+        try await expectPanel(turn.id, at: "reused document")
+        #expect(view.attachedWebView === web)
+        let nextMount = try await requireMatchingMount(web)
+        #expect(nextMount != firstMount)
+        try await requireInlineJS(web, """
+            window.webkit.messageHandlers.yjSTscript.postMessage({id:99,mount:oldMount,command:'/setinput old'});
+            window.triggerSlash('/setinput current'); window.opens===1
+            """)
+        while commands.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(commands == [.command(.setInput("current"))])
+        show(other)
+        try await expectPanel(other.id, at: "same markup, different candidate")
+        let next = try #require(view.attachedWebView)
+        #expect(next !== web)
+        try await requireInlineJS(next, "window.opens===1 && window.oldMount===undefined")
+        coordinator.webViewWebContentProcessDidTerminate(web)
+        #expect(cache.options.presented?.turnID == other.id)
+        coordinator.webViewWebContentProcessDidTerminate(next)
+        try await expectPanel(nil, at: "current page failed")
+        #expect(commands == [.command(.setInput("current"))])
+    }
+
     @Test func webKitDynamicPanelKeepsOneDocumentAndReportsOnlyItsOwnFailure() async throws {
         let mount = "<div id='guest'></div>"
         let script = "<script>window.opens=(window.opens||0)+1; document.getElementById('guest').textContent='灯火'</script>"
         let scene = mount + "\n<style>#guest{font-size:18px}</style>\n" + script
         #expect(StoryFrontendBlockParser.split(scene) == [.html(scene)])
         #expect(StoryInlinePanelContent(scene).isVisible)
+        let dormant = "<div hidden id='guest'></div><script>document.getElementById('guest').hidden=false</script>"
+        #expect(StoryInlinePanelContent(dormant).isVisible)
+        let raw = #"<div title="[img: sample]"><b hidden>[img: masked]</b><script>let x='[img: literal]'</script>"#
+        let gallery = StoryInlinePanelContent(raw + "[img: moon]</div>")
+        #expect(gallery.cleanedHTML == raw + "</div>" && gallery.prompts == ["moon"])
         let marked = "<span title='[img: 提示]'>夜 [img: 山 [月] 色] 幕</span><span hidden>[img: 私密]</span>"
         let pieces = StoryFrontendBlockParser.split(marked)
         try #require(pieces.count == 1)

@@ -14,6 +14,8 @@ import run_reading_ui_tests as ui
 import validate_task3 as gate
 
 ROOT = Path(__file__).resolve().parents[1]
+TAVERN_INPUTS = ("App/Resources/YueJingTavernFrames.json", "scripts/story_tavern_libraries.lock.json",
+                 "scripts/story_tavern_context.json")
 
 
 def put(path, value):
@@ -60,6 +62,8 @@ def synthetic_fixture(root):
     out = root / "task3"
     out.mkdir(exist_ok=True)
     (root / "project.yml").write_text("synthetic project, NOT a build\n", encoding="utf-8")
+    for path in TAVERN_INPUTS:
+        put(root / path, {"synthetic": path})
     schemes = root / "YueJing.xcodeproj/xcshareddata/xcschemes"
     schemes.mkdir(parents=True, exist_ok=True)
     for name in ("YueJingUI", "YueJingCanvas"):
@@ -215,6 +219,18 @@ def main():
             assert result["passed"] is True and not result["errors"]
             assert result["native_passed"] == inventory.TOTAL and len(result["groups"]) == 8
             assert result["verified_executions"] == inventory.EXECUTION_TOTAL
+            for name in TAVERN_INPUTS:
+                item = root / name
+                original = item.read_bytes()
+                put(item, {"changed": True})
+                try:
+                    gate.all_test_evidence()
+                except ValueError as error:
+                    assert "candidate-sources" in str(error), str(error)
+                    checked.append("aggregate-reject-drift-" + item.name)
+                else:
+                    raise AssertionError("Accepted modified resource " + name)
+                item.write_bytes(original)
             export = root / "task3/ReaderDomainTests-xcresult-tests.json"
             altered = parameter_tree()
             altered["testNodes"][0]["children"].pop()

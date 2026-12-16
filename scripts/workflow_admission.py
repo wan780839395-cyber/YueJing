@@ -4,6 +4,7 @@ import os
 import subprocess
 from device_registry import BATCHES, DEVICE_SCOPES, dispatch_batch
 from workflow_development import plan_partitions, preflight
+from development_schedule import single_mac
 
 HISTORICAL = {'host-natural-root-5c88543-exact3', 'reuse-native-205-d2110a9', 'epub-compat-33',
               'epub-paging-6', 'epub-reading-15', 'epub-diagnostic-a0fbb60',
@@ -65,7 +66,13 @@ def main():
             identity()
             read_cases()
     elif scope == 'development-targeted':
-        partitions = plan_partitions(preflight())
+        plan = preflight()
+        partitions = plan_partitions(plan)
+        if single_mac(plan):
+            from private_kokoro_delivery import expected_project_identity, policy
+            product = expected_project_identity()
+            if policy(product['version'], product['build'], scope) != 'cms40':
+                raise ValueError('Single Mac development requires private evidence')
     else:
         if os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch' or os.environ.get('GITHUB_RUN_ATTEMPT') != '1':
             raise ValueError('Explicit first-attempt dispatch required')
@@ -77,6 +84,7 @@ def main():
             print('device_route=' + json.dumps(route, separators=(',', ':')), file=output)
             if scope == 'development-targeted':
                 print('development_partitions=' + json.dumps(partitions, separators=(',', ':')), file=output)
+                print('development_single_mac=' + json.dumps(single_mac(plan)), file=output)
     print('Admitted scope:', scope, '(not a release qualification)')
 
 if __name__ == '__main__':

@@ -1648,6 +1648,23 @@ final class ReadingFlowUITests: XCTestCase {
                 select("访灯", edited + "\n" + lighthouse)
                 Self.captureEvidence(app, testName: name, stage: "story-inline-edited")
             }
+            XCTContext.runActivity(named: "作者暂时收起选项时恢复原生栏，重新接管不清空手写草稿") { _ in
+                let fallback = app.buttons["story.suggestions.choice.0"]
+                let pause = options["暂停选项"]
+                revealForTap(pause, in: prose)
+                XCTAssertFalse(fallback.exists)
+                pause.tap()
+                XCTAssertTrue(fallback.waitForExistence(timeout: 10))
+                XCTAssertEqual(fallback.label, "行动建议 1：先在岸上等等")
+                XCTAssertEqual(composer.value as? String, edited + "\n" + lighthouse)
+                let restore = options["恢复选项"]
+                revealForTap(restore, in: prose); restore.tap()
+                let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: fallback)
+                XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed)
+                XCTAssertTrue(options["已选访灯"].waitForExistence(timeout: 10))
+                XCTAssertEqual(composer.value as? String, edited + "\n" + lighthouse)
+                XCTAssertFalse(app.descendants(matching: .any)["story.streaming.card"].exists)
+            }
             let back = app.buttons["story.nav.back"]
             waitHittable(back); back.tap()
             XCTAssertTrue(row.waitForExistence(timeout: 10))

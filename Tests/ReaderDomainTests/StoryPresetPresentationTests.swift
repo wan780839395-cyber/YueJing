@@ -107,6 +107,10 @@ struct StoryPresetPresentationTests {
         #expect(StoryFrontendBlockParser.split("前<!--<html>\(setup)</html>-->后") == [.prose("前后")])
         #expect(StoryFrontendBlockParser.split("前<span hidden>密语\(setup)") == [.prose("前…")])
         #expect(StoryFrontendBlockParser.narrativeProse(in: "前<span hidden>密语\(setup)") == "前")
+        #expect(StoryFrontendBlockParser.split("临别时<b>他挥手") == [.prose("临别时他挥手")])
+        #expect(StoryFrontendBlockParser.split("临别时<b hidden>密语") == [.prose("临别时…")])
+        let caption = "<span title='<think>示例</think>'>渡口</span>见。"
+        #expect(StoryThinkingExtractor.extract(from: caption, allowUnclosed: true).prose == caption)
 
         // The prompt may itself illustrate an incomplete tag. It must not
         // swallow the actual mask after the image when tag matches are reused.
@@ -121,6 +125,72 @@ struct StoryPresetPresentationTests {
         #expect(StoryFrontendBlockParser.split(partial) == [
             .html(root), .html(root), .prose("<div>开头"), .html("<div>已完整</div>")
         ])
+    }
+
+    // A disabled or concealed row is not a draft. Visible neighbors, player
+    // placeholders and the undisclosed original must survive the projection.
+    @Test func nativeChoicesAndNarrationKeepOnlyVisibleAuthorText() {
+        let visible = #"<strong title="not hidden > label" style="color:rgb(255,0,0)">回家</strong>"#
+        let hidden = "<b hidden>密语<template>示例</template>尾声</b>"
+        let excluded = "<choices hidden>1. 剧透</choices><comment hidden>答案</comment><details hidden>解谜</details>"
+        let list = """
+        <options title="next > step"><option>\(visible)</option>
+        <option hidden>隐藏内容</option><option aria-disabled="true">不可用</option>
+        <option><span style="opacity:0">密语</span><user>停下</option></options>
+        """
+        let source = visible + hidden + excluded + list
+        let parsed = StoryActionSuggestions.extractSmallBlock(from: source)
+        #expect(parsed.choices == ["回家", "<user>停下"])
+        #expect(parsed.prose == visible + hidden + excluded)
+        #expect(StoryFrontendBlockParser.narrativeProse(in: source) == "回家")
+        #expect(StoryFrontendBlockParser.split(parsed.prose) == [
+            .inlineHTML(source: visible + hidden, fallback: "回家…")
+        ])
+        #expect(StoryFrontendBlockParser.split("<comment>看\(hidden)海</comment><summary>\(visible)</summary>") ==
+            [.comment("看海"), .details(summary: "剧情小总结", body: "回家")])
+        let unknown = "<choices><div><button>作者控件</button></div></choices>"
+        #expect(StoryActionSuggestions.extractSmallBlock(from: unknown).prose == unknown)
+        #expect(StoryFrontendBlockParser.split(unknown) == [.html(unknown)])
+        let controls = "<options><button hidden>密语</button><span role='button'>选船</span><li>1. 靠岸</li></options>"
+        let initPage = "<script>void 0;</script>"
+        let mixed = StoryActionSuggestions.extractSmallBlock(from: controls + initPage)
+        #expect(mixed.choices == ["靠岸"])
+        #expect(StoryFrontendBlockParser.split(mixed.prose) == [.html(controls + initPage)])
+        #expect(StoryFrontendBlockParser.narrativeProse(in: mixed.prose).isEmpty)
+        let disabled = "<choices><button disabled>等待</button></choices>"
+        #expect(StoryActionSuggestions.choices(for: disabled).isEmpty)
+        #expect(StoryFrontendBlockParser.split(disabled) == [.html(disabled)])
+        let bare = StoryActionSuggestions.extractSmallBlock(from: "<choices>1. 继续</choices>")
+        #expect(bare.choices == ["继续"] && bare.prose.isEmpty)
+        #expect(StoryFrontendBlockParser.split(bare.prose).isEmpty)
+    }
+
+    // A script sample or a concealed image must never steal the next
+    // occurrence of the same prompt when the user reopens a saved scene.
+    @Test func galleryOrderSkipsPanelSourceAndPreservesVisibleOccurrences() {
+        let image = "[img: lamp]"
+        let marker = StoryImageTagParser.tag(for: "夜 [雨] ]")
+        let setup = """
+        <div title="a > b \(image)"><span hidden>\(image)</span>
+        <script>const text = '[img: incomplete';</script><style>p::after{content:'\(image)'}</style>
+        <template>\(image)</template><!--\(image)--><div hidden><div></div>\(image)</div>
+        """
+        let panel = setup + marker + image + "</div>"
+        #expect(StoryImageTagParser.split(panel) == [.text(setup), .imagePrompt("夜 [雨] ]"), .imagePrompt("lamp"), .text("</div>")])
+        let text = image + panel + image
+        let order = StoryShotOrder(text: text, segments: StoryImageTagParser.split(text))
+        #expect(order.ordinal(proposed: nil, slot: "0-text-0", original: "lamp") == 0)
+        #expect(order.ordinal(proposed: nil, slot: "1-html-1-0", original: "夜 [雨] ]") == 1)
+        #expect(order.ordinal(proposed: nil, slot: "1-html-1-1", original: "lamp") == 2)
+        #expect(order.ordinal(proposed: nil, slot: "2-text-0", original: "lamp") == 3)
+        #expect(order.ordinal(proposed: nil, slot: "1-html-1-2", original: "lamp") == nil)
+        let page = "<div><script>const hint='[img: unfinished';</script></div>"
+        #expect(StoryImageTagParser.removingPrompts(from: page + "船头" + image + "灯火") == page + "船头灯火")
+        #expect(StoryImageTagParser.removingPrompts(from: "船头[img: unfinished") == "船头")
+        let original = page + "船头" + image + "灯火" + image
+        var locations = [Range<String.Index>]()
+        _ = StoryImageTagParser.split(original) { range, _ in locations.append(range) }
+        #expect(locations.map { String(original[..<$0.lowerBound]) } == [page + "船头", page + "船头" + image + "灯火"])
     }
 
     @Test func nyaTagsGameWrapperAndFencedLiterals() {

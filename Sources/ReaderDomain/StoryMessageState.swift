@@ -111,7 +111,9 @@ enum StoryMessagePatch {
         let opaque = comments.matches(in: prose, range: NSRange(location: 0, length: text.length))
         var result: [String] = []
         for match in block.matches(in: prose, range: NSRange(location: 0, length: text.length)) {
-            if opaque.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }) { continue }
+            // An example can contain a patch, and a patch can itself contain
+            // literal markup. Only the former starts inside an opaque range.
+            if opaque.contains(where: { NSLocationInRange(match.range.location, $0.range) }) { continue }
             var cleaned = text.substring(with: match.range(at: 2))
             guard text.substring(with: match.range(at: 1)).lowercased() == "updatevariable" else {
                 result.append(cleaned)

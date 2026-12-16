@@ -7,6 +7,7 @@ from collections import Counter
 import re
 
 import workflow_native_groups as groups
+import workflow_development_impact as impact
 
 
 def require(ok, message):
@@ -34,13 +35,27 @@ def group_id(spec):
     return groups.selection_digest([spec])
 
 
-def assignment(plan, specs):
+def single_mac(plan):
+    return plan.get('schema') == 3 and plan['schedule'].get('single_mac') is True
+
+
+def scoped(plan, specs, reviewed_files=None):
+    if plan.get('schema') == 3 and 'impact' in plan['schedule']:
+        return impact.assessed(specs, plan['schedule']['impact'], reviewed_files)
+    return specs
+
+
+def assignment(plan, specs, reviewed_files=None):
     schedule = plan['schedule']
-    require(type(schedule) is dict and set(schedule) == {'history', 'jobs'}
+    require(type(schedule) is dict and set(schedule) - {'single_mac', 'impact'} == {'history', 'jobs'}
             and type(schedule['history']) is list and type(schedule['jobs']) is dict,
             'Malformed development schedule')
-    ids = {group_id(spec): spec for spec in specs}
-    require(len(ids) == len(specs), 'Ambiguous native groups')
+    if 'single_mac' in schedule:
+        require(single_mac(plan) and set(schedule['jobs']) == {'ReaderDomain', 'YueJingUI'},
+                'A single Mac requires exactly the two unsharded schemes')
+    selected = scoped(plan, specs, reviewed_files)
+    ids = {group_id(spec): spec for spec in selected}
+    require(len(ids) == len(selected), 'Ambiguous native groups')
     used = Counter()
     origins = set()
     for row in schedule['history']:
@@ -70,15 +85,21 @@ def assignment(plan, specs):
     require({scheme(job) for job in jobs} == set(plan['scheme_partitions']),
             'Each scheme needs a fresh build and a live test for environment comparison')
     require(used == Counter(ids.keys()), 'Duplicate, omitted or overlapping native groups')
-    return jobs
+    if 'impact' in schedule:
+        live = {pair for job in jobs.values() for spec in job for pair in spec['pairs']}
+        require(all(tuple(p) in live for p in schedule['impact']['extra']), 'Required rerun cannot use history')
+    return {k: jobs[k] for k in plan['scheme_partitions']} if single_mac(plan) else jobs
 
 
-def distribute(plan, history, weights, lanes):
+def distribute(plan, history, weights, lanes, *, review=None):
     """Balance independent groups by measured elapsed cost. Preserve order within a job."""
     plan = baseline(plan)
     require(plan.get('schema') == 2, 'Requires a grouped regression')
     specs = groups.select(plan)
     reserved = {digest for row in history for digest in row['groups'].values()}
+    if review is not None:
+        impact.assessed(specs, review)
+        reserved.update(review['groups']['omitted'])
     jobs = {}
     for name in plan['scheme_partitions']:
         work = [(i, group_id(s)) for i, s in enumerate(specs, 1)
@@ -94,5 +115,7 @@ def distribute(plan, history, weights, lanes):
         for i, slot in enumerate(slots, 1):
             jobs[name if i == 1 else f'{name}-{i}'] = sorted(slot)
     scheduled = dict(plan, schema=3, schedule=dict(history=history, jobs=jobs))
+    if review is not None:
+        scheduled['schedule']['impact'] = review
     assignment(scheduled, specs)
     return scheduled

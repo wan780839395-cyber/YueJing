@@ -1535,11 +1535,32 @@ struct StoryTimelineTests {
         #expect(StoryActionSuggestions.choices(for: "正文\n" + state).isEmpty)
         #expect(StoryActionSuggestions.extractSmallBlock(from: "<small>地图注解</small>").prose == "<small>地图注解</small>")
         let mode = StoryActionSuggestions.Presentation.automatic
-        #expect(!mode.showsNative(in: html, rendersWeb: true, allowsInteractions: true))
-        #expect(mode.showsNative(in: html, rendersWeb: true, allowsInteractions: false))
-        #expect(mode.showsNative(in: html, rendersWeb: false, allowsInteractions: true))
-        #expect(StoryActionSuggestions.Presentation.alongside.showsNative(in: html, rendersWeb: true, allowsInteractions: true))
-        #expect(!StoryActionSuggestions.Presentation.hidden.showsNative(in: "", rendersWeb: false, allowsInteractions: false))
+        #expect(StoryFrontendBlockParser.containsInteractiveOptions(html))
+        #expect(mode.showsNative(hasUsablePanel: false, rendersWeb: true, allowsInteractions: true))
+        #expect(!mode.showsNative(hasUsablePanel: true, rendersWeb: true, allowsInteractions: true))
+        #expect(mode.showsNative(hasUsablePanel: true, rendersWeb: true, allowsInteractions: false))
+        #expect(mode.showsNative(hasUsablePanel: true, rendersWeb: false, allowsInteractions: true))
+        #expect(StoryActionSuggestions.Presentation.alongside.showsNative(hasUsablePanel: true, rendersWeb: true, allowsInteractions: true))
+        #expect(!StoryActionSuggestions.Presentation.hidden.showsNative(hasUsablePanel: false, rendersWeb: false, allowsInteractions: false))
+    }
+
+    @Test func nativeActionsBelongToTheSettledOpeningOrExactReply() throws {
+        let session = UUID()
+        let text = "<choices>1. 留在岸边</choices><div class='option-region'></div>"
+        let first = StoryTurn(id: UUID(), sequence: 2, action: "问路", narration: text)
+        let second = StoryTurn(id: UUID(), sequence: 2, action: "问路", narration: text)
+        let note = StoryTurn(id: UUID(), sequence: 3, action: "", narration: "note", envelope: .init(kind: .system))
+        let next = StoryTurn(id: UUID(), sequence: 4, action: "看看", narration: "", envelope: .init(kind: .user))
+        let opening = try #require(StoryActionSuggestions.scope(sessionID: session, turns: []))
+        let scope = try #require(StoryActionSuggestions.scope(sessionID: session, turns: [first, note]))
+        #expect(opening.turnID == nil && opening.turnSequence == 0)
+        #expect(scope.turnID == first.id && scope.turnSequence == 2)
+        #expect(scope != StoryActionSuggestions.scope(sessionID: session, turns: [second]))
+        #expect(scope != StoryActionSuggestions.scope(sessionID: UUID(), turns: [first]))
+        #expect(StoryActionSuggestions.scope(sessionID: session, turns: [first, note, next]) == nil)
+        let fallback = StoryActionSuggestions.extractSmallBlock(from: text)
+        #expect(fallback.choices == ["留在岸边"])
+        #expect(fallback.prose == "<div class='option-region'></div>")
     }
 
     @Test func localWorldInfoTrialUsesTheSameResponseAllowanceAndUnsentTipAsAReroll() async throws {
@@ -1838,6 +1859,52 @@ struct StoryTimelineTests {
         #expect(StoryMessagePatch.blocks(in: example).isEmpty)
         #expect(StoryMessagePatch.blocks(in: example + update) == [literal])
         #expect(StoryFrontendBlockParser.narrativeProse(in: "正文" + update) == "正文")
+    }
+
+    @Test func messagePatchValuesAndAuthorScriptsKeepSeparateMarkupBoundaries() {
+        let data = #"[{"op":"add","path":"/quote","value":"<think>原文</think><html>标签</html><code>样例</code>"}]"#
+        let patch = "<JSONPatch>\(data)</JSONPatch>"
+        let example = "<script>let a='<think>'; let b='\(patch)'</script>"
+        let script = "<div class='example'></div>" + example
+        let hidden = "<strong hidden>\(patch)</strong>"
+        let text = "<think>真实思考</think>" + script + hidden + patch + "清晨"
+        let parts = StoryThinkingExtractor.extract(from: text, allowUnclosed: true)
+        #expect(parts.thinking == "真实思考" && parts.prose == script + hidden + patch + "清晨")
+        #expect(StoryMessagePatch.blocks(in: text) == [data])
+        #expect(StoryMessagePatch.blocks(in: "<code>\(patch)</code>").isEmpty)
+        #expect(StoryFrontendBlockParser.narrativeProse(in: text) == "清晨")
+        #expect(StoryFrontendBlockParser.split(patch) == [.prose(patch)])
+        #expect(StoryFrontendBlockParser.split(script) == [.html(script)])
+    }
+
+    // A page may build HTML from a string. Only the scene after that
+    // page can provide a draft or an actual message-variable update.
+    @Test func authorExamplesCannotCloseTheirHostOrActivateNativeDirectives() {
+        let demo = #"<JSONPatch>[{"op":"add","path":"/sample","value":1}]</JSONPatch><choices>1. 示例动作</choices>"#
+        let data = #"[{"op":"add","path":"/actual","value":"<script>字面值"}]"#
+        let next = "<JSONPatch>\(data)</JSONPatch>潮声渐近。\n1. 等待\n2. 倾听"
+        let documents = [
+            "<div><script>const closing='</div>\(demo)';</script>面板</div>",
+            "<div><script>const opening='<div>';</script>面板</div>",
+            "<div><p data-label='</div>\(demo)'>说明</p></div>",
+            "<html><body><script>const closing='</html>\(demo)'</script></body></html>"
+        ]
+        for html in documents {
+            #expect(StoryFrontendBlockParser.split(html + next) == [.html(html), .prose(next)])
+        }
+        for example in documents + [
+            "<pre><code><span hidden>注释</span>\(demo)</code></pre>",
+            "<p title='\(demo)'>提示</p>",
+            "<choices hidden>1. 示例动作</choices>"
+        ] {
+            let text = example + next
+            #expect(StoryActionSuggestions.extractSmallBlock(from: text).prose == text)
+            #expect(StoryActionSuggestions.choices(for: text) == ["等待", "倾听"])
+            #expect(StoryMessagePatch.blocks(in: text) == [data])
+            let spoken = StoryFrontendBlockParser.narrativeProse(in: text)
+            #expect(spoken.contains("潮声渐近") && !spoken.contains("示例动作"))
+        }
+        #expect(StoryActionSuggestions.choices(for: "序幕<choices>尚未收全\n1. 等待").isEmpty)
     }
 
     @Test func concurrentGlobalMergesRetainUnrelatedKeysAndNeverResurrectDeletes() throws {

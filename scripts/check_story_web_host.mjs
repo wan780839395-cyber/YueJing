@@ -2607,7 +2607,8 @@ async function verifyHostSaveScopes(manual) {
 
 // Real inline-card user script, once with the bridge enabled, once switched off.
 for (const enabled of [true,false]) {
-  const swift=source('StoryHTMLBlockWebView').split('static func stscriptBridgeUserScript(')[1].split('// MARK: - Live LRU')[0];
+  const card=source('StoryHTMLBlockWebView');
+  const swift=card.split('static func stscriptBridgeUserScript(')[1].split('// MARK: - Live LRU')[0];
   const bodies=swift.split('invokeBody = """').slice(1).map(s=>s.split('"""')[0]);
   const unescape=s=>s.replace(/\\\\|\\n|\\r|\\t|\\"/g,m=>JSON.parse('"'+m+'"'));
   const program=unescape(swift.split('return """')[1].split('"""')[0].replace('\\(invokeBody)',bodies[enabled?0:1]))
@@ -2621,7 +2622,10 @@ for (const enabled of [true,false]) {
       }}}}};
   inline.window=inline;
   vm.createContext(inline);
-  new vm.Script(program,{filename:'inline-card.js'}).runInContext(inline);
+  // The real coordinator prepends its per-mount script before bridge startup.
+  const mount=unescape(card.split('var mountScript: String { "')[1].split('" }')[0])
+    .replace('\\(mountID)','sample-card');
+  new vm.Script((enabled?mount:'')+program,{filename:'inline-card.js'}).runInContext(inline);
   const emissions=[];
   const stop=inline.eventOn('card',async n=>{await Promise.resolve();emissions.push('on'+n);});
   inline.eventOnce('card',n=>emissions.push('one'+n));
@@ -2642,6 +2646,12 @@ for (const enabled of [true,false]) {
     verify(emissions.join(',')==='first1,on1,one1,first2,first3'&&sent[2].args[1].extra,'inline order, once, stop, and multi-argument events');
     verify(inline.getVariables().room==='A'&&inline.getVariables('global').room==='B','inline variable scopes');
     verify((await inline.executeSlashCommandsWithOptions('/bad')).isError,'native failure stops pipeline');
+    verify(sent.length===4 && sent.every(p=>p.mount==='sample-card'),'all operations belong to this page');
+    inline.__yjReleaseInline('sample-card');
+    const retired=await inline.executeSlashCommandsWithOptions('/setinput late');
+    await inline.eventEmit('card',4);
+    verify(retired.isError && sent.length===4 && emissions.join(',')==='first1,on1,one1,first2,first3',
+      'retired page cannot write a draft, run a listener or forward an event');
   } else {
     verify(!sent.length&&emissions.join(',')==='first3,one3'&&!Object.keys(inline.getVariables()).length,'disabled inline bridge never reads, writes or relays');
   }

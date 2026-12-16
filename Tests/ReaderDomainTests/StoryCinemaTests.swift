@@ -187,6 +187,21 @@ struct StoryCinemaTests {
         }
         #expect(try resolve(.scene, nil, beat) == nil)
         #expect(try resolve(.scene, 1, "我手写的画面") == nil)
+        // A script example, including an incomplete marker, cannot take
+        // the first ordinal or move the second selection to the west wing.
+        for sample in ["[img: 示例]", "[img: 未完", tag] {
+            let panel = "<div><script>const hint='\(sample)'</script></div>"
+            let text = [panel, "西厢。", beat, tag, "东门。", beat, tag, "次日。"].joined(separator: "\n")
+            let page = StoryCinemaPage(sessionID: id, text: text, turn: nil)
+            let projected = StoryCinemaDisplay(sessionID: id, pipeline: .init(), turns: [])
+            for index in [0, 1] {
+                let shot = StoryIllustrationScene(source: .init(opening: text), slot: "unmapped", originalPrompt: beat,
+                                                 imageIndex: index, promptCount: 2)
+                let choice = try #require(try StoryDirectCinema.moments(page: page, display: projected, scene: shot))
+                #expect(choice.anchor == (index == 0 ? 1 : 3))
+                #expect(choice.paragraphs == ["西厢。", beat, "东门。", beat, "次日。"])
+            }
+        }
         // The display regex hid the first of two identical tags. The remaining
         // ordinal 0 must not be rebound to the earlier scene at the west wing.
         let firstAtDoor = NSRegularExpression.escapedPattern(for: tag + "\n次日，东门。")

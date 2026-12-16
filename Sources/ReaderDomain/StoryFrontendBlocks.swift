@@ -21,9 +21,9 @@ public enum StoryProseSegment: Equatable, Sendable {
 /// Classification only: an HTML segment is untrusted content, not permission to execute it.
 public enum StoryFrontendBlockParser {
     // These spans are opaque to native prose and choice extraction. The earliest opener owns its contents.
-    private static let opener = try! NSRegularExpression(pattern: #"(?im)(?:^\h*|(?<=>)|(?=`{3,}html\b))(`{3,})([^`\r\n]*)\r?\n|(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>|<template\b[^>]*>|(<!--)"#)
-    private static let htmlTag = try! NSRegularExpression(pattern: #"(?i)<(/?)html\b[^>]*>"#)
-    private static let templateTag = try! NSRegularExpression(pattern: #"(?i)<(/?)template\b[^>]*>"#)
+    private static let fenceOpening = #"(?m:(?:^\h*|(?<=>)|(?=`{3,}html\b))(`{3,})([^`\r\n]*)\r?\n)"#
+    private static let htmlDocument = try! NSRegularExpression(pattern:
+        #"(?is)\s*(?:<!doctype\s+html[^>]*>\s*)?<html"# + attributes)
     private static let interactiveOptionHint = try! NSRegularExpression(pattern: #"(?i)<(?:options|choices)\b|oracle-panel|option-region"#)
 
     private static func matchingEnd(of tagRegex: NSRegularExpression, in text: String, from start: Int) -> Int {
@@ -31,51 +31,32 @@ public enum StoryFrontendBlockParser {
         var cursor = start, depth = 1
         while depth > 0 {
             guard let token = tagRegex.firstMatch(in: text, range: NSRange(location: cursor, length: length - cursor)) else { return length }
-            depth += token.range(at: 1).length == 0 ? 1 : -1
+            if token.range(at: 1).location != NSNotFound {
+                depth += token.range(at: 1).length == 0 ? 1 : -1
+            }
             cursor = NSMaxRange(token.range)
         }
         return cursor
     }
 
-    static func opaqueBlocks(in text: String) -> [(range: NSRange, body: NSRange, language: String?)] {
+    // A fence is a document only when it is the outermost opener. A template
+    // or HTML example inside a mask, a script or a patch belongs to its owner.
+    private static func fenceBody(in text: String, after open: NSTextCheckingResult) -> (end: Int, value: NSRange, html: Bool) {
         let source = text as NSString
-        var blocks: [(NSRange, NSRange, String?)] = [], cursor = 0
-        while let m = opener.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: cursor, length: source.length - cursor)) {
-            if m.range(at: 3).location != NSNotFound {
-                cursor = commentEnd(in: source, after: NSMaxRange(m.range))
-                continue
-            }
-            if m.range(at: 1).location != NSNotFound {
-                let fence = NSRegularExpression.escapedPattern(for: source.substring(with: m.range(at: 1)))
-                let lang = source.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces).lowercased()
-                let bodyStart = NSMaxRange(m.range)
-                var fenceSearchStart = bodyStart
-                if lang == "html" || source.substring(from: bodyStart).range(of: #"(?is)\A\s*(?:<!doctype\b|<html\b)"#, options: .regularExpression) != nil,
-                   let closeHTML = htmlTag.firstMatch(in: text, range: NSRange(location: bodyStart, length: source.length - bodyStart)) {
-                    let afterTag = NSMaxRange(closeHTML.range)
-                    fenceSearchStart = closeHTML.range(at: 1).length == 0
-                        ? matchingEnd(of: htmlTag, in: text, from: afterTag)
-                        : afterTag
-                }
-                let closeFence = try! NSRegularExpression(pattern: "(?m)^\\h*\(fence)\\h*(?=\\r?$)")
-                if let endMatch = closeFence.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: NSRange(location: fenceSearchStart, length: source.length - fenceSearchStart)) {
-                    cursor = NSMaxRange(endMatch.range)
-                    blocks.append((NSRange(location: m.range.location, length: cursor - m.range.location),
-                                   NSRange(location: bodyStart, length: endMatch.range.location - bodyStart), lang))
-                } else {
-                    cursor = source.length
-                    blocks.append((NSRange(location: m.range.location, length: cursor - m.range.location),
-                                   NSRange(location: bodyStart, length: cursor - bodyStart), lang))
-                }
-            } else {
-                let tokenText = source.substring(with: m.range).lowercased()
-                let regex = tokenText.hasPrefix("<template") ? templateTag : htmlTag
-                cursor = matchingEnd(of: regex, in: text, from: NSMaxRange(m.range))
-                let range = NSRange(location: m.range.location, length: cursor - m.range.location)
-                blocks.append((range, range, nil))
-            }
+        let fence = NSRegularExpression.escapedPattern(for: source.substring(with: open.range(at: 7)))
+        let lang = source.substring(with: open.range(at: 8)).trimmingCharacters(in: .whitespaces).lowercased()
+        let bodyStart = NSMaxRange(open.range)
+        var search = bodyStart
+        if let tag = htmlDocument.firstMatch(in: text, options: .anchored,
+                                            range: NSRange(location: bodyStart, length: source.length - bodyStart)),
+           let ends = pairs["html"] {
+            search = matchingEnd(of: ends, in: text, from: NSMaxRange(tag.range))
         }
-        return blocks
+        let close = try! NSRegularExpression(pattern: "(?m)^\\h*\(fence)\\h*(?=\\r?$)")
+        let end = close.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds],
+                                   range: NSRange(location: search, length: source.length - search))?.range
+        return (end.map(NSMaxRange) ?? source.length,
+                NSRange(location: bodyStart, length: (end?.location ?? source.length) - bodyStart), lang == "html")
     }
 
     private static func commentEnd(in source: NSString, after start: Int) -> Int {
@@ -91,16 +72,29 @@ public enum StoryFrontendBlockParser {
     }
 
     private static let hint = #"(?i)<(?:!doctype\b|html\b|script\b|div\b|style\b|svg\b|table\b|section\b|main\b|header\b|footer\b|details\b)"#
-    private static let attributes = #"(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'>])*>"#
+    static let attributes = #"(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'>])*>"#
+    // A closing tag inside another element's quoted attribute or a script
+    // string is not the end of its parent. Keep such text in the document.
+    static let attributedTag = #"<[a-z][\w:.-]*\s(?:"[^"]*"|'[^']*'|[^"'<>])*>"#
+    private static let rawText = ["script", "style", "textarea"].map {
+        "<" + $0 + attributes + #".*?(?:</"# + $0 + #"\s*>|\z)"#
+    }.joined(separator: "|")
     private static let start = try! NSRegularExpression(pattern:
-        #"(?i)(?:<!doctype\s+html[^>]*>\s*)?<(html|script|div|style|svg|table|section|main|header|footer|span)"#
+        #"(?i)(?:<!doctype\s+html[^>]*>\s*)?<(html|template|script|div|style|svg|table|section|main|header|footer|span|b|strong|i|em|u|s|mark)"#
         + attributes + #"|<(details|comment|summary|background)"# + attributes + #"|((\[img:)|<!--)"#
-        + #"|<(UpdateVariable|JSONPatch|json_patch)"# + attributes)
+        + #"|<(UpdateVariable|JSONPatch|json_patch)"# + attributes
+        + #"|<(small|choices|options|option|li|ul|ol|p)"# + attributes + "|" + fenceOpening
+        + #"|<(pre|code|textarea)"# + attributes + "|(" + attributedTag + ")")
     private static let pairs = Dictionary(uniqueKeysWithValues:
-        ["html","script","div","style","svg","table","section","main","header","footer","span",
-         "details","comment","summary","background","updatevariable","jsonpatch","json_patch"].map { tag in
-            let comment = tag == "script" || tag == "style" ? "" : #"|<!--.*?(?:-->|\z)"#
-            return (tag, try! NSRegularExpression(pattern: "(?is)<(/?)" + tag + attributes + comment))
+        ["html","template","script","div","style","svg","table","section","main","header","footer","span",
+         "b","strong","i","em","u","s","mark","small","choices","options","option","li","ul","ol","p",
+         "details","comment","summary","background","updatevariable","jsonpatch","json_patch",
+         "pre","code","textarea"].map { tag in
+            if ["script", "style", "textarea", "updatevariable", "jsonpatch", "json_patch"].contains(tag) {
+                return (tag, try! NSRegularExpression(pattern: "(?i)</(" + tag + #")\s*>"#))
+            }
+            let ignored = #"|<!--.*?(?:-->|\z)|"# + rawText + "|" + attributedTag
+            return (tag, try! NSRegularExpression(pattern: "(?is)<(/?)" + tag + attributes + ignored))
         })
     // Most documents have a single mount. Only index a tag when it
     // recurs, so searching many spans never scans the whole suffix per tag.
@@ -115,14 +109,14 @@ public enum StoryFrontendBlockParser {
             let range = NSRange(location: start, length: end - start)
             if !visited {
                 visited = true
-                return pattern.firstMatch(in: text, range: range)
+                return pattern.firstMatch(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: range)
             }
             while let head = matches.first, NSMaxRange(head.range) <= start { matches.removeFirst() }
             // An incomplete outer tag can rewind the search. An opaque region
             // can also end inside what looks like a quoted attribute. In both
             // cases re-scan from the actual boundary owned by the caller.
             if start < consumed || (matches.first?.range.location ?? end) < start {
-                matches = pattern.matches(in: text, range: range)[...]
+                matches = pattern.matches(in: text, options: [.withoutAnchoringBounds, .withTransparentBounds], range: range)[...]
             }
             let result = matches.popFirst()
             consumed = result.map { NSMaxRange($0.range) } ?? end
@@ -131,18 +125,139 @@ public enum StoryFrontendBlockParser {
     }
 
     private static let styledDisclosure = try! NSRegularExpression(pattern:
-        #"(?is)<summary\s+[^>]*\S\s*>|<summary\s*>[^<]*<[a-z]|<span(?=[\s/>])"#)
+        #"(?is)<summary\s+[^>]*\S\s*>|<summary\s*>[^<]*<[a-z]|<(?:span|b|strong|i|em|u|s|mark)(?=[\s/>])"#)
     // Match the CSS property, not e.g. background-color or a fractional opacity.
-    private static let hiddenStyle =
-        #"(?i)\s(?:(?:hidden|inert)\b|aria-hidden\s*=\s*['"]?true\b)"#
-        + #"|[;'"=\s](?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|opacity\s*:\s*(?:0+(?:\.0+)?|\.0+)%?(?![\d.])"#
-        + #"|(?:color|-webkit-text-fill-color)\s*:\s*(?:transparent\b|#(?:[\da-f]{6}00|[\da-f]{3}0)\b|(?:rgba?|hsla?)\s*\((?:[^)/]*/|(?:[^,)/]+,){3})\s*(?:0+(?:\.0+)?|\.0+)%?\s*\)))"#
-    private static let hiddenDisclosure = try! NSRegularExpression(pattern: hiddenStyle)
-    private static let privateInline = try! NSRegularExpression(pattern: hiddenStyle
-        + #"|\s(?:(?:aria-expanded|onclick)\b|role\s*=\s*['"]?button\b)"#)
+    private static let hiddenStyle = try! NSRegularExpression(pattern:
+        #"(?i)(?:^|;)\s*(?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|opacity\s*:\s*(?:0+(?:\.0+)?|\.0+)%?(?![\d.])"#
+        + #"|(?:color|-webkit-text-fill-color)\s*:\s*(?:transparent\b|#(?:[\da-f]{6}00|[\da-f]{3}0)\b|(?:rgba?|hsla?)\s*\((?:[^)/]*/|(?:[^,)/]+,){3})\s*(?:0+(?:\.0+)?|\.0+)%?\s*\)))"#)
+    private static let attribute = try! NSRegularExpression(
+        pattern: #"\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#)
+
+    // Match actual attributes. A title, class or data property can contain
+    // the words "hidden" and "onclick" without concealing its label.
+    private enum Label { case text, concealed, control }
+
+    private static func labelKind(_ source: NSString, _ opening: NSRange, option: Bool = false) -> Label {
+        guard source.rangeOfCharacter(from: .whitespacesAndNewlines, options: [], range: opening).location != NSNotFound else {
+            return .text
+        }
+        let tag = source.substring(with: opening)
+        let text = tag as NSString
+        var kind = Label.text
+        for match in attribute.matches(in: tag, range: NSRange(location: 0, length: text.length)) {
+            func value() -> String {
+                for i in 2...4 where match.range(at: i).location != NSNotFound {
+                    return text.substring(with: match.range(at: i))
+                }
+                return ""
+            }
+            switch text.substring(with: match.range(at: 1)).lowercased() {
+            case "hidden", "inert": return .concealed
+            case "aria-hidden": if value().lowercased() == "true" { return .concealed }
+            case "style":
+                let css = value()
+                if hiddenStyle.firstMatch(in: css, range: NSRange(css.startIndex..., in: css)) != nil { return .concealed }
+            case "aria-expanded", "onclick": kind = .control
+            case "role": if ["button", "option", "radio"].contains(value().lowercased()) { kind = .control }
+            case "disabled": if option { return .concealed }
+            case "aria-disabled": if option && value().lowercased() == "true" { return .concealed }
+            default: continue
+            }
+        }
+        return kind
+    }
+
+    private static func isConcealed(_ source: NSString, _ opening: NSRange, control: Bool = false,
+                                    option: Bool = false) -> Bool {
+        let kind = labelKind(source, opening, option: option)
+        return kind == .concealed || (control && kind == .control)
+    }
     private static let inlineBoundary = try! NSRegularExpression(pattern: #"[\r\n<>]"#)
     private static let emphasis = try! NSRegularExpression(
         pattern: #"(?is)<(/?)(span|b|strong|i|em|u|s|mark)"# + attributes + #"|<!--.*?(?:-->|\z)"#)
+
+    private static let markup = try! NSRegularExpression(
+        pattern: #"(?is)<!--.*?(?:-->|\z)|<(/?)([a-z][\w:.-]*)"# + attributes)
+    private static let inlineTags: Set<String> = ["span","b","strong","i","em","u","s","mark"]
+
+    /// Follow the same marker boundaries when displaying a panel, counting
+    /// repeated image slots and restoring the original reply. Script text
+    /// and attribute values are author data and must remain byte-for-byte.
+    struct ImageMarkerCursor {
+        private static let marker = try! NSRegularExpression(pattern:
+            #"(?is)(\[img:)|<!--.*?(?:-->|\z)|<(script|style|textarea)"# + attributes
+            + #".*?(?:</\2\s*>|\z)|<(/?)([a-z][\w:.-]*)"# + attributes)
+        private static let void = Set(["area","base","br","col","embed","hr","img","input","link","meta","source","track","wbr"])
+        private static let opaque = Set(["head","template","pre","code","choices","options","jsonpatch","json_patch","updatevariable"])
+        private var tags = TagCursor()
+        private var mask: String?
+        private var depth = 0
+
+        mutating func next(in text: String, from index: String.Index) -> Range<String.Index>? {
+            let source = text as NSString
+            var search = index.utf16Offset(in: text)
+            while let token = tags.next(Self.marker, in: text, from: search, to: source.length) {
+                search = NSMaxRange(token.range)
+                if token.range(at: 1).location != NSNotFound {
+                    if mask == nil { return Range(token.range, in: text) }
+                    continue
+                }
+                guard token.range(at: 4).location != NSNotFound else { continue }
+                let tag = source.substring(with: token.range(at: 4)).lowercased()
+                if token.range(at: 3).length > 0 {
+                    if mask == tag {
+                        depth -= 1
+                        if depth == 0 { mask = nil }
+                    }
+                } else if !Self.void.contains(tag) && !source.substring(with: token.range).hasSuffix("/>") {
+                    if mask == tag { depth += 1 }
+                    else if mask == nil && (Self.opaque.contains(tag) || isConcealed(source, token.range, control: inlineTags.contains(tag))) {
+                        mask = tag
+                        depth = 1
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Keep the surrounding source untouched. Only convert the text of a
+    /// supported choice list; never strip arbitrary widgets down to commands.
+    static func optionText(_ body: String) -> (text: String, hasControls: Bool)? {
+        guard body.contains("<") else { return (body, false) }
+        let source = body as NSString
+        var cursor = 0, result = "", concealed = [String]()
+        var hasControls = false
+        for token in markup.matches(in: body, range: NSRange(location: 0, length: source.length)) {
+            if concealed.isEmpty {
+                result += source.substring(with: NSRange(location: cursor, length: token.range.location - cursor))
+            }
+            cursor = NSMaxRange(token.range)
+            guard token.range(at: 1).location != NSNotFound else { continue }
+            let tag = source.substring(with: token.range(at: 2)).lowercased()
+            let row = tag == "option" || tag == "li" || tag == "p" || tag == "br"
+            if tag == "user" || tag == "char" {
+                if concealed.isEmpty { result += source.substring(with: token.range) }
+                continue
+            }
+            guard row || inlineTags.contains(tag) || tag == "ol" || tag == "ul" || tag == "button" else { return nil }
+            if token.range(at: 1).length > 0 {
+                if concealed.last == tag { concealed.removeLast() }
+            } else if tag != "br", !source.substring(with: token.range).hasSuffix("/>") {
+                let kind = labelKind(source, token.range, option: true)
+                let control = tag == "button" || kind == .control
+                hasControls = hasControls || control
+                if !concealed.isEmpty || control || kind == .concealed {
+                    if (row || control) && concealed.isEmpty { result += "\n" }
+                    concealed.append(tag)
+                }
+            }
+            if row && concealed.isEmpty { result += "\n" }
+        }
+        guard concealed.isEmpty else { return nil }
+        result += source.substring(from: cursor)
+        return (result, hasControls)
+    }
 
     /// Only use on prose that has passed the visibility check. An attribute
     /// such as title="x > y" must not leave its suffix in speech or an option.
@@ -159,7 +274,7 @@ public enum StoryFrontendBlockParser {
         func hasTagInAttribute(_ range: NSRange) -> Bool {
             source.range(of: "<", range: NSRange(location: range.location + 1, length: range.length - 1)).location != NSNotFound
         }
-        if privateInline.firstMatch(in: s, range: opening) != nil { return ("…", []) }
+        if isConcealed(source, opening, control: true) { return ("…", []) }
         var separate = recording && (textNodesOnly || hasTagInAttribute(opening))
         if source.range(of: "<", range: content).location == NSNotFound {
             return (recording ? "" : source.substring(with: content), separate ? [content] : nil)
@@ -180,7 +295,7 @@ public enum StoryFrontendBlockParser {
             if token.range(at: 1).location == NSNotFound { separate = true; continue }
             if token.range(at: 1).length != 0 {
                 if let tag = hidden.last, tag == source.substring(with: token.range(at: 2)).lowercased() { hidden.removeLast() }
-            } else if !hidden.isEmpty || privateInline.firstMatch(in: s, range: token.range) != nil {
+            } else if !hidden.isEmpty || isConcealed(source, token.range, control: true) {
                 if hidden.isEmpty { label += "…" }
                 separate = true
                 hidden.append(source.substring(with: token.range(at: 2)).lowercased())
@@ -251,15 +366,15 @@ public enum StoryFrontendBlockParser {
 
     /// Keep original UTF-16 offsets when extracting inline directives. This lets
     /// callers remove a choice without touching a neighboring front-end widget.
-    static func literalRanges(in text: String) -> [NSRange] {
+    static func literalRanges(in text: String, forActions: Bool = false) -> [NSRange] {
         var ranges = [NSRange]()
-        _ = classify(text) { ranges.append($0) }
+        _ = classify(text, forActions: forActions) { ranges.append($0) }
         return ranges
     }
 
     // Range consumers (memory, transcription and choices) need offsets only.
     // Do not copy every excluded HTML page or decode its disclosure bodies.
-    private static func classify(_ text: String, textNodesOnly: Bool = false, forRecap: Bool = false,
+    private static func classify(_ text: String, textNodesOnly: Bool = false, forRecap: Bool = false, forActions: Bool = false,
                                  record: ((NSRange) -> Void)? = nil) -> [StoryProseSegment] {
         var segments: [StoryProseSegment] = []
         func prose(_ s: String) {
@@ -267,12 +382,12 @@ public enum StoryFrontendBlockParser {
             if case .prose(let previous)? = segments.last { segments[segments.count-1] = .prose(previous + s) }
             else { segments.append(.prose(s)) }
         }
-        func standalone(_ s: String, offset: Int) {
+        func standalone(_ s: String) {
             let source = s as NSString
             func textOnly(_ range: NSRange) {
                 guard range.length > 0 else { return }
                 if let record {
-                    record(NSRange(location: offset + range.location, length: range.length))
+                    record(range)
                     return
                 }
                 let part = source.substring(with: range)
@@ -333,6 +448,22 @@ public enum StoryFrontendBlockParser {
             }
             var starts = TagCursor(), matches = [String: TagCursor]()
             while let open = starts.next(start, in: s, from: search, to: source.length) {
+                if open.range(at: 7).location != NSNotFound {
+                    finishPanel()
+                    plain(NSRange(location: cursor, length: open.range.location - cursor))
+                    let fence = fenceBody(in: s, after: open)
+                    if record == nil {
+                        let body = source.substring(with: fence.value)
+                        if fence.html || body.range(of: hint, options: .regularExpression) != nil {
+                            segments.append(.html(body))
+                        } else {
+                            prose(source.substring(with: NSRange(location: open.range.location, length: fence.end - open.range.location)))
+                        }
+                    }
+                    cursor = fence.end
+                    search = cursor
+                    continue
+                }
                 if open.range(at: 3).location != NSNotFound {
                     let after = NSMaxRange(open.range)
                     if open.range(at: 4).location != NSNotFound {
@@ -353,10 +484,26 @@ public enum StoryFrontendBlockParser {
                     }
                     continue
                 }
-                let native = open.range(at: 2).location != NSNotFound
-                let patch = open.range(at: 5).location != NSNotFound
-                let tag = source.substring(with: open.range(at: patch ? 5 : (native ? 2 : 1))).lowercased()
                 search = NSMaxRange(open.range)
+                // The remaining alternatives in start capture a tag name,
+                // except the last one which consumes an unrelated attribute.
+                let group = [1, 2, 5, 6, 9].first { open.range(at: $0).location != NSNotFound } ?? 10
+                let tag = group == 10 ? "" : source.substring(with: open.range(at: group)).lowercased()
+                let native = group == 2, patch = group == 5, list = group == 6, example = group == 9
+                let inline = inlineTags.contains(tag)
+                let choices = list && (tag == "choices" || tag == "options" || tag == "small")
+                let concealed = (native || list || example) && isConcealed(source, open.range, option: choices)
+                // Ordinary list items remain part of their surrounding prose.
+                // The action extractor owns the whole explicit list and can
+                // preserve a visible row next to a concealed one.
+                if group == 10 || (list && !concealed && (!choices || (tag == "small" && record == nil))) {
+                    if record != nil, source.range(of: "<", range: NSRange(location: open.range.location + 1,
+                                                                            length: open.range.length - 1)).location != NSNotFound {
+                        plain(NSRange(location: cursor, length: open.range.location - cursor))
+                        cursor = search
+                    }
+                    continue
+                }
                 guard let ends = pairs[tag] else { continue }
                 var depth = 1, end: Int?, bodyEnd = search
                 var next = search
@@ -365,15 +512,45 @@ public enum StoryFrontendBlockParser {
                     next = NSMaxRange(token.range)
                     if token.range(at: 1).location == NSNotFound { continue }
                     if token.range(at: 1).length > 0 { depth -= 1 }
-                    else if tag != "script" && tag != "style" && !source.substring(with: token.range).hasSuffix("/>") { depth += 1 }
+                    else if !source.substring(with: token.range).hasSuffix("/>") { depth += 1 }
                     if depth == 0 { bodyEnd = token.range.location; end = next }
                 }
+                if example {
+                    // A literal example stays intact even if it contains a
+                    // styled label, a complete panel or a state directive.
+                    search = end ?? source.length
+                    if record != nil || concealed {
+                        finishPanel()
+                        plain(NSRange(location: cursor, length: open.range.location - cursor))
+                        cursor = search
+                    }
+                    continue
+                }
+                if tag == "html" || tag == "template" {
+                    finishPanel()
+                    plain(NSRange(location: cursor, length: open.range.location - cursor))
+                    cursor = end ?? source.length
+                    if record == nil {
+                        segments.append(.html(source.substring(with: NSRange(location: open.range.location, length: cursor - open.range.location))))
+                    }
+                    search = cursor
+                    continue
+                }
                 guard let end else {
+                    if inline, !isConcealed(source, open.range, control: true),
+                       source.range(of: "<", range: NSRange(location: search, length: source.length - search)).location == NSNotFound {
+                        // A partial plain label is still readable. Do not
+                        // promote an unclosed control into an executable page.
+                        finishPanel()
+                        plain(NSRange(location: cursor, length: open.range.location - cursor))
+                        cursor = search
+                        continue
+                    }
                     if record != nil {
                         plain(NSRange(location: cursor, length: open.range.location - cursor))
                         return
                     }
-                    if tag == "span" {
+                    if inline || concealed {
                         finishPanel()
                         plain(NSRange(location: cursor, length: open.range.location - cursor))
                         // During streaming, do not mount the rest of an unfinished
@@ -391,7 +568,28 @@ public enum StoryFrontendBlockParser {
                     continue
                 }
                 let gap = NSRange(location: cursor, length: open.range.location-cursor)
-                if tag == "span" {
+                if concealed {
+                    finishPanel()
+                    plain(gap)
+                    cursor = end
+                    search = end
+                    continue
+                }
+                if choices && forActions {
+                    search = end
+                    continue
+                }
+                if choices && record == nil {
+                    // A structured list that survived text extraction belongs
+                    // to the page. Keep the region, its controls and scripts
+                    // together, without printing the wrapper as native prose.
+                    let body = NSRange(location: search, length: bodyEnd - search)
+                    if source.range(of: "<", range: body).location == NSNotFound {
+                        search = end
+                        continue
+                    }
+                }
+                if inline {
                     let content = NSRange(location: search, length: bodyEnd-search)
                     let label = inlineLabel(in: s, source: source, opening: open.range, content: content,
                                             recording: record != nil, textNodesOnly: textNodesOnly)
@@ -425,20 +623,21 @@ public enum StoryFrontendBlockParser {
                 finishPanel()
                 plain(gap)
                 if native {
-                    if forRecap, hiddenDisclosure.firstMatch(in: s, range: open.range) != nil {
-                        cursor = end
-                        search = end
-                        continue
-                    }
                     let body = source.substring(with: NSRange(location: search, length: bodyEnd-search))
-                    if tag == "background" { segments.append(.details(summary: "背景剧情", body: body)) }
-                    else if tag == "summary" { segments.append(.details(summary: "剧情小总结", body: body)) }
+                    // Native notes cannot implement CSS or disclosure handlers.
+                    // Project their visible label without interpreting scripts.
+                    func noteText() -> String {
+                        guard !forRecap, body.contains("<") else { return body }
+                        return removingEmphasis(literalProse(in: body).joined())
+                    }
+                    if tag == "background" { segments.append(.details(summary: "背景剧情", body: noteText())) }
+                    else if tag == "summary" { segments.append(.details(summary: "剧情小总结", body: noteText())) }
                     else if tag == "details", body.range(of: hint, options: .regularExpression) != nil ||
                         (!forRecap && styledDisclosure.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) != nil) {
                         panel = (open.range.location, true)
-                    } else if tag == "comment" { segments.append(.comment(body)) }
+                    } else if tag == "comment" { segments.append(.comment(noteText())) }
                     else if let title = summary.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) {
-                        if !forRecap || hiddenDisclosure.firstMatch(in: body, range: title.range(at: 1)) == nil {
+                        if !forRecap || !isConcealed(body as NSString, title.range(at: 1)) {
                             segments.append(.details(summary: (body as NSString).substring(with: title.range(at: 2)),
                                                      body: (body as NSString).substring(from: NSMaxRange(title.range))))
                         }
@@ -449,20 +648,7 @@ public enum StoryFrontendBlockParser {
             finishPanel()
             plain(NSRange(location: cursor, length: source.length-cursor))
         }
-        let source = text as NSString
-        var cursor = 0
-        for block in opaqueBlocks(in: text) {
-            standalone(source.substring(with: NSRange(location: cursor, length: block.range.location-cursor)), offset: cursor)
-            if record != nil {
-                cursor = NSMaxRange(block.range)
-                continue
-            }
-            let body = source.substring(with: block.body)
-            if block.language == nil || block.language == "html" || body.range(of: hint, options: .regularExpression) != nil { segments.append(.html(body)) }
-            else { prose(source.substring(with: block.range)) }
-            cursor = NSMaxRange(block.range)
-        }
-        standalone(source.substring(from: cursor), offset: cursor)
+        standalone(text)
         return segments
     }
 }

@@ -33,7 +33,12 @@ public struct StoryThinkingSplit: Equatable, Sendable {
 }
 
 public enum StoryThinkingExtractor: Sendable {
-    private static let tokens = try! NSRegularExpression(pattern: #"`{3,}|<!--\s*</think>\s*-->|</?game>|</?(?:thinking|think|thought_process|think_nya~?|report_nya~?)>"#, options: .caseInsensitive)
+    // A literal tag in a variable value or JavaScript string is not a turn
+    // delimiter. Preserve the entire value and its original source offsets.
+    private static let tokens = try! NSRegularExpression(pattern:
+        #"(?is)`{3,}|<!--\s*</think>\s*-->|</?game>|</?(?:thinking|think|thought_process|think_nya~?|report_nya~?)>"#
+        + #"|(<!--.*?-->|<(script|style|code|pre|UpdateVariable|JSONPatch|json_patch)"#
+        + StoryFrontendBlockParser.attributes + #".*?</\2\s*>|"# + StoryFrontendBlockParser.attributedTag + ")")
     private static let openings = ["<thinking>", "<think>", "<thought_process>", "<think_nya>", "<think_nya~>", "<report_nya>", "<report_nya~>"]
 
     public static func extract(from raw: String, allowUnclosed: Bool = false) -> StoryThinkingSplit {
@@ -55,6 +60,7 @@ public enum StoryThinkingExtractor: Sendable {
             if !trimmed.isEmpty { parts.append(trimmed) }
         }
         for token in tokens.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
+            if token.range(at: 1).location != NSNotFound { continue }
             guard let range = Range(token.range, in: raw) else { continue }
             let tag = raw[range]
             if tag.first == "`" {

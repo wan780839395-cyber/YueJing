@@ -51,6 +51,10 @@ class ToolPreparationError(RuntimeError):
     """Environment/tool preparation failed, not a native test failure."""
 
 
+class ToolCommandError(ToolPreparationError):
+    """The command terminated and cleanup completed, without validating its output."""
+
+
 def require(condition, message):
     if not condition:
         raise ToolPreparationError(message)
@@ -68,7 +72,8 @@ def _failure_status(error):
 
 
 class _Evidence:
-    def __init__(self, root, directory, receipt):
+    def __init__(self, root, directory, receipt, deadline=None):
+        self.deadline = deadline
         self.root = Path(root).resolve()
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -78,7 +83,15 @@ class _Evidence:
         self.steps = []
         self.started = time.monotonic()
 
+    def remaining(self, budget):
+        if self.deadline is None:
+            return budget
+        seconds = self.deadline - time.monotonic()
+        require(seconds > 0, "Shared preparation budget exhausted")
+        return min(seconds, budget)
+
     def command(self, name, args, budget=QUERY_SECONDS):
+        budget = self.remaining(budget)
         path = self.directory / (name + ".log")
         step = dict(name=name, args=[str(arg) for arg in args],
                     timeout_seconds=budget, log=str(path), status="running")
@@ -88,7 +101,8 @@ class _Evidence:
             code, timed_out = run_logged(step["args"], path, budget, cwd=self.root)
             step.update(exit_code=code, timed_out=timed_out,
                         status="timed_out" if timed_out else "passed" if code == 0 else "failed")
-            require(code == 0 and not timed_out, f"{name} failed: exit={code}, timed_out={timed_out}; {path}")
+            if code or timed_out:
+                raise ToolCommandError(f"{name} failed: exit={code}, timed_out={timed_out}; {path}")
             require(path.stat().st_size <= 4 * 1024 * 1024, f"Oversized query log: {path}")
             return path.read_text(encoding="utf-8", errors="replace").strip()
         except BaseException as error:
@@ -100,6 +114,7 @@ class _Evidence:
             step["elapsed_seconds"] = time.monotonic() - started
 
     def local(self, name, action, budget=LOCAL_SECONDS):
+        budget = self.remaining(budget)
         path = self.directory / (name + ".json")
         step = dict(name=name, timeout_seconds=budget, log=str(path), status="running")
         self.steps.append(step)
@@ -169,14 +184,14 @@ def validate_toolchain(values, *, allowed_architectures=(ARCHITECTURE,)):
                          path=str(sdk_path), build_version=values["sdk_build_version"]))
 
 
-def inspect_toolchain(root, evidence_dir, *, allowed_architectures=(ARCHITECTURE,)) -> dict:
+def inspect_toolchain(root, evidence_dir, *, allowed_architectures=(ARCHITECTURE,), deadline=None) -> dict:
     """No network/install/generation. Fresh toolchain.json + per-query raw logs.
 
     SDK build is recorded (not guessed); Xcode16.4/16F6, Swift6.1.2,
     SDK18.5 and paths belonging to the selected Xcode are required. Architecture
     defaults to arm64; historical TXT callers explicitly allow arm64/x86_64.
     """
-    evidence = _Evidence(root, evidence_dir, "toolchain.json")
+    evidence = _Evidence(root, evidence_dir, "toolchain.json", deadline)
     try:
         queries = {
             "system": ["uname", "-s"], "architecture": ["uname", "-m"],
@@ -248,11 +263,12 @@ def validate_xcodegen(output):
     return dict(version=XCODEGEN_VERSION)
 
 
-def prepare(root, evidence_dir, *, allowed_architectures=(ARCHITECTURE,)) -> dict:
-    evidence = _Evidence(root, evidence_dir, "preparation.json")
+def prepare(root, evidence_dir, *, allowed_architectures=(ARCHITECTURE,), deadline=None) -> dict:
+    evidence = _Evidence(root, evidence_dir, "preparation.json", deadline)
     try:
         pins = evidence.local("project-dependencies", lambda: validate_project_dependencies(evidence.root / "project.yml"))
-        identity = inspect_toolchain(evidence.root, evidence.directory, allowed_architectures=allowed_architectures)
+        identity = inspect_toolchain(evidence.root, evidence.directory, allowed_architectures=allowed_architectures,
+                                     deadline=deadline)
         tooling = evidence.root / "_tooling"
         tooling.mkdir(exist_ok=True)
         # No reuse by directory existence or mtime, and no globally installed tool.

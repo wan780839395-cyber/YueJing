@@ -210,10 +210,9 @@ public enum StoryImageTagParser {
     static func removingPrompts(from text: String) -> String {
         var cursor = text.startIndex
         var result = ""
-        while let open = text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex) {
-            result.append(contentsOf: text[cursor..<open.lowerBound])
-            guard let tag = readPrompt(in: text, from: open.upperBound) else { return result }
-            cursor = tag.end
+        forEachMarker(in: text) { range, _ in
+            result.append(contentsOf: text[cursor..<range.lowerBound])
+            cursor = range.upperBound
         }
         if cursor == text.startIndex { return text }
         result.append(contentsOf: text[cursor...])
@@ -221,20 +220,41 @@ public enum StoryImageTagParser {
     }
 
     public static func split(_ text: String) -> [StoryImageSegment] {
+        split(text, onPrompt: { _, _ in })
+    }
+
+    /// Keep the exact source location and unwrapped prompt for callers that
+    /// verify a shot. A marker in page data never consumes an ordinal.
+    static func split(_ text: String, onPrompt: (Range<String.Index>, String) -> Void) -> [StoryImageSegment] {
         var segments: [StoryImageSegment] = []
         var prose = text.startIndex
-        var cursor = prose
-        while let open = text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex) {
-            guard let tag = readPrompt(in: text, from: open.upperBound) else { break }
-            cursor = tag.end
-            let prompt = tag.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !prompt.isEmpty else { continue }
-            if prose < open.lowerBound { segments.append(.text(String(text[prose..<open.lowerBound]))) }
+        forEachMarker(in: text) { range, raw in
+            guard let prompt = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty else { return }
+            onPrompt(range, prompt)
+            if prose < range.lowerBound { segments.append(.text(String(text[prose..<range.lowerBound]))) }
             segments.append(.imagePrompt(StoryInlineImageGuidance.visiblePrompt(prompt)))
-            prose = cursor
+            prose = range.upperBound
         }
         if prose < text.endIndex { segments.append(.text(String(text[prose...]))) }
         return segments
+    }
+
+    private static func forEachMarker(in text: String, _ visit: (Range<String.Index>, String?) -> Void) {
+        guard text.range(of: "[img:", options: .caseInsensitive) != nil else { return }
+        var cursor = text.startIndex
+        let hasMarkup = text.contains("<")
+        var markers = StoryFrontendBlockParser.ImageMarkerCursor()
+        while let open = hasMarkup ? markers.next(in: text, from: cursor)
+            : text.range(of: "[img:", options: .caseInsensitive, range: cursor..<text.endIndex) {
+            // Keep incomplete input for display but never read a partial
+            // prompt aloud. Page source is skipped before looking for ']'.
+            guard let tag = readPrompt(in: text, from: open.upperBound) else {
+                visit(open.lowerBound..<text.endIndex, nil)
+                break
+            }
+            cursor = tag.end
+            visit(open.lowerBound..<cursor, tag.prompt)
+        }
     }
 }
 

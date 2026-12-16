@@ -273,6 +273,38 @@ struct InteractionPerformanceTests {
             translation: CGSize(width: -110, height: 0), submitting: false))
     }
 
+    @Test func openingPanelAndNativeFallbackShareOneRenderUntilTheirInputChanges() async throws {
+        let session = UUID()
+        let cache = StoryTurnRenderCache()
+        let widget = "<div class='option-region'></div><script>window.choice=true</script>"
+        let rule = StoryRegexRule(name: "面板", pattern: "<choices>.*?</choices>", replacement: widget,
+                                  enabled: true, stages: [.display], placement: [2], maxDepth: 0)
+        let pipeline = StoryRegexPipeline().addingPresetRules([rule])
+        let text = "<think>思考</think>岸边<choices>1. 先听听</choices>"
+        func input(_ narrative: String, using rules: StoryRegexPipeline, turns: [StoryTurn] = []) -> StoryTurnRenderCache.Input {
+            .opening(sessionID: session, text: narrative, turns: turns, pipeline: rules, fingerprint: rules.cacheFingerprint)
+        }
+        let opening = input(text, using: pipeline)
+        let displayed = cache.render(opening)
+        #expect(displayed.renderedNarration == "岸边" + widget)
+        #expect(displayed.smallBlock.choices.isEmpty)
+        #expect(displayed.panels.count == 1 && displayed.panels[1]?.cleanedHTML == widget)
+        let cached = try #require(cache.cached(input(text, using: pipeline)))
+        #expect(cached.actionSource.choices == ["先听听"] && cached.thinkingSplit.thinking == "思考")
+        #expect(cache.cached(input(text + "改", using: pipeline)) == nil)
+        #expect(cache.cached(input(text, using: StoryRegexPipeline())) == nil)
+        let reply = StoryTurn(id: UUID(), sequence: 1, action: "听", narration: "海浪")
+        let historical = input(text, using: pipeline, turns: [reply])
+        #expect(cache.cached(historical) == nil)
+        await cache.prewarm(historical)
+        let latest = try #require(cache.cached(historical))
+        #expect(latest.smallBlock.choices == ["先听听"] && latest.panels.isEmpty)
+        let onlyChoices = cache.render(input("<choices>1. 去海边</choices>", using: StoryRegexPipeline()))
+        #expect(onlyChoices.segments.isEmpty && onlyChoices.actionSource.choices == ["去海边"])
+        cache.clear()
+        #expect(cache.cached(opening) == nil && cache.cached(historical) == nil)
+    }
+
     @Test func prewarmedCardMatchesVisibleRenderAndInvalidatesOnEditOrClear() async throws {
         let cache = StoryTurnRenderCache(), id = UUID()
         let pipeline = try StoryRegexPipeline([.init(.display, pattern: "云朵", replacement: "白龙")])

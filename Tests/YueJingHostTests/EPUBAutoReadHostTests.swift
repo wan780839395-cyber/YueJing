@@ -350,18 +350,24 @@ struct EPUBAutoReadHostTests {
         try #require(model.presentationToken == nil && controller.renderedChapterPaths.isEmpty, sourceLocation: sourceLocation)
         let opening = ContinuousClock.now
         print("\(label) stage=open webContent=\(start.duration(to: opening))")
+        let operation = "motion-\(layout.rawValue)-\(mode.rawValue)"
+        var stage = "open"
         await model.load()
         do {
-            try await until("withReader.ready", sourceLocation: sourceLocation) {
+            try await until("withReader.ready \(operation)", sourceLocation: sourceLocation) {
                 model.presentationToken != nil && controller.renderedChapterPaths.count == model.spine.count
             }
             print("\(label) stage=ready open=\(opening.duration(to: ContinuousClock.now)) chapters=\(controller.renderedChapterPaths.count)")
+            stage = "motion"
             try await body(model, controller)
         } catch {
+            print("EPUB_HOST_FAILURE operation=\(operation) stage=\(stage) site=\(sourceLocation.line)")
             #if DEBUG
             print("\(label) stage=error phase=\(controller.debugReadinessPhase) navigation=\(controller.debugNavigationOutcome) " +
                   "configure=\(controller.debugConfigureOutcome) locator=\(controller.debugLastLocatorKind) " +
-                  "loads=\(controller.documentLoadCount) chapters=\(controller.renderedChapterPaths.count)/\(model.spine.count)")
+                  "loads=\(controller.documentLoadCount) chapters=\(controller.renderedChapterPaths.count)/\(model.spine.count) " +
+                  "deadline=\(controller.lastReadinessFailure != nil) mounted=\(controller.viewIfLoaded?.window != nil) " +
+                  "active=\(controller.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive)")
             #endif
             if model.reader != nil { _ = await model.close() }
             throw error
