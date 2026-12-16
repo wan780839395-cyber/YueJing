@@ -1539,8 +1539,13 @@ final class ReadingFlowUITests: XCTestCase {
             let thought = buttons["再等潮落"]
             waitHittable(thought); thought.tap()
             waitHittable(reveal)
-            let journal = app.webViews.descendants(matching: .any)
-                .matching(NSPredicate(format: "label == %@", "港口行记")).firstMatch
+            // WebKit may expose a nested summary as one button with its title
+            // announced twice. Neither of the individual span buttons is the disclosure.
+            let title = "港口行记"
+            let journal = buttons.matching(NSPredicate(
+                format: "label == %@ OR label == %@", title, "\(title), \(title)"
+            )).firstMatch
+            XCTAssertFalse(app.webViews.staticTexts["帆影归来"].exists)
             revealForTap(journal, in: prose); journal.tap()
             XCTAssertTrue(app.webViews.staticTexts["帆影归来"].waitForExistence(timeout: 10))
             let lamp = buttons["点灯 0 次"]
