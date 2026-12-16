@@ -110,6 +110,18 @@
     {
       "file": "YueJingUITests/ReadingFlowUITests.swift",
       "name": "testStoryDirectCinemaEvidenceAndCorrectionStayWithTheSelectedShot"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testRepeatedPanelsAndAuxiliarySheetsReturnOnlyToReading"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testTavernComponentNoticesExpandFromSettingsAndReturn"
+    },
+    {
+      "file": "YueJingUITests/ReadingFlowUITests.swift",
+      "name": "testStoryLegacyHandShowsUnclassifiedCardsAndRemembersCommonChoice"
     }
   ],
   "build_timeout_seconds": 900,
@@ -324,65 +336,78 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "318f037d3e853fbec949be2153d2943b76648e61705fb998e7eecf4dc630da08",
+  "expanded_sha256": "3033969b7acdb561154852b9079b503b2a3f9709b73cd1ad7a6f15d28f760af2",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "64f6a8041bde8d7a996584881ad673ff9d8e16c0",
+        "run_id": "49803179216",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "8bc0f2a76727f0a9f71230eaa107ea3490eaf1dff98af6dcfaad9b4dbc354f7b",
+        "evidence_sha256": "78c2d472f73d6ffc5d7e06da832cdc18ab2dde005bcde1b3b2ff8ebac4f9c35c",
+        "groups": {
+          "2": "f53977391aba887c8485b32cc03744dd8ff5e53d1b9828a9cde20774f65e815c",
+          "3": "86dfb260d3bff533c2786853fe82e2cd9bb93d0b508c12ec847f97c723d6de27",
+          "4": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99",
+          "5": "861c238ebe6b36044fec2226558569bdfc271ab57758162c8019c7131eea40b7",
+          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
+          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        12,
-        14,
-        15,
-        16,
-        17
+        1
       ],
       "YueJingUI": [
-        8,
-        19,
+        18,
         20,
-        22,
+        21,
+        23,
         25,
-        26,
+        27,
         30,
         31,
-        32,
+        33,
         34,
-        37,
-        39,
+        36,
+        38,
         40,
         41,
         43,
+        44,
         46,
         47,
         48,
-        49
+        52
       ],
       "YueJingUI-2": [
+        8,
         9,
         10,
         11,
         13,
-        18,
-        21,
-        23,
+        19,
+        22,
         24,
-        27,
+        26,
         28,
         29,
-        33,
+        32,
         35,
-        36,
-        38,
+        37,
+        39,
         42,
-        44,
         45,
-        50
+        49,
+        50,
+        51,
+        53
       ]
     }
   }
