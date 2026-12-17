@@ -4975,6 +4975,7 @@ struct StoryExtensionsAndStateHubSheet: View {
                 StorySharedNetworkReceipt(sessionID: sessionID, appearance: appearance)
                 StoryPluginExecutionLogSection(
                     entries: pluginLogCenter.entries,
+                    plugins: importedPlugins,
                     sessionID: sessionID,
                     appearance: appearance,
                     onClear: {
@@ -5375,6 +5376,7 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         private var projectedSpeaker: StorySession?
         private let metadataPage = StoryTavernMetadataPage()
         private let helperGzipPage = StoryHelperGzipPage()
+        private let scriptSources = StoryTavernBrowserRuntime.ScriptSources()
         private let worldbookApprovals = StoryWorldbookApprovals()
         private let extensionPromptEdits = StoryExtensionPromptEdits()
         private var awaitingInitialPage = true
@@ -5685,8 +5687,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             let rawScript = Self.stripTaskJSTag(from: parent.task.commands)
             let rewrittenScript = Self.rewriteRelativeImports(in: rawScript)
             helperGzipPage.reset()
+            scriptSources.manual = true
             let tasksPayload = Self.serializeTasksForJS(currentVersion, sessionID: parent.sessionID,
-                                                       helperPage: helperGzipPage)
+                                                       helperPage: helperGzipPage, sources: scriptSources)
             // The manual page calls the task's reviewed binding. Projecting
             // the speaker's profile here would advertise a different model.
             let activeModel = try? StoryTavernBrowserRuntime.approvedProfile(for: parent.task, automatic: false)
@@ -6328,14 +6331,14 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                     if (source.trim()) {
                       const id = \(Self.jsonLiteral(parent.task.id));
                       const item = window.__yjRuntime.selectedItem(id);
-                      await window.__yjRuntime.execute({...item,manual:true},source);
+                      await window.__yjRuntime.executeTask({...item,manual:true},source);
                     }
                   } catch (err) {
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xbTaskBridge) {
                       window.webkit.messageHandlers.xbTaskBridge.postMessage({
-                        type: 'toast',
-                        level: 'error',
-                        message: '脚本执行异常，请检查入口与依赖。'
+                        type:'toast',level:'error',kind:'task',scope:'manual',
+                        cause:window.__yjRuntime.failureReason(err),
+                        message:'脚本执行异常，请检查入口与依赖。'
                       });
                     }
                   }
@@ -6393,7 +6396,9 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             case "clearPrompts":
                 StoryHostPromptInjectionStore.clear(sessionID: parent.sessionID, scope: nil)
             case "eventReceipt":
-                StoryTavernBrowserRuntime.recordEvent(dict, sessionID: parent.sessionID)
+                let failed = (dict["failed"] as? Int ?? 0) > 0
+                StoryTavernBrowserRuntime.recordEvent(dict, sessionID: parent.sessionID,
+                    issue: failed ? scriptSources.issue(.event, fields: dict) : nil)
             case "bindCharacterWorldbook":
                 guard let callID = dict["callId"] as? String, !callID.isEmpty else { return }
                 startOperation { coordinator in
@@ -6495,8 +6500,22 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 if let call = dict["callId"] as? String, let id = serviceOperations[call] {
                     operations[id]?.cancel()
                 }
-            case "runtimeIssue":
-                parent.onNotice(StoryTavernBrowserRuntime.issue(dict["kind"] as? String, reason: dict["reason"] as? String))
+            case "runtimeIssue", "toast":
+                let kind = dict["kind"] as? String
+                if type == "toast", !(kind == "task" && dict["scope"] as? String == "manual") {
+                    if let msg = dict["message"] as? String, !msg.isEmpty { parent.onNotice(msg) }
+                    return
+                }
+                let summary = StoryTavernBrowserRuntime.issue(kind, reason: dict["reason"] as? String)
+                if let kind, let operation = StoryRequestDiagnostic.ScriptIssue.Operation(rawValue: kind) {
+                    let issue = scriptSources.issue(operation, fields: dict)
+                    StoryPluginExecutionLogCenter.shared.record(.init(sessionID: parent.sessionID,
+                        pluginID: "manual-host", pluginName: issue.origin, phase: .scriptButton, engine: .wkWebViewHost,
+                        status: .failed, detailSummary: summary, scriptIssue: issue))
+                    parent.onNotice(issue.summary + "。" + summary)
+                } else {
+                    parent.onNotice(summary)
+                }
             case "scriptVariables":
                 do {
                     try StoryTavernBrowserRuntime.saveScriptData(dict, sessionID: parent.sessionID, preset: currentVersion)
@@ -6504,10 +6523,6 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
             case "composeInput":
                 if let text = dict["value"] as? String {
                     StoryHostLiveBridgeState.shared.compose(text, for: parent.sessionID)
-                }
-            case "toast":
-                if let msg = dict["message"] as? String, !msg.isEmpty {
-                    parent.onNotice(msg)
                 }
             case "setProps":
                 let targetName = (dict["name"] as? String) ?? parent.task.id
@@ -7124,8 +7139,10 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
         static func serializeTasksForJS(_ preset: StoryPresetVersion, sessionID: UUID,
                                         allowTaskBodies: Bool = true,
                                         scriptState: [String: [String: Any]]? = nil,
-                                        helperPage: StoryHelperGzipPage? = nil) -> String {
+                                        helperPage: StoryHelperGzipPage? = nil,
+                                        sources: StoryTavernBrowserRuntime.ScriptSources? = nil) -> String {
             let tasks = StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID)
+            sources?.tasks = allowTaskBodies ? tasks.map { ($0.task.id, $0.scope) } : []
             let stored = scriptState ?? StoryTavernScriptState.load(sessionID)
             let objects: [[String: Any]] = tasks.map { entry in
                 let t = entry.task
@@ -7972,8 +7989,14 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 ]
             ]
             let budget = limits ?? (try? StoryTavernTokenLimits(preset: preset))
-            // Expose only recognized numeric sampler fields. The preset's
-            // original provider, URL, headers and arbitrary body stay private.
+            // Only project the preset's public controls. In particular a
+            // task may be bound to a different model from the current chat.
+            // The selected profile's override is applied on its own wire.
+            if let effort = preset.chatFormat?.reasoningEffort,
+               preset.chatFormat?.customExcludeBodyKeys?.contains("reasoning_effort") != true,
+               ["min", "low", "medium", "high", "max"].contains(effort.lowercased()) {
+                payload["reasoning_effort"] = effort
+            }
             let samplers: [(String, String?, Double?)] = [
                 ("temperature", "temp_openai", runtime?.defaultTemperature),
                 ("top_p", "top_p_openai", runtime?.defaultTopP), ("top_k", "top_k_openai", nil),

@@ -1373,6 +1373,9 @@ extension LibraryService {
             completed.hookWrite = final
             if let pending = final.pendingUser, !pending.isHearingProjection {
                 completed.replyEnvelope?.userVariables = pending.envelope?.userVariables
+                if !final.rewinding, draft.continuation == nil {
+                    completed.replyEnvelope?.originalUser = pending.envelope?.originalUser
+                }
             }
             // The browser ran after prompt macros. Preserve only the keys it
             // actually changed, including removals. Reply tags run last.

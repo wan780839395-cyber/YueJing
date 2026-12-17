@@ -2061,6 +2061,85 @@ struct StoryTimelineTests {
         #expect(try await f.store.storyTavernMetadata(sessionID: key) == after)
     }
 
+    // A pre-send processor annotates the current player message. Only the
+    // accepted generation may publish it and the matching branch ledger.
+    @MainActor
+    @Test func pendingPlayerExtraAndMetadataCommitTogetherAfterAnExplicitRetry() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let room = try await create(f)
+        let key = room.id
+        let clean = try await f.store.storyTavernMetadata(sessionID: key)
+        let empty = Data("{}".utf8)
+        let first = Data(#"{"memo":{"page":1}}"#.utf8)
+        let updated = Data(#"{"memo":{"page":2}}"#.utf8)
+        let ledger = Data(#"{"ledger":"accepted"}"#.utf8)
+        for interrupted in [true, false] {
+            let id = UUID()
+            let work = try await f.store.storyTavernHookWorkspace(for: room, requestID: id, turns: [],
+                rewindingLast: nil, action: "等候")
+            var options = StoryTavernConfiguration()
+            options.hookWorkspace = work
+            options.webHookRequestID = id
+            let draft = try await f.service.prepareStoryGeneration(session: room, expectedCount: 0,
+                action: "等候", configuration: configuration(), tavern: options)
+            #expect(try await f.store.storyTurns(sessionID: key).isEmpty)
+            do {
+                _ = try await f.service.runConfirmedStoryGeneration(draft) { _, _ in
+                    try await work.savePendingExtra(first, replacing: empty, turnID: id)
+                    try await work.savePendingExtra(updated, replacing: first, turnID: id)
+                    _ = try await work.saveMetadata(ledger, replacing: clean)
+                    if interrupted { throw CancellationError() }
+                    return "雨停了。"
+                }
+                #expect(!interrupted)
+            } catch is CancellationError {
+                #expect(interrupted)
+                work.cancel()
+                #expect(try await f.store.storyTurns(sessionID: key).isEmpty)
+                #expect(try await f.store.storyTavernMetadata(sessionID: key) == clean)
+            }
+            #expect(throws: StoryTurnError.self) { try work.savePendingExtra(empty, replacing: updated, turnID: id) }
+        }
+        let reopened = try LibraryStore(root: f.managed)
+        let saved = try await reopened.storyTurns(sessionID: key)
+        try #require(saved.count == 1)
+        #expect(saved[0].userText == "等候" && saved[0].narration == "雨停了。")
+        #expect(try await reopened.storyTavernMetadata(sessionID: key).json == ledger)
+        let projection = StoryTavernChatProjection.json(turns: saved, name1: "访客", name2: "守门人")
+        let rows = try #require(try JSONSerialization.jsonObject(with: Data(projection.utf8)) as? [[String: Any]])
+        let extra = try #require(rows.first?["extra"] as? [String: Any])
+        #expect(try StoryChatJSONL.bytes(extra) == updated)
+        #expect((rows.last?["extra"] as? [String: Any])?["memo"] == nil)
+        let roll = try await reopened.storyTavernHookWorkspace(for: room, requestID: UUID(), turns: [],
+            rewindingLast: saved[0].id, action: "等候")
+        #expect(throws: StoryTurnError.self) { try roll.savePendingExtra(empty, replacing: updated, turnID: roll.requestID) }
+        #expect(try await reopened.storyTurns(sessionID: key) == saved)
+    }
+
+    @MainActor
+    @Test func pendingExtraCannotCrossRequestsOrReplaceHiddenFields() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let room = try await create(f)
+        let id = UUID()
+        let work = try await f.store.storyTavernHookWorkspace(for: room, requestID: id, turns: [],
+            rewindingLast: nil, action: "等候")
+        let empty = Data("{}".utf8)
+        let next = Data(#"{"flag":true}"#.utf8)
+        let original = work.writeCheckpoint
+        #expect(throws: StoryTurnError.self) { try work.savePendingExtra(next, replacing: empty, turnID: UUID()) }
+        for rejected in [#"{"memo":{"apiKey":"private"}}"#, #"{"model":"other"}"#, #"{"type":"ooc"}"#] {
+            #expect(throws: StoryTurnError.self) { try work.savePendingExtra(Data(rejected.utf8), replacing: empty, turnID: id) }
+        }
+        #expect(original == work.writeCheckpoint)
+        try work.savePendingExtra(next, replacing: empty, turnID: id)
+        #expect(original != work.writeCheckpoint)
+        #expect(throws: StoryTurnError.self) { try work.savePendingExtra(empty, replacing: empty, turnID: id) }
+        work.cancel()
+        #expect(try await f.store.storyTurns(sessionID: room.id).isEmpty)
+    }
+
     @MainActor
     @Test func pendingPlayerAndAcceptedLoreReachOneRequestBeforeAnyTranscriptWrite() async throws {
         let f = try EPUBLibraryFixture()

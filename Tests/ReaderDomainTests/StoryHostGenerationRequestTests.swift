@@ -398,6 +398,33 @@ struct StoryHostGenerationRequestTests {
         }
     }
 
+    // A plugin may supply a literal prompt or separate chat rows. Both must
+    // honor the reviewed profile, without mutating the prompt or model name.
+    @Test func independentScriptEffortUsesTheSelectedProfileOnBothRequestPaths() throws {
+        for kind in [StoryModelProtocol.chat, .text] {
+            var selected = try config(kind)
+            selected.runtime.protocolSettings.template = .chatML
+            let binding = try #require(StoryHostGenerationRequest.modelBinding(for: selected))
+            let literal = "手写模板\n{{user}}  "
+            let request = try StoryHostGenerationRequest(["prompt": literal, "modelBinding": binding,
+                "textCompletion": kind == .text, "parameters": ["reasoning_effort": "high"]])
+            for effort: StoryReasoningEffort? in [nil, .low, .providerDefault] {
+                selected.runtime.protocolSettings.reasoningEffort = effort
+                let bytes = try request.body(for: selected, allowCustomEndpoint: false)
+                let payload = try #require(try JSONSerialization.jsonObject(with: bytes) as? Object)
+                let expected = effort == .providerDefault ? nil : effort?.rawValue ?? "high"
+                #expect(payload["reasoning_effort"] as? String == expected)
+                #expect(payload["model"] as? String == selected.model)
+                if kind == .text {
+                    #expect(payload["prompt"] as? String == literal)
+                    #expect(payload["stop"] as? [String] == selected.runtime.protocolSettings.stops)
+                } else {
+                    #expect((payload["messages"] as? [Object])?.last?["content"] as? String == literal)
+                }
+            }
+        }
+    }
+
     @Test func textCompletionUsesExactPromptOnlyOnBoundTextProtocol() throws {
         var selected = try config(.text, stream: false)
         selected.runtime.protocolSettings.template = .chatML

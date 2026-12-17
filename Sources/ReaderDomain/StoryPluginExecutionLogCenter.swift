@@ -59,6 +59,23 @@ public struct StoryPluginExecutionEntry: Codable, Equatable, Identifiable, Senda
     public let sessionID: UUID?
     public let pluginID: String
     public let pluginName: String
+
+    /// An extension ID can be author-supplied text. New browser error
+    /// receipts can be linked back to the installed plugin without saving it.
+    public static func browserKey(for id: String) -> String {
+        "browser:" + StoryPluginBundleStorage.pluginDigest(for: id)
+    }
+
+    public static let uncommittedPreferences = "正文已保存。脚本执行异常，本轮网页设置未保存，请重新打开插件核对。"
+
+    /// Never display free-form detail from old browser logs as a diagnostic.
+    public var browserNotice: String? {
+        if let scriptIssue { return scriptIssue.summary }
+        if pluginID == "browser-preferences", phase == .postReply, engine == .wkWebViewHost,
+           status == .failed, detailSummary == Self.uncommittedPreferences { return Self.uncommittedPreferences }
+        return nil
+    }
+
     public let phase: Phase
     public let engine: Engine
     public let status: Status
@@ -70,6 +87,7 @@ public struct StoryPluginExecutionEntry: Codable, Equatable, Identifiable, Senda
     public let messageEditsCount: Int
     public let detailSummary: String
     public let networkReceipt: StoryPluginNetworkReceipt?
+    public let scriptIssue: StoryRequestDiagnostic.ScriptIssue?
 
     public init(
         id: UUID = UUID(),
@@ -87,9 +105,11 @@ public struct StoryPluginExecutionEntry: Codable, Equatable, Identifiable, Senda
         toolCallsCount: Int = 0,
         messageEditsCount: Int = 0,
         detailSummary: String = "",
-        networkReceipt: StoryPluginNetworkReceipt? = nil
+        networkReceipt: StoryPluginNetworkReceipt? = nil,
+        scriptIssue: StoryRequestDiagnostic.ScriptIssue? = nil
     ) {
         self.networkReceipt = networkReceipt
+        self.scriptIssue = scriptIssue
         self.id = id
         self.timestamp = timestamp
         self.sessionID = sessionID
@@ -163,11 +183,12 @@ public final class StoryPluginExecutionLogCenter: ObservableObject {
     }
 
     public func latestEntry(forPluginID pluginID: String, sessionID: UUID? = nil) -> StoryPluginExecutionEntry? {
+        let key = StoryPluginExecutionEntry.browserKey(for: pluginID)
         if let sessionID,
-           let match = entries.first(where: { $0.pluginID == pluginID && $0.sessionID == sessionID }) {
+           let match = entries.first(where: { ($0.pluginID == pluginID || $0.pluginID == key) && $0.sessionID == sessionID }) {
             return match
         }
-        return entries.first(where: { $0.pluginID == pluginID })
+        return entries.first(where: { $0.pluginID == pluginID || $0.pluginID == key })
     }
 
     public func clear(sessionID: UUID? = nil) {

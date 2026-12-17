@@ -556,7 +556,7 @@ public struct StoryModelTransport: Sendable {
                     }
                     group.addTask {
                         StoryRequestTrace.current?.step(.network, kind: configuration.runtime.protocolSettings.kind)
-                        StoryRequestTrace.current?.dispatched()
+                        StoryRequestTrace.current?.dispatched(reasoningEffort: configuration.runtime.protocolSettings.reasoningEffort)
                         let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
                         if let http = response as? HTTPURLResponse { StoryRequestTrace.current?.received(http.statusCode) }
                         let task = bytes.task
@@ -661,7 +661,7 @@ public struct StoryModelTransport: Sendable {
                     }
                     group.addTask {
                         StoryRequestTrace.current?.step(.network, kind: configuration.runtime.protocolSettings.kind)
-                        StoryRequestTrace.current?.dispatched()
+                        StoryRequestTrace.current?.dispatched(reasoningEffort: configuration.runtime.protocolSettings.reasoningEffort)
                         let (bytes, response) = try await StoryModelSessionPolicy.bytes(for: request)
                         if let http = response as? HTTPURLResponse { StoryRequestTrace.current?.received(http.statusCode) }
                         let task = bytes.task

@@ -185,6 +185,18 @@ public final class StoryTavernHookWorkspace {
     public var pendingUser: StoryTurn? { write.pendingUser }
     public var sendsUserEvent: Bool { !rewinding && pendingUser != nil }
 
+    /// Compare one completed hook phase with its own starting point. These are
+    /// value snapshots, so a read-only phase doesn't copy the history or JSON.
+    public struct WriteCheckpoint: Equatable {
+        fileprivate let view: StoryTavernHookView
+        fileprivate let globals: [String: String]
+        fileprivate let player: StoryTurn?
+    }
+
+    public var writeCheckpoint: WriteCheckpoint {
+        .init(view: write.value, globals: write.globals, player: pendingUser)
+    }
+
     public func setPendingText(_ text: String) throws {
         guard !isSealed, !playerTextFrozen, let prior = pendingUser, !prior.isHearingProjection else { throw StoryTurnError.staleCount }
         guard text.contains(where: { !$0.isWhitespace }) else { throw StoryTurnError.invalidAction }
@@ -199,6 +211,23 @@ public final class StoryTavernHookWorkspace {
         let result = try turn.replacingMessageVariables(isUser: true, bytes: json)
         write.pendingUser = result
         return result
+    }
+
+    /// Only a new projected player line participates in this implicit save.
+    /// An existing player's extra belongs to all its swipes and still requires
+    /// the explicit transcript editor. Never modify the input row on disk here.
+    public func savePendingExtra(_ json: Data, replacing previous: Data, turnID: UUID) throws {
+        guard !isSealed, sendsUserEvent, let turn = pendingUser, turn.id == turnID,
+              !turn.isHearingProjection, turn.messageKind == .user else { throw StoryTurnError.staleCount }
+        let fields = try StoryChatJSONL.object(turn.envelope?.originalUser)
+        let visible = StoryTavernHostData.sanitized(fields["extra"] as? [String: Any] ?? [:])
+        guard try StoryChatJSONL.bytes(visible) == StoryChatJSONL.bytes(StoryChatJSONL.object(previous)) else {
+            throw StoryTurnError.staleCount
+        }
+        let edits = try StoryPluginReplyFields(turn: turn, user: true, submitting: StoryChatJSONL.object(json))
+        let envelope = try edits.applying(to: turn)
+        write.pendingUser = StoryTurn(id: turn.id, sequence: turn.sequence, action: turn.action,
+                                      narration: turn.narration, envelope: envelope)
     }
 
     public func setWorldInfoHandler(_ handler: @escaping @MainActor @Sendable (String) async throws -> Void) {

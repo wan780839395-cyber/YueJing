@@ -224,7 +224,9 @@ public struct StoryHostGenerationRequest: Sendable {
             let settings = configuration.runtime.protocolSettings
             guard settings.kind == .text, settings.issue == nil else { throw Failure.target }
             var literal = configuration
-            literal.runtime.protocolSettings = .init(kind: .text, template: .custom, stopSequences: settings.stops)
+            literal.runtime.protocolSettings.template = .custom
+            literal.runtime.protocolSettings.stopSequences = settings.stops
+            literal.runtime.protocolSettings.includeTemplateStops = false
             literal.runtime.protocolSettings.lineFormat = "{{content}}"
             literal.runtime.protocolSettings.responsePrefix = ""
             return try StoryModelWire.encode(configuration: literal, body: input)

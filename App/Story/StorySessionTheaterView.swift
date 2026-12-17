@@ -5120,7 +5120,9 @@ struct StorySessionTheaterView: View {
         }
         failedIntents[failure.id] = intent
         StoryAuxiliaryModelNoticeCenter.shared.report(failure)
-        setSubmitBanner("本次生成未保存。\(failure.message)", retryTitle: "重新预览") { retryFailureFromQueue(failure) }
+        let kept = !intent.action.isEmpty && trimmedAction == intent.action
+        let outcome = kept ? "本次生成未保存，草稿已保留。" : "本次生成未保存。"
+        setSubmitBanner(outcome + failure.message, retryTitle: "重新预览") { retryFailureFromQueue(failure) }
     }
 
     private static func resolveChatModel(_ profileID: UUID?) -> StoryModelConfiguration? {
@@ -5471,7 +5473,7 @@ struct StorySessionTheaterView: View {
                       session.id == currentSession.id else { return }
                 let details = intent.trace.evidence()
                 if details.code != .finished {
-                    previewFailure(intent, message: details.code.message + details.advice, error: StoryGenerationError.browserUnavailable)
+                    previewFailure(intent, message: details.failureMessage, error: StoryGenerationError.browserUnavailable)
                 }
             } catch let turnError as StoryTurnError where turnError == .staleCount {
                 guard !Task.isCancelled,
@@ -5494,7 +5496,7 @@ struct StorySessionTheaterView: View {
                         previewFailure(intent, message: "已同步最新回合（共 \(refreshed.count) 幕），请核对后重新预览。", error: turnError)
                     } else {
                         let details = intent.trace.evidence(for: turnError)
-                        previewFailure(intent, message: details.code.message + details.advice, error: turnError)
+                        previewFailure(intent, message: details.failureMessage, error: turnError)
                     }
                 } else {
                     previewFailure(intent, message: "未能同步最新回合，请稍后刷新回合后再试。", error: turnError)
@@ -5543,7 +5545,8 @@ struct StorySessionTheaterView: View {
             setSubmitBanner(message)
             return
         }
-        setSubmitBanner(message, retryTitle: "重新预览") {
+        let kept = !intent.action.isEmpty && trimmedAction == intent.action
+        setSubmitBanner(kept ? "草稿已保留。" + message : message, retryTitle: "重新预览") {
             guard session.id == intent.sessionID else { return }
             triggerPrepareRemoteGeneration(forcePreview: true, generationType: intent.type,
                 replacingTurnID: intent.replacingTurnID, speakerOnly: intent.speakerOnly,

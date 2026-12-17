@@ -289,6 +289,96 @@ struct StoryModelProtocolTests {
         #expect(excluded["temperature"] == nil && excluded["top_p"] == nil)
     }
 
+    // A local choice must survive an editor round trip and the *last* hook,
+    // including providers whose configured stop list is already in the draft.
+    @Test func selectedEffortSurvivesProfileReopenAndFinalRequestEdits() throws {
+        let raw = #"""
+        {"reasoning_effort":"high","top_p":0.91,
+         "prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Moon")
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "", roleKind: .original,
+            roleName: "旅人", premise: "", opening: "", presetID: preset.summary.id, createdAt: Date(),
+            profile: StoryCast(playerName: "旅人", characterName: "船夫").applying(to: .init()))
+        let old = try JSONDecoder().decode(StoryModelRuntimeSettings.self, from: Data("{}".utf8))
+        #expect(old.protocolSettings.reasoningEffort == nil)
+        var setting = old.protocolSettings
+        for kind in [StoryModelProtocol.chat, .text] {
+            setting.kind = kind
+            #expect(setting.reasoningEffort == nil)
+            for effort: StoryReasoningEffort? in [nil, .providerDefault, .low, .medium, .high] {
+                setting.reasoningEffort = effort
+                setting.stopSequences = effort == .medium ? ["END"] : []
+                let stored = try record(setting)
+                let credential = try JSONDecoder().decode(Vault.Record.self, from: JSONEncoder().encode(stored))
+                let selected = try credential.validated()
+                #expect(selected.runtime.protocolSettings == setting)
+                var options = StoryTavernConfiguration()
+                options.webHookRequestID = UUID()
+                let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset,
+                    action: "等候", configuration: selected, tavern: options)
+                let expected = effort == .providerDefault ? nil : effort?.rawValue ?? "high"
+                #expect(draft.parameters["reasoning_effort"] == expected)
+                let preview = try object(draft.body)
+                #expect(preview["reasoning_effort"] as? String == expected)
+                var changed = try object(draft.virtualChatBody ?? draft.body)
+                if effort == .providerDefault { changed["reasoning_effort"] = "medium" }
+                else { changed.removeValue(forKey: "reasoning_effort") }
+                let edited = try JSONSerialization.data(withJSONObject: changed)
+                let adapter = try StoryTavernWireAdapter(configuration: selected, chat: edited)
+                let http = try StoryModelTransport.exchangeRequest(configuration: selected, body: adapter.body, record: credential)
+                #expect(http.httpBody == adapter.body)
+                let posted = try object(try #require(http.httpBody))
+                #expect(posted["reasoning_effort"] as? String == (effort == nil ? nil : expected))
+                #expect(posted["model"] as? String == model)
+                #expect(posted["top_p"] as? Double == 0.91)
+                #expect(posted["stop"] as? [String] == preview["stop"] as? [String])
+            }
+        }
+        setting.kind = .gemini
+        #expect(setting.reasoningEffort == nil)
+        let native = try record(setting).validated()
+        let packet = try object(StoryModelWire.encode(configuration: native, body: body()))
+        #expect(packet["reasoning_effort"] == nil && (packet["generationConfig"] as? Object)?["reasoning_effort"] == nil)
+        setting.kind = .chat
+        #expect(setting.reasoningEffort == .high)
+    }
+
+    // A preset's exclusion list still owns the inherited path. An explicit
+    // profile override must also survive a tool follow-up and an edited body.
+    @Test func effortChoiceOverridesPresetExclusionsWithoutRewritingUnrelatedFields() throws {
+        let raw = #"""
+        {"reasoning_effort":"high","custom_exclude_body":"reasoning_effort",
+         "prompts":[{"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
+        """#
+        let preset = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "Dawn")
+        var selection = StoryModelProtocolSettings(stopSequences: ["END"])
+        let previous = try StoryRequestParameters(runtime: .init(protocolSettings: selection), preset: preset)
+        #expect(previous.preview(for: .chat)["reasoning_effort"] == nil)
+        selection.reasoningEffort = .low
+        let credential = try record(selection)
+        let selected = try credential.validated()
+        let parameters = try StoryRequestParameters(runtime: selected.runtime, preset: preset)
+        var payload = try object(body(["stop":["END"], "reasoning_effort":"high", "extra":["keep":true]]))
+        parameters.apply(to: &payload)
+        #expect(payload["reasoning_effort"] as? String == "low")
+        var messages = try #require(payload["messages"] as? [Object])
+        messages.append(["role":"assistant", "tool_calls":[["id":"t", "type":"function",
+            "function":["name":"clock", "arguments":"{}"]]]])
+        messages.append(["role":"tool", "tool_call_id":"t", "content":"noon"])
+        payload["messages"] = messages
+        payload["reasoning_effort"] = "high"
+        let packet = try JSONSerialization.data(withJSONObject: payload)
+        let http = try StoryModelTransport.exchangeRequest(configuration: selected, body: packet, record: credential)
+        let sent = try object(try #require(http.httpBody))
+        #expect(sent["reasoning_effort"] as? String == "low")
+        #expect((sent["extra"] as? Object)?["keep"] as? Bool == true)
+        #expect((sent["messages"] as? [Object])?.last?["tool_call_id"] as? String == "t")
+        #expect(sent["stop"] as? [String] == ["END"])
+    }
+
     // Enabling a read-only processor must not turn a valid story preview into
     // a rejected request. An explicit, incompatible edit must still be reported.
     @Test func unchangedBrowserDraftUsesTheSameProviderControlsAndBudgetAsPreview() throws {

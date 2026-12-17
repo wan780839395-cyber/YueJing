@@ -37,6 +37,29 @@ public enum StoryTextTemplate: String, Codable, CaseIterable, Sendable {
 }
 
 /// These are user-edited model settings. Imported presets cannot supply a protocol or destination.
+/// A nil selection keeps the author's preset and its request hooks in control.
+/// Provider default explicitly omits the key, even if a hook added it.
+public enum StoryReasoningEffort: String, Codable, CaseIterable, Sendable {
+    case providerDefault, low, medium, high
+
+    public var title: String {
+        switch self {
+        case .providerDefault: "渠道默认"
+        case .low: "低"
+        case .medium: "中"
+        case .high: "高"
+        }
+    }
+
+    @discardableResult
+    func apply(to body: inout [String: Any]) -> Bool {
+        if self == .providerDefault { return body.removeValue(forKey: "reasoning_effort") != nil }
+        guard body["reasoning_effort"] as? String != rawValue else { return false }
+        body["reasoning_effort"] = rawValue
+        return true
+    }
+}
+
 public struct StoryModelProtocolSettings: Codable, Equatable, Sendable {
     public var kind: StoryModelProtocol = .chat
     public var template: StoryTextTemplate = .roleLines
@@ -44,6 +67,25 @@ public struct StoryModelProtocolSettings: Codable, Equatable, Sendable {
     public var responsePrefix = "assistant: "
     public var includeTemplateStops = true
     public var stopSequences: [String] = []
+    private var chatEffort: StoryReasoningEffort?
+    private var textEffort: StoryReasoningEffort?
+
+    public var reasoningEffort: StoryReasoningEffort? {
+        get {
+            switch kind {
+            case .chat: chatEffort
+            case .text: textEffort
+            case .gemini: nil
+            }
+        }
+        set {
+            switch kind {
+            case .chat: chatEffort = newValue
+            case .text: textEffort = newValue
+            case .gemini: break
+            }
+        }
+    }
 
     public init(kind: StoryModelProtocol = .chat, template: StoryTextTemplate = .roleLines,
                 stopSequences: [String] = []) {
@@ -54,6 +96,7 @@ public struct StoryModelProtocolSettings: Codable, Equatable, Sendable {
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.kind == rhs.kind && lhs.template == rhs.template
+            && lhs.chatEffort == rhs.chatEffort && lhs.textEffort == rhs.textEffort
             && lhs.lineFormat.utf8.elementsEqual(rhs.lineFormat.utf8)
             && lhs.responsePrefix.utf8.elementsEqual(rhs.responsePrefix.utf8)
             && lhs.includeTemplateStops == rhs.includeTemplateStops
@@ -103,10 +146,15 @@ enum StoryModelWire {
     /// is returned byte-for-byte, including the original ordering and escaping.
     static func encode(configuration: StoryModelConfiguration, body: Data) throws -> Data {
         let settings = configuration.runtime.protocolSettings
-        if settings.kind == .chat && !settings.stops.contains(where: { !$0.isEmpty }) { return body }
+        let addsStops = settings.stops.contains { !$0.isEmpty }
+        if settings.kind == .chat && !addsStops && settings.reasoningEffort == nil { return body }
         guard var payload = try? JSONSerialization.jsonObject(with: body) as? Object else {
             throw StoryModelWireError.messages
         }
+        // This is also the last conversion after an extension edits a request,
+        // including a tool continuation. Keep unchanged frozen bytes intact.
+        let changedEffort = settings.reasoningEffort?.apply(to: &payload) == true
+        if settings.kind == .chat && !addsStops { return changedEffort ? try packed(payload) : body }
         if settings.kind != .chat {
             guard payload["functions"] == nil, payload["function_call"] == nil,
                   settings.kind == .gemini || (payload["tools"] == nil && payload["tool_choice"] == nil) else {
@@ -114,7 +162,7 @@ enum StoryModelWire {
             }
             if payload["messages"] == nil {
                 if settings.kind == .text, payload["prompt"] is String,
-                   payload["model"] as? String == configuration.model { return body }
+                   payload["model"] as? String == configuration.model { return changedEffort ? try packed(payload) : body }
                 if settings.kind == .gemini, payload["contents"] is [Object] {
                     guard payload["tool_choice"] == nil else { throw StoryModelWireError.unsupportedTools }
                     if payload["tools"] != nil { _ = try StoryGeminiTools.requiresCall(body) }
@@ -124,7 +172,7 @@ enum StoryModelWire {
             }
         }
         let stops = try sequences(payload["stop"], adding: settings.stops)
-        if settings.kind == .chat, let existing = payload["stop"] as? [String],
+        if settings.kind == .chat, !changedEffort, let existing = payload["stop"] as? [String],
            existing.elementsEqual(stops, by: { $0.utf8.elementsEqual($1.utf8) }) { return body }
         if !stops.isEmpty { payload["stop"] = stops }
         else if settings.kind != .chat { payload.removeValue(forKey: "stop") }

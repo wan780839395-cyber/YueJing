@@ -1900,6 +1900,7 @@ struct StoryPluginListView: View {
                 if !pluginLogCenter.entries.isEmpty {
                     StoryPluginExecutionLogSection(
                         entries: pluginLogCenter.entries,
+                        plugins: importedPlugins,
                         sessionID: sessionID,
                         appearance: appearance,
                         onClear: {
@@ -4950,8 +4951,10 @@ struct StoryPluginRunDetail: View {
     @ObservedObject var logs = StoryPluginExecutionLogCenter.shared
 
     var body: some View {
+        let key = StoryPluginExecutionEntry.browserKey(for: plugin.id)
         let recent = logs.entries.filter { entry in
-            entry.pluginID == plugin.id && entry.phase != .importCheck && (sessionID == nil || entry.sessionID == sessionID)
+            (entry.pluginID == plugin.id || entry.pluginID == key) && entry.phase != .importCheck &&
+                (sessionID == nil || entry.sessionID == sessionID)
         }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -4980,8 +4983,11 @@ struct StoryPluginRunDetail: View {
                 DisclosureGroup("高级详情") {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("工具 \(plugin.tools.count) · 规则 \(plugin.rules.count)")
-                        if let latest = recent.first { Text("执行引擎 · \(latest.engine.title)") }
-                        Text("仅显示阶段、状态与耗时，不展示脚本异常原文。")
+                        if let latest = recent.first {
+                            Text("执行引擎 · \(latest.engine.title)")
+                            if let issue = latest.scriptIssue { Text(issue.summary) }
+                        }
+                        Text("故障信息只保留来源、阶段和错误类别。")
                     }
                     .font(.caption).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
                 }
@@ -4997,6 +5003,7 @@ struct StoryPluginRunDetail: View {
 /// Only fixed labels, timing and counts; never interpolate JS exceptions, payloads or endpoints.
 private extension StoryPluginExecutionEntry {
     var receiptSummary: String {
+        if let browserNotice { return browserNotice }
         guard let receipt = networkReceipt else {
             if pluginID == "virtual-fetch-bridge" { return "网络链路 · 旧记录，统计 —" }
             let counts = [("注入", promptInjectionsCount), ("变量", variableUpdatesCount), ("工具", toolCallsCount),
@@ -5094,6 +5101,7 @@ struct StoryPluginLatestRunReceiptLine: View {
 @MainActor
 struct StoryPluginExecutionLogSection: View {
     let entries: [StoryPluginExecutionEntry]
+    let plugins: [StoryDeclarativePluginSpec]
     let sessionID: UUID?
     let appearance: LibraryAppearance
     let onClear: () -> Void
@@ -5173,6 +5181,9 @@ struct StoryPluginExecutionLogSection: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
                 } else {
+                    let titles = plugins.reduce(into: [String: String]()) { names, plugin in
+                        names[StoryPluginExecutionEntry.browserKey(for: plugin.id)] = plugin.name
+                    }
                     VStack(spacing: 0) {
                         ForEach(Array(filteredEntries.enumerated()), id: \.element.id) { idx, entry in
                             if idx > 0 {
@@ -5181,7 +5192,7 @@ struct StoryPluginExecutionLogSection: View {
                                     .frame(height: 0.5)
                                     .padding(.leading, 14)
                             }
-                            logRow(entry)
+                            logRow(entry, installedTitle: titles[entry.pluginID])
                         }
                     }
                     .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
@@ -5194,7 +5205,7 @@ struct StoryPluginExecutionLogSection: View {
         }
     }
 
-    private func logRow(_ entry: StoryPluginExecutionEntry) -> some View {
+    private func logRow(_ entry: StoryPluginExecutionEntry, installedTitle: String?) -> some View {
         let statusColor: Color = {
             switch entry.status {
             case .effective: return appearance.accent
@@ -5204,7 +5215,7 @@ struct StoryPluginExecutionLogSection: View {
         }()
         return VStack(alignment: .leading, spacing: 3) {
             StoryFittingRow(spacing: 6, stackedSpacing: 4) {
-                Text(entry.pluginName)
+                Text(installedTitle ?? entry.pluginName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -5228,8 +5239,15 @@ struct StoryPluginExecutionLogSection: View {
                 }
             }
             DisclosureGroup("高级详情") {
-                Text(entry.engine.title)
-                    .font(.caption2).foregroundStyle(appearance.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
+                    Text(entry.engine.title)
+                    if let issue = entry.scriptIssue {
+                        Text(issue.summary)
+                        if issue.position != nil { Text("序号按当时同类脚本的加载列表计算。") }
+                    }
+                }
+                .font(.caption2).foregroundStyle(appearance.secondary)
             }
             .font(.caption)
         }

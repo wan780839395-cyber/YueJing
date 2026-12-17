@@ -3,6 +3,120 @@ import Foundation
 /// Only these fixed values can make it into request history. No arbitrary
 /// strings, model identifiers, transport errors, tool names or payloads.
 public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
+    /// Only the source's position in the loaded document is durable. Extension
+    /// names, IDs, event payloads and JS exceptions can all contain private data.
+    public struct ScriptIssue: Equatable, Codable, Sendable {
+        public enum Source: String, Codable, Sendable {
+            case preset, presetTask, characterTask, globalTask, plugin, card, manual, host, unknown
+            var title: String {
+                switch self {
+                case .preset: "当前预设"
+                case .presetTask: "预设脚本"
+                case .characterTask: "本局任务"
+                case .globalTask: "全局任务"
+                case .plugin: "已加载插件"
+                case .card: "角色卡脚本"
+                case .manual: "当前面板脚本"
+                case .host: "网页宿主"
+                case .unknown: "来源未确认"
+                }
+            }
+        }
+        /// Only standard lifecycle events have durable names. A custom event
+        /// may contain arbitrary user data.
+        public enum Event: String, Codable, Sendable {
+            case chat = "chat_changed", ready = "app_ready", settings = "settings_updated"
+            case input = "message_sent", start = "generation_started", world = "world_info_activated"
+            case combine = "generate_before_combine_prompts", prompt = "chat_completion_prompt_ready"
+            case data = "generate_after_data", parameters = "chat_completion_settings_ready"
+            case response = "message_received", end = "generation_ended"
+
+            var title: String {
+                switch self {
+                case .chat: "切换聊天"
+                case .ready: "页面就绪"
+                case .settings: "更新设置"
+                case .input: "玩家发言"
+                case .start: "开始生成"
+                case .world: "世界书激活"
+                case .combine: "合并提示词前"
+                case .prompt: "提示词就绪"
+                case .data: "请求组装"
+                case .parameters: "请求参数就绪"
+                case .response: "收到回复"
+                case .end: "生成结束"
+                }
+            }
+        }
+        public enum Operation: String, Codable, Sendable {
+            case load, library, task, event, interceptor, request, tool, output, formatter
+            case state, metadata, messageState, pendingExtra, handoff, lateWrite
+            var title: String {
+                switch self {
+                case .load: "脚本加载"
+                case .library: "共享库加载"
+                case .task: "自动任务"
+                case .event: "事件回调"
+                case .interceptor: "请求拦截器"
+                case .request: "最终请求处理"
+                case .tool: "工具脚本"
+                case .formatter: "工具结果格式化"
+                case .output: "回复处理"
+                case .state: "变量写入"
+                case .metadata: "聊天扩展数据暂存"
+                case .messageState: "消息变量暂存"
+                case .pendingExtra: "本次发言附加字段暂存"
+                case .handoff: "网页交接"
+                case .lateWrite: "预览暂停后仍有写入"
+                }
+            }
+        }
+        public enum Reason: String, Codable, Sendable {
+            case syntax, reference, type, missing, invalidResult, rejected, changed, exception
+            var title: String {
+                switch self {
+                case .syntax: "脚本语法错误"
+                case .reference: "引用的对象不可用"
+                case .type: "脚本类型错误"
+                case .missing: "未找到声明的脚本入口"
+                case .invalidResult: "返回的请求结构无效"
+                case .rejected: "写入未被接受"
+                case .changed: "本轮状态已过期"
+                case .exception: "执行异常"
+                }
+            }
+        }
+        public let source: Source
+        public let position: Int?
+        public let operation: Operation
+        public let reason: Reason
+        public let event: Event?
+
+        public init(_ operation: Operation, source: Source = .unknown, position: Int? = nil,
+                    reason: Reason = .exception, event: Event? = nil) {
+            self.operation = operation
+            self.source = source
+            self.position = position
+            self.reason = reason
+            self.event = event
+        }
+
+        public var origin: String { source.title + (position.map { " #\($0)" } ?? "") }
+        public var summary: String {
+            [origin, event?.title, operation.title, reason.title].compactMap { $0 }.joined(separator: " · ")
+        }
+        var advice: String {
+            switch operation {
+            case .lateWrite, .metadata, .messageState, .pendingExtra, .state:
+                "请等面板保存完成，核对当前分支后重新预览。"
+            case .request, .output, .formatter:
+                "请到预设工坊核对相应处理脚本，再重新预览。"
+            case .load, .library, .task, .event, .interceptor, .tool, .handoff:
+                "请查看插件执行记录，核对相关脚本和依赖后重新预览。"
+            }
+        }
+    }
+
     public enum Stage: String, Codable, Sendable {
         case portraitPrepare, portraitDecode, portraitDownload, portraitOwner, portraitFile, portraitLink
         case preview, hostBoot, beforeGeneration, worldInfo, handoff, adapt, network, response, tools, output, commit
@@ -120,13 +234,18 @@ public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
     public let kind: StoryModelProtocol?
     public let owner: Owner?
     public let httpStatus: Int?
+    public internal(set) var script: ScriptIssue? = nil
+    public internal(set) var reasoningEffort: StoryReasoningEffort? = nil
 
     public var summary: String {
-        [stage.title, kind?.title, owner?.title, delivery.title, httpStatus.map { "HTTP \($0)" }]
+        [stage.title, kind?.title, reasoningEffort.map { "思考强度 · \($0.title)" },
+         owner?.title, delivery.title, httpStatus.map { "HTTP \($0)" }]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
     public var failureMessage: String {
+        if let script { return "\(stage.title) · \(script.summary)。\(delivery.title)。\(advice)" }
+        if code == .workspaceChanged { return "\(code.message)\(delivery.title)。\(advice)" }
         let message: String
         if code == .http, let httpStatus, !(200..<300).contains(httpStatus) {
             message = "服务返回 HTTP \(httpStatus)。"
@@ -137,7 +256,16 @@ public struct StoryRequestDiagnostic: Equatable, Codable, Sendable {
     }
 
     public var advice: String {
+        if let script {
+            switch delivery {
+            case .notSent: return script.advice
+            case .unknown: return "服务方可能已收到请求，请先核对服务记录和存档。"
+            case .responded: return "已收到服务响应，请核对存档和插件执行记录，避免重复发送。"
+            }
+        }
         switch code {
+        case .workspaceChanged where delivery == .notSent:
+            return "请等脚本保存完成，核对当前分支后重新预览。"
         case .finished, .cancelled: return ""
         case .http where httpStatus == 401 || httpStatus == 403: return "请检查密钥和模型权限。"
         case .http where httpStatus == 429: return "服务限流或额度不足，请稍后再试。"
@@ -176,6 +304,8 @@ public final class StoryRequestTrace: @unchecked Sendable {
     private var stage: StoryRequestDiagnostic.Stage = .preview
     private var delivery: StoryRequestDiagnostic.Delivery
     private var issue: StoryRequestDiagnostic.Code?
+    private var script: StoryRequestDiagnostic.ScriptIssue?
+    private var reasoningEffort: StoryReasoningEffort?
     private var owner: StoryRequestDiagnostic.Owner?
     private var status: Int?
 
@@ -189,9 +319,14 @@ public final class StoryRequestTrace: @unchecked Sendable {
             if let kind { self.kind = kind }
         }
     }
-    public func fail(_ stage: StoryRequestDiagnostic.Stage, _ code: StoryRequestDiagnostic.Code) {
+    public func fail(_ stage: StoryRequestDiagnostic.Stage, _ code: StoryRequestDiagnostic.Code,
+                     script: StoryRequestDiagnostic.ScriptIssue? = nil) {
         lock.withLock {
-            if issue == nil || issue == .savedTextOnly { self.stage = stage; issue = code }
+            if issue == nil || issue == .savedTextOnly {
+                self.stage = stage
+                issue = code
+                self.script = script
+            }
         }
     }
     public func tools(_ value: StoryRequestDiagnostic.Owner) {
@@ -200,8 +335,9 @@ public final class StoryRequestTrace: @unchecked Sendable {
             else { owner = owner == nil || owner == value ? value : .mixed }
         }
     }
-    public func dispatched() {
+    public func dispatched(reasoningEffort: StoryReasoningEffort? = nil) {
         lock.withLock {
+            self.reasoningEffort = reasoningEffort
             delivery = .unknown
             status = nil
             if issue == nil { stage = .network }
@@ -284,7 +420,8 @@ public final class StoryRequestTrace: @unchecked Sendable {
                 default: code = capturedStage == .portraitFile ? .portraitStorage : .other
                 }
             }
-            return .init(stage: capturedStage, code: code, delivery: delivery, kind: kind, owner: owner, httpStatus: status)
+            return .init(stage: capturedStage, code: code, delivery: delivery, kind: kind, owner: owner,
+                         httpStatus: status, script: script, reasoningEffort: reasoningEffort)
         }
     }
 }

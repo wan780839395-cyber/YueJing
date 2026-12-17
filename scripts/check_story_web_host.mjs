@@ -74,6 +74,40 @@ await runtime.runDue([{id:'a',scope:'preset'}],'turn-with-helper');
 verify(box.order.join(',')==='base,child,start','load dependencies before target and boot presetStart button once');
 verify(posts.filter(p=>p.kind==='dependency').length===4,'unmet, self and pairwise cyclic dependencies skipped');
 verify(['left','right'].every(id=>posts.some(p=>p.kind==='dependency'&&p.pluginID===id)),'cycles reported on both dependencies');
+// Imported tasks can mix slash commands with JS. The line after a tagged
+// block is not JavaScript, and may not be silently dropped by a manual panel.
+{
+  const host={SillyTavern:{getContext:()=>local},TavernHelper:{},__stScriptModule:{},__stEventSource:events,
+    URL,trace:[],toastr:{info:value=>host.trace.push(value)}};
+  const local={...ctx,chat:[],extensionSettings:{}};
+  host.window=host;
+  vm.createContext(host);
+  install.runInContext(host);
+  const entry={...task,id:'harbor',name:'Harbor',triggerTiming:'plugin_init',
+    commands:'<<taskjs>>await Promise.resolve();window.trace.push("loaded");<</taskjs>>\n/echo ready'};
+  const log=[], requests=[];
+  const hostTask=host.__yjInstall({session:'local'},[entry],[],m=>log.push(m),async m=>{
+    requests.push(m);throw new Error('Consent denied');
+  });
+  await Promise.all([hostTask.boot(),hostTask.boot()]);
+  verify(host.trace.join()==='loaded,ready' && !log.some(m=>m.type==='runtimeIssue') && !requests.length,
+    'the tagged startup script and following command both run once, with no generation');
+  const mixed={...entry,id:'departure',commands:'/echo A\n<<TASKJS>>window.trace.push("B");return "keep";<</TASKJS>>\n'+
+    '/echo C\n<<taskjs>>await Promise.resolve();window.trace.push("D");<</taskjs>>\n/echo E'};
+  await hostTask.executeTask({...mixed,manual:true},
+    'window.trace.push("B");return "keep";<</TASKJS>>\n/echo C\n<<taskjs>>await Promise.resolve();window.trace.push("D");');
+  verify(host.trace.join()==='loaded,ready,A,B,C,D,E' && !requests.length,
+    'manual and rewritten mixed tasks run in authored order, including code after a returned block');
+  const malformed={...entry,commands:'/echo wrong\n<<taskjs>>let = ;<</taskjs>>\n/echo wrong'};
+  await assert.rejects(hostTask.executeTask(malformed),{name:'SyntaxError'});
+  verify(!host.trace.includes('wrong'),'a broken script is still rejected before any side effect');
+  const literal={...entry,commands:'<<taskjs>>return "<</taskjs>> <<taskjs>>";<</taskjs>>'};
+  verify(await hostTask.executeTask(literal)==='<</taskjs>> <<taskjs>>','literal delimiters inside a valid script survive');
+  const restricted={...entry,commands:'<<taskjs>>return "done";<</taskjs>>\n/gen draft'};
+  await assert.rejects(hostTask.executeTask(restricted),/Consent denied/);
+  verify(requests.length===1 && requests[0].taskID==='harbor' && requests[0].scope==='preset',
+    'a trailing generation command uses the task grant and never retries as an unbound request');
+}
 {
   const local={...ctx,modules:['foundation'],chat:[],extensionSettings:{}};
   const host={SillyTavern:{getContext:()=>local},TavernHelper:{},__stScriptModule:{},__stEventSource:events,
@@ -1608,13 +1642,15 @@ for(const manual of [false,true]){
   {
     const state=openai.oai_settings, previous=structuredClone(state);
     const initial=messages.filter(row=>row.type==='generateRaw').length;
-    Object.assign(state,{yj_model_binding:{kind:'gemini',model:'fixture'},min_p:0,top_k_openai:0,
+    Object.assign(state,{yj_model_binding:{kind:'gemini',model:'fixture'},min_p:0,top_k_openai:0,reasoning_effort:'medium',
       repetition_penalty_openai:1,top_p_openai:1});
     await openai.sendOpenAIRequest('quiet',ask);
     await service.processRequest({messages:ask,seed:0,top_k:9},{presetName:'Test'});
     Object.assign(state,{seed:0,top_k_openai:12,min_p:0.13});
     await openai.sendOpenAIRequest('quiet',ask);
     const samples=messages.filter(row=>row.type==='generateRaw').slice(initial).map(row=>row.parameters);
+    verify(samples.every(row=>!('reasoning_effort' in row)),
+      'Gemini does not inherit the preset OpenAI effort or guess an equivalent budget');
     verify(samples.length===3 && samples.every(row=>row.temperature===0 && row.top_p===1 &&
       row.max_tokens===512 && !('repetition_penalty' in row) && !('top_a' in row)),
       'GenerateContent retains valid zero temperature, top_p and length without guessing from the model name');
@@ -1624,10 +1660,12 @@ for(const manual of [false,true]){
       'only inherited off values are omitted; preserve overrides and active fields for native validation');
     Object.assign(state,{yj_model_binding:{kind:'chat',model:'fixture'},seed:-1,top_k_openai:0,temp_openai:0.9});
     await openai.sendOpenAIRequest('quiet',ask);
-    await service.processRequest({messages:ask,seed:-1,top_k:0},{presetName:'Test'});
+    await service.processRequest({messages:ask,seed:-1,top_k:0,reasoning_effort:'low'},{presetName:'Test'});
     await service.processRequest({messages:ask,seed:0,top_k:7},{presetName:'Test'});
     await openai.sendOpenAIRequest('quiet',ask);
     const chat=messages.filter(row=>row.type==='generateRaw').slice(initial+samples.length).map(row=>row.parameters);
+    verify(chat.map(row=>row.reasoning_effort).join()==='medium,low,medium,medium' && state.reasoning_effort==='medium',
+      'one-off effort overrides the preset for one call and cannot change the next request');
     verify(chat.length===4 && chat.every(row=>row.temperature===0.9 && row.top_p===1 && row.top_a===0 &&
       row.min_p===0.13 && row.repetition_penalty===1),
       'a chat-compatible proxy receives the original active sampling and supported neutral controls');
@@ -1950,6 +1988,9 @@ async function verifyPluginStartup(manual) {
   await fresh.ctx.eventSource.emit('fixture');
   verify(fresh.posts.some(m=>manual?m.type==='toast'&&m.level==='error':m.type==='runtimeIssue' && m.pluginID==='twig') &&
     fresh.trace.join()===(manual?'':'entry,day,settings,init,ready,peer'),'failed startup leaves no handlers, including imported and late ones');
+  const failures=fresh.posts.filter(m=>m.type===(manual?'toast':'runtimeIssue')&&m.kind===(manual?'task':'load'));
+  verify(failures.length===1&&failures[0].scope===(manual?'manual':'plugin')&&failures[0].cause==='exception'&&
+    !JSON.stringify(failures).includes('synthetic failure'),'startup failure emits one scoped receipt with no raw exception');
   const late=[];
   for(const name of ['extension_settings_loaded','settings_loaded','app_initialized','app_ready'])
     page.eventOnce(name,()=>late.push(name));
@@ -2171,7 +2212,7 @@ async function verifyHostSaveScopes(manual) {
   const snapshot=JSON.stringify(future);
   const catalog={names:['Earlier'],chat:['Earlier'],regexRevision:'early',nativeRegexes:[
     {scope:'session',id:'prefix',native:true,enabled:true,find_regex:'before',replace_string:'past',stages:['display']}]};
-  async function bootProjection(rewinding=true,pending=null,processors={},extra={}){
+  async function bootProjection(rewinding=true,pending=null,processors={},extra={},tasks=[]){
     const stage=structuredClone(previous),messages=[];
     stage.pending=structuredClone(pending);
     stage.metadata={revision:'0',json:JSON.stringify({catgod_oracle:{value:'earlier'},note_prompt:'entry'})};
@@ -2195,6 +2236,13 @@ async function verifyHostSaveScopes(manual) {
           if(saved)stage.metadata={revision:String(Number(m.revision)+1),json:m.json};
           respond({saved,metadata:stage.metadata});
         }
+        if(m.type==='savePendingExtra'){
+          const saved=!rewinding && stage.pending?.turn_id===m.turn_id &&
+            JSON.stringify(stage.pending.extra || {})===m.previous;
+          if(saved)stage.pending.extra=JSON.parse(m.json);
+          respond({saved});
+        }
+        if(m.type==='requestEventBoundary')respond(stage.allowBoundary!==false);
         if(m.type==='scriptVariables')stage.script=structuredClone(m.variables);
         if(m.type==='injectPrompts')stage.prompts.push(...structuredClone(m.items));
         if(m.type==='uninjectPrompts')stage.prompts=stage.prompts.filter(p=>!m.ids.includes(p.id));
@@ -2213,7 +2261,7 @@ async function verifyHostSaveScopes(manual) {
     vm.createContext(page);
     const config={runtimeConfig:{session:'s',rewinding,presetVariables:{preset:'past'},processors,...extra},
       oaiSettingsPayload:{openai_max_context:4096,openai_max_tokens:128,prompts:[{identifier:'start',enabled:true}]},
-      tasksPayload:[{...helper('historical',4),autoRuns:false,savedData:stage.script}],
+      tasksPayload:[{...helper('historical',4),autoRuns:false,savedData:stage.script},...tasks],
       catalogPayload:{...catalog,personaDescription:'projected'},metadataPayload:stage.metadata,
       initialPendingPayload:rewinding && pending?[pending]:[],
       chatPayload:stage.chat,variablesPayload:stage.variables,globalVarsPayload:stage.global,
@@ -2222,6 +2270,104 @@ async function verifyHostSaveScopes(manual) {
       await new vm.Script(script,{filename:'hook-projection.js'}).runInContext(page);
     await page.__stBootPluginsOnce('cold');
     return {page,stage,messages};
+  }
+  // A successful final hook can save both chat metadata and a field on the
+  // proposed player line. An unrelated observer warning must not erase them or
+  // veto the next hook. The native tests also check the database transaction.
+  const annotate=[
+    'const row=context.chat.at(-1);',
+    'context.chatMetadata.ledger={step:1};context.saveMetadataDebounced();',
+    'row.extra.annotation={step:1};delete request.reasoning_effort;return request;'
+  ].join('\n');
+  const observer=(id,body)=>({...helper(id,1),commands:'<<taskjs>> '+body+' <</taskjs>>'});
+  async function preparing({script=annotate,tasks=[],old=false}={}) {
+    const row={turn_id:'proposed',sequence:2,name:'visitor',is_user:true,mes:'knock',message:'knock',
+      data:{},extra:{author:true}};
+    const {page:p,stage:s,messages:log}=await bootProjection(old,row,
+      {FinalRequestProcessing:{enabled:true,script}}, {}, tasks);
+    const chatJSON=JSON.stringify(s.chat);
+    await p.__stDispatchHostPhase(JSON.stringify({phase:'pre_generation',chatID:'s',generationType:old?'regenerate':'normal',
+      chatJSON,pendingUserJSON:JSON.stringify([row]),sendsUserEvent:!old,generationID:'draft'}),'pre');
+    await p.__yjActivateWorldInfo('[]','scan');
+    const refresh=()=>p.__yjUpdateProjection(s.variables,catalog,s.global,s.metadata,[structuredClone(s.pending)]);
+    const send=()=>p.__stExecuteTurnFetch('draft',JSON.stringify({reasoning_effort:'low',messages:[{role:'user',content:'knock'}]}));
+    const events=name=>log.filter(m=>m.type===name);
+    return {p,s,log,events,refresh,send};
+  }
+  for (const name of ['woodwind','renamed-observer']) {
+    const {p,s,log,events,refresh,send}=await preparing({tasks:[
+      observer('first-writer','eventOn("chat_completion_settings_ready",v=>{v.temperature=0.61;});'),
+      observer(name,'eventOn("chat_completion_settings_ready",async()=>{await Promise.resolve();throw new TypeError("private-test-value");});')
+    ]});
+    refresh();
+    await send();
+    const receipt=events('eventReceipt').find(m=>m.failed);
+    verify(receipt?.scope==='preset'&&receipt.pluginID===name&&receipt.cause==='type'&&!receipt.partial&&
+      !JSON.stringify(receipt).includes('private-test-value'),'only the throwing listener is identified, with a fixed error category');
+    const [wire]=events('virtualBackendFetch');
+    verify(events('requestEventBoundary').length===1&&events('virtualBackendFetch').length===1&&
+      JSON.parse(wire.body).temperature===0.61&&!Object.hasOwn(JSON.parse(wire.body),'reasoning_effort'),
+      'a clean failure preserves a sibling edit, then the processor runs once before native protocol selection');
+    verify(events('saveMetadata').length===1&&events('savePendingExtra').length===1&&
+      log.indexOf(events('savePendingExtra')[0])<log.indexOf(wire)&&s.pending.extra.author&&
+      s.pending.extra.annotation.step===JSON.parse(s.metadata.json).ledger.step&&
+      p.getContext().chat.at(-1).extra.annotation.step===1,'proposal extra and ledger reach staging together, before transport');
+    await p.__yjProcessReply({id:'draft',text:'done',calls:[],native:[]});
+    verify(events('savePendingExtra').length===1&&events('processedReply').length===1,
+      'draining output does not save the input annotation a second time');
+  }
+  {
+    const {p,events,refresh,send}=await preparing();
+    p.eventOn('chat_completion_settings_ready',v=>{v.messages[0].content='unfinished';throw Error('private-test-value');});
+    refresh();
+    await send();
+    const failure=events('eventReceipt').find(m=>m.failed);
+    verify(failure?.partial===true&&!failure.scope&&!failure.pluginID&&events('virtualTurnError').length===1&&
+      !events('virtualBackendFetch').length&&!events('saveMetadata').length,
+      'an unattributed listener leaving a partial request aborts before the next hook or dispatch');
+  }
+  {
+    const {p,s,log,events,refresh,send}=await preparing();
+    p.eventOn('chat_completion_prompt_ready',()=>{p.getContext().chatMetadata.note='unfinished';throw Error('private-test-value');});
+    s.allowBoundary=false;
+    refresh();
+    await send();
+    verify(events('saveMetadata').length===1&&log.indexOf(events('saveMetadata')[0])<log.indexOf(events('requestEventBoundary')[0])&&
+      !events('virtualBackendFetch').length&&!events('savePendingExtra').length&&events('virtualTurnError').length===1,
+      'an event that wrote metadata waits for its own receipt, and native refusal prevents dispatch');
+  }
+  {
+    const {p,s,events,refresh}=await preparing();
+    p.getContext().chat.at(-1).extra.delayed=true;
+    const conflict=refresh();
+    verify(conflict==='pendingExtra'&&events('runtimeIssue').some(m=>m.kind==='pendingExtra'&&m.cause==='changed')&&
+      !s.pending.extra.delayed&&!p.getContext().chat.at(-1).extra.delayed,
+      'a late in-place change cannot enter the confirmed player line');
+  }
+  {
+    const {p,s,events,refresh}=await preparing();
+    p.getContext().chatMetadata.delayed={shouldNotPersist:true};
+    const conflict=refresh();
+    verify(conflict==='metadata' && events('runtimeIssue').some(m=>m.kind==='metadata' && m.cause==='changed') &&
+      !p.getContext().chatMetadata.delayed && !JSON.parse(s.metadata.json).delayed &&
+      !events('saveMetadata').length && !events('virtualBackendFetch').length,
+      'an unsaved callback after preview changes the same revision and must stop handoff');
+  }
+  {
+    const {s,events,refresh,send}=await preparing({old:true});
+    refresh();
+    await send();
+    verify(!events('savePendingExtra').length&&!s.pending.extra.annotation&&events('virtualBackendFetch').length===1,
+      'regeneration keeps the original shared user fields intact');
+  }
+  for(const [script,category] of [['throw new ReferenceError("private-test-value")','reference'],['return {messages:false}','invalidResult']]){
+    const {events,refresh,send}=await preparing({script});
+    refresh();
+    await send();
+    const issues=events('runtimeIssue').filter(m=>m.kind==='request');
+    verify(issues.length===1&&issues[0].scope==='processor'&&issues[0].cause===category&&
+      !JSON.stringify(issues).includes('private-test-value')&&!events('virtualBackendFetch').length&&events('virtualTurnError').length===1,
+      'a required final processor failure identifies its stage, redacts exceptions and never dispatches');
   }
   // Simulate an opening, the pending choice (or the same manually typed
   // draft) and immediate turn 1. The native editor is covered separately.
@@ -2492,7 +2638,10 @@ async function verifyHostSaveScopes(manual) {
       toolCallFormatter:{enabled:true,script:'({calls})=>{window.invoke("format");return "tool-"+calls[0].result;}'}}}};
   const page={TextDecoder,TextEncoder,atob,btoa,Event,Response,ReadableStream,Request,Headers,
     URLSearchParams,AbortController,DOMException,setTimeout,clearTimeout,hold,
-    capture:(...args)=>inputs.push(args),invoke:name=>invocations.push(name),
+    capture:(...args)=>inputs.push(args),invoke:name=>{
+      if(page.rejectAt===name)throw new TypeError('private-tool-data');
+      invocations.push(name);
+    },
     document:{getElementById:()=>null,querySelectorAll:()=>[],body:null},MutationObserver:class {observe(){}},
     webkit:{messageHandlers:{xbTaskBridge:{postMessage(m){
       messages.push(m);
@@ -2598,6 +2747,20 @@ async function verifyHostSaveScopes(manual) {
   await final('quiet',1,'visible|');
   verify(visible('quiet')[0].text==='VISIBLE'&&events.length===prior+1,
     'processor receives live deltas without requiring a stream listener');
+  // A returning player's receipts must identify a single actual failure,
+  // not a tool error followed by an unrelated generic processor error.
+  for(const [step,kind] of [['action','tool'],['format','formatter']]) {
+    page.rejectAt=step;
+    const id='reject-'+step, offset=messages.length;
+    await start(id);
+    await final(id,0,'',callsIn);
+    const issues=messages.slice(offset).filter(m=>m.type==='runtimeIssue');
+    verify(issues.length===1 && issues[0].kind===kind && issues[0].stage==='output' &&
+      issues[0].scope==='processor' && issues[0].cause==='type' && !JSON.stringify(issues).includes('private-tool') &&
+      sent(id,'virtualTurnError').length===1 && !visible(id).length,
+      'one sanitized failure identifies the preset '+kind+' after the reply');
+  }
+  page.rejectAt=null;
   settings.processors.OutputPreprocessing.script='return output.toUpperCase();';
   const legacy=runtime.newReply();
   await runtime.processPartial(legacy,'ab');
@@ -3626,7 +3789,7 @@ if(typeof vm.SourceTextModule==='function') {
     const view={URL,TextDecoder,TextEncoder,atob,btoa,Response,Headers,Event,AbortController,DOMException,
       setTimeout,clearTimeout,document:{body:null,getElementById:()=>null,querySelectorAll:()=>[]},
       webkit:{messageHandlers:{testReceipt:{postMessage(value){result=value;}}}},
-      pageSettings:{...inactive,model:'brook',chat_completion_source:'openai',openai_model:'brook',
+      pageSettings:{...inactive,model:'brook',chat_completion_source:'openai',openai_model:'brook',reasoning_effort:'high',
         top_k_openai:0,temperature:0,top_p:1,yj_model_binding:{kind:'gemini',model:'brook'}},
       pageConfig:{session:'synthetic',manual:true,inactivePresetSamplers:{gemini:inactive}}};
     view.window=view;
@@ -3636,7 +3799,7 @@ if(typeof vm.SourceTextModule==='function') {
       {filename:'host-test-gemini.js'}).runInContext(view);
     assert.equal(result,'ok');
     const sent=view.sentGemini.map(row=>row.parameters);
-    verify(sent.length===3 && sent.every(row=>row.temperature===0 && row.top_p===1) &&
+    verify(sent.length===3 && sent.every(row=>row.temperature===0 && row.top_p===1 && !('reasoning_effort' in row)) &&
       sent[1].seed===0 && sent[1].top_k===15 && [sent[0],sent[2]].every(row=>Object.keys(inactive).every(k=>!(k in row))),
       'the WebKit scenario itself produces three independent adapter inputs with one explicit override');
   }

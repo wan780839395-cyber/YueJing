@@ -1301,14 +1301,41 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             installations == StoryDeclarativePluginSettings.installationIDs
         }
         var needsReload = false
-        var executionFailed = false
+        private var checkpoint: StoryTavernHookWorkspace.WriteCheckpoint
+        private(set) var issue: StoryRequestDiagnostic.ScriptIssue?
+        // Page preferences and callbacks are not part of the story transaction.
+        // Preserve the existing discard/reload policy for a failed document
+        // even if the next, independent story phase can safely continue.
+        private(set) var executionFailed = false
 
         init(_ workspace: StoryTavernHookWorkspace) {
             self.workspace = workspace
+            checkpoint = workspace.writeCheckpoint
+        }
+
+        func note(_ failure: StoryRequestDiagnostic.ScriptIssue, required: Bool = false) {
+            executionFailed = true
+            if issue == nil || (required && !phaseFailed) { issue = failure }
+            if required { phaseFailed = true }
+        }
+
+        // Call only after draining this phase. A failed observer that changed
+        // nothing cannot veto the next processor. Incomplete writes, rejected
+        // saves and failed required hooks still invalidate the entire turn.
+        func finishPhase() -> Bool {
+            let current = workspace.writeCheckpoint
+            guard !phaseFailed, issue == nil || checkpoint == current else { return false }
+            checkpoint = current
+            issue = nil
+            return true
         }
 
         func publishSettings(hearingScope: String?, page: inout StoryPluginWebStorageStore.Page) {
-            guard workspace.committed, !executionFailed else { return }
+            guard workspace.committed else { return }
+            guard !executionFailed else {
+                storageFailed = storage != nil || settings != nil || !customTasks.isEmpty
+                return
+            }
             if workspace.needsGlobalRefresh { needsReload = true }
             guard !workspace.rewinding else { return }
             if let storage, !StoryTaskJSWebViewRepresentable.Coordinator.persistWebStorageFromJS(storage, page: &page) {
@@ -1335,6 +1362,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     }
     private var preferencePage = StoryPluginWebStorageStore.Page()
     private var projection: HookProjection?
+    private let scriptSources = StoryTavernBrowserRuntime.ScriptSources()
 
     private func reportStorageFailure() {
         invalidateConflictingSettings()
@@ -1355,12 +1383,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
     private var speakerBookCallID: String?
     private var workspace: StoryTavernHookWorkspace? { projection?.workspace }
     private var rewinding: Bool { workspace?.rewinding == true }
-    private func checkHookWrites() -> Bool {
+    private func checkHookWrites(_ stage: StoryRequestDiagnostic.Stage = .handoff) -> Bool {
         guard let projection else { return true }
-        if projection.phaseFailed || (projection.executionFailed && projection.workspace.hasChanges) {
-            projection.workspace.requestTrace?.fail(collectingHookWrites ? .beforeGeneration : .handoff, .scriptFailure)
+        if !projection.finishPhase() {
+            let code: StoryRequestDiagnostic.Code = projection.issue?.reason == .changed ? .workspaceChanged : .scriptFailure
+            projection.workspace.requestTrace?.fail(stage, code, script: projection.issue)
             projection.workspace.cancel()
-            refuseHookEdit([:], reason: "部分脚本执行失败，未提交这轮的分支改动。请检查脚本后重试。")
+            refuseHookEdit([:], reason: "脚本未完成，本轮暂存改动未提交。请查看插件执行记录。", issue: projection.issue)
         }
         return !projection.workspace.isSealed
     }
@@ -1897,7 +1926,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let completed = projection.workspace
         if completed.committed {
             projection.publishSettings(hearingScope: projectedHearingScope, page: &preferencePage)
-            if projection.storageFailed { reportStorageFailure() }
+            if projection.storageFailed {
+                if projection.executionFailed {
+                    let warning = StoryPluginExecutionEntry.uncommittedPreferences
+                    StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID,
+                        pluginID: "browser-preferences", pluginName: "插件设置", phase: .postReply,
+                        engine: .wkWebViewHost, status: .failed, detailSummary: warning))
+                    interactiveNoticeHandler?(warning)
+                } else { reportStorageFailure() }
+            }
             committedVariables = completed.variables
             if let updated = completed.committedMetadata {
                 metadataPage.replace(updated)
@@ -2074,7 +2111,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             trace?.fail(.hostBoot, isPageLoaded ? .pageChanged : .initializationTimeout)
             return (preset, [])
         }
-        guard projection?.phaseFailed != true else { return (preset, []) }
+        guard checkHookWrites(.hostBoot) else { return (preset, []) }
         trace?.step(.beforeGeneration)
         let dispatchPage = pageID
         let phaseTurns = turns.map { snapshotTurnsByID[$0.id] ?? $0 }
@@ -2101,7 +2138,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 detailSummary: "前置脚本未完成，本轮网页处理资格已取消。"
             ))
         }
-        guard current(), dispatchPage == pageID || timedOut, checkHookWrites() else { return (preset, []) }
+        guard current(), dispatchPage == pageID || timedOut, checkHookWrites(.beforeGeneration) else { return (preset, []) }
 
         if workspace == nil, didMutateVariables, dispatchPage == pageID {
             try? await service.importStoryVariables(
@@ -2255,7 +2292,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             self.runScriptIgnoringResult("window.__yjActivateWorldInfo(\(rows), \(phase));")
         }
         if !timedOut, current() { await pendingSave?.value }
-        guard !timedOut, current(), !bound.needsReload, bound.settingsMatch, checkHookWrites() else {
+        guard !timedOut, current(), !bound.needsReload, bound.settingsMatch, checkHookWrites(.worldInfo) else {
             let cause: StoryRequestDiagnostic.Code
             if timedOut { cause = .eventTimeout }
             else if !bound.settingsMatch { cause = .settingsChanged }
@@ -2558,7 +2595,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             metadataPage.replace(bound.workspace.metadata)
             let globals = StoryTavernBrowserRuntime.payload(bound.workspace.globalVariables)
             let metadata = StoryTavernBrowserRuntime.payload(metadataPage.projection)
-            refresh = "window.__yjUpdateProjection(\(StoryTavernBrowserRuntime.payload(bound.workspace.variables)), \(catalog), \(globals), \(metadata), \(pendingUserJSON()));"
+            refresh = "const conflict = window.__yjUpdateProjection(\(StoryTavernBrowserRuntime.payload(bound.workspace.variables)), \(catalog), \(globals), \(metadata), \(pendingUserJSON())); if (conflict) return conflict;"
         } else {
             refresh = ""
         }
@@ -2615,7 +2652,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     guard let self, self.activeVirtualRequestContext?.turnReqID == turnReqID,
                           self.pageID == document else { return }
                     if error != nil {
-                        self.activeVirtualRequestContext?.trace?.fail(.handoff, .scriptFailure)
+                        self.activeVirtualRequestContext?.trace?.fail(.handoff, .scriptFailure,
+                                                                     script: .init(.handoff, source: .host))
+                        self.abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
+                    } else if let conflict = value as? String,
+                              let operation = StoryRequestDiagnostic.ScriptIssue.Operation(rawValue: conflict) {
+                        let issue = StoryRequestDiagnostic.ScriptIssue(operation, reason: .changed)
+                        self.activeVirtualRequestContext?.trace?.fail(.handoff, .workspaceChanged, script: issue)
+                        self.workspace?.cancel()
                         self.abortVirtualTurn(turnReqID, error: StoryGenerationError.browserUnavailable)
                     } else if (value as? Bool) != true {
                         self.fallbackIfNotStarted(turnReqID)
@@ -2630,7 +2674,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         await pendingSave?.value
         try Task.checkCancellation()
         guard eligibility.requestID == requestID, pageID == document, projection === bound,
-              checkHookWrites() else { throw unavailable(.workspaceChanged) }
+              checkHookWrites(.output) else { throw unavailable(.workspaceChanged) }
         completed = result != nil
         // The parent may send a tool continuation through this same host. A
         // different phase or a page reload revokes this single-use handoff.
@@ -2861,6 +2905,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               access == StoryCardExtensionAccess(session: session),
               settings == HostSettings(), settings.network == allowExternalNet else { return }
         preferencePage = boot.page
+        scriptSources.plugins = plugins.map { ($0.id, $0.isCardScript) }
         let html = makePersistentHostHTML(
             catalogPayload: catalogPayload,
             initialButtonsPayload: boot.buttons,
@@ -3062,11 +3107,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         handleBridgeMessage(message.body)
     }
 
-    private func refuseHookEdit(_ dict: [String: Any], reason: String) {
+    private func refuseHookEdit(_ dict: [String: Any], reason: String, issue: StoryRequestDiagnostic.ScriptIssue? = nil) {
         interactiveNoticeHandler?(reason)
         StoryPluginExecutionLogCenter.shared.record(.init(
             sessionID: sessionID, pluginID: "persistent-host", pluginName: "常驻宿主",
-            phase: .preGeneration, engine: .wkWebViewHost, status: .failed, detailSummary: reason
+            phase: .preGeneration, engine: .wkWebViewHost, status: .failed, detailSummary: reason, scriptIssue: issue
         ))
         if let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") {
             startPageOperation { host in
@@ -3083,7 +3128,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         switch type {
         case "scriptError", "hookDone":
             return phase != nil && fields["phaseID"] as? String == phase
-        case "virtualTurnNotHooked", "virtualTurnChunk", "virtualTurnDone",
+        case "requestEventBoundary", "virtualBackendFetch", "virtualTurnNotHooked", "virtualTurnChunk", "virtualTurnDone",
              "virtualTurnError", "processedPartial", "processedReply":
             return turn != nil && fields["turnReqId"] as? String == turn
         default:
@@ -3093,9 +3138,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
 
     private func handleBridgeMessage(_ rawBody: Any) {
         guard let dict = rawBody as? [String: Any], dict["pageID"] as? String == pageID,
-              let type = dict["type"] as? String,
-              Self.acceptsCallback(type, fields: dict, phase: pendingPhaseID,
-                                   turn: activeVirtualRequestContext?.turnReqID) else { return }
+              let type = dict["type"] as? String else { return }
+        guard Self.acceptsCallback(type, fields: dict, phase: pendingPhaseID,
+                                   turn: activeVirtualRequestContext?.turnReqID) else {
+            if type == "virtualBackendFetch", let id = dict["reqId"] as? String {
+                sendJSStreamError(reqID: id, message: "No active story generation context.")
+            }
+            return
+        }
         if personaReceiptPage == pageID {
             if type == "syncExtensionSettings" {
                 StoryTaskJSWebViewRepresentable.Coordinator.replyToSettingsSave(dict, in: webView, saved: false)
@@ -3130,12 +3180,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             if !projection.running || projection.workspace.isSealed {
                 switch type {
                 case "hookDone", "abortServiceFetch", "virtualBackendAbort": break
-                case "syncWebStorage", "syncPresetEntries", "eventReceipt",
+                case "syncWebStorage", "syncPresetEntries", "eventReceipt", "inlineEvent",
                      "runtimeIssue", "helperProbe", "libraryLoaded", "refreshIframeHeights", "syncScriptButtons", "notice": return
+                case "readPluginAsset", "readPluginTranscript", "getWorldbook", "worldbookCatalog":
+                    // A late read cannot change the frozen proposal. Still
+                    // refuse access while paused and settle the caller.
+                    refuseHookEdit(dict, reason: "本轮脚本已暂停，请在预览结束后重试。")
+                    return
                 default:
                     projection.needsReload = true
-                    projection.workspace.requestTrace?.fail(.handoff, .workspaceChanged)
-                    refuseHookEdit(dict, reason: "本轮脚本已暂停，请在预览结束后重试。")
+                    let issue = StoryRequestDiagnostic.ScriptIssue(.lateWrite, reason: .changed)
+                    projection.workspace.requestTrace?.fail(.handoff, .workspaceChanged, script: issue)
+                    refuseHookEdit(dict, reason: "本轮脚本已暂停，请在预览结束后重试。", issue: issue)
                     return
                 }
             }
@@ -3159,8 +3215,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             injectionCount += 1
 
         case "eventReceipt":
-            if (dict["failed"] as? Int ?? 0) > 0 { projection?.executionFailed = true }
-            StoryTavernBrowserRuntime.recordEvent(dict, sessionID: sessionID)
+            let failed = (dict["failed"] as? Int ?? 0) > 0
+            let issue = failed ? scriptSources.issue(.event, fields: dict) : nil
+            if let issue { projection?.note(issue, required: dict["partial"] as? Bool == true) }
+            StoryTavernBrowserRuntime.recordEvent(dict, sessionID: sessionID, issue: issue)
 
         case "switchSharedPersona":
             requestPersonaChange(dict)
@@ -3328,7 +3386,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 projection.phaseFailed = true
                 let stage: StoryRequestDiagnostic.Stage = dict["boot"] as? Bool == true ? .hostBoot :
                     (eligibility.preparing(projection.workspace.requestID) ? .beforeGeneration : .worldInfo)
-                projection.workspace.requestTrace?.fail(stage, .scriptFailure)
+                projection.workspace.requestTrace?.fail(stage, .scriptFailure, script: projection.issue)
             }
             finishHook(timedOut: false)
 
@@ -3350,31 +3408,39 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             guard let phaseID = dict["phaseID"] as? String, phaseID == pendingPhaseID,
                   let pluginID = dict["pluginID"] as? String else { return }
             let summary = dict["kind"] as? String == "load" ? "扩展脚本加载失败" : "扩展事件执行失败"
-            projection?.executionFailed = true
+            projection?.note(scriptSources.issue(dict["kind"] as? String == "load" ? .load : .event, fields: dict), required: true)
             pluginErrorsByID[pluginID] = summary
             interactiveNoticeHandler?(summary)
 
         case "runtimeIssue":
             let rawID = dict["pluginID"] as? String ?? ""
-            let known = StoryDeclarativePluginStorage.loadLight().first { $0.id == rawID }
+            let operation = (dict["kind"] as? String).flatMap(StoryRequestDiagnostic.ScriptIssue.Operation.init(rawValue:))
+            let issue = operation.map { scriptSources.issue($0, fields: dict) }
+            let known = (issue == nil || issue?.source == .plugin)
+                && scriptSources.plugins.contains { $0.id == rawID && !$0.card }
             let summary = StoryTavernBrowserRuntime.issue(
                 dict["reason"] as? String == "extras" ? "extras" : dict["kind"] as? String,
                 reason: dict["reason"] as? String
             )
-            if let kind = dict["kind"] as? String,
-               ["load", "library", "task", "event", "request", "output", "tool", "formatter", "interceptor", "state", "metadata"].contains(kind) {
-                projection?.executionFailed = true
+            let output = dict["stage"] as? String == "output" || operation == .output || operation == .formatter
+            if let issue {
+                let required = output || [.request, .metadata, .pendingExtra, .state, .messageState].contains(issue.operation)
+                    || (issue.operation == .interceptor && issue.reason != .missing)
+                projection?.note(issue, required: required)
             }
-            if let known {
-                pluginErrorsByID[known.id] = summary
+            if known {
+                pluginErrorsByID[rawID] = summary
                 if let kind = dict["kind"] as? String,
                    ["load","library","dependency","asset","lifecycle","lifecycleTimeout","lifecycleStale"].contains(kind) {
-                    startupErrors[known.id] = summary
+                    startupErrors[rawID] = summary
                 }
             }
+            let phase: StoryPluginExecutionEntry.Phase = output ? .postReply :
+                (projection == nil ? .scriptButton : .preGeneration)
             StoryPluginExecutionLogCenter.shared.record(.init(sessionID: sessionID,
-                pluginID: known?.id ?? "preset-host", pluginName: known?.name ?? "预设与脚本",
-                phase: .scriptButton, engine: .wkWebViewHost, status: .failed, detailSummary: summary))
+                pluginID: known ? StoryPluginExecutionEntry.browserKey(for: rawID) : "preset-host",
+                pluginName: issue?.origin ?? "预设与脚本",
+                phase: phase, engine: .wkWebViewHost, status: .failed, detailSummary: summary, scriptIssue: issue))
             interactiveNoticeHandler?(summary)
 
         case "composeInput":
@@ -3551,8 +3617,30 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                     dict, sessionID: self.sessionID, service: self.activeService, workspace: self.workspace
                 )
                 guard !Task.isCancelled, !self.tornDown, callID.hasPrefix(self.pageID + ":") else { return }
-                if !result.saved { self.projection?.executionFailed = true }
+                if !result.saved {
+                    let stale = dict["revision"] as? String != self.metadataPage.projection["revision"]
+                    self.projection?.note(.init(.metadata, reason: stale ? .changed : .rejected), required: true)
+                }
                 await self.resolveHostCallRaw(callId: callID, rawJSON: result.json, error: nil)
+            }
+
+        case "savePendingExtra":
+            guard let callID = dict["callId"] as? String, callID.hasPrefix(pageID + ":") else { return }
+            var saved = false
+            if let workspace, let raw = dict["turn_id"] as? String, let id = UUID(uuidString: raw),
+               let previous = dict["previous"] as? String, let json = dict["json"] as? String {
+                do {
+                    try workspace.savePendingExtra(Data(json.utf8), replacing: Data(previous.utf8), turnID: id)
+                    saved = true
+                } catch StoryTurnError.staleCount {
+                    projection?.note(.init(.pendingExtra, reason: .changed), required: true)
+                } catch {
+                    projection?.note(.init(.pendingExtra, reason: .rejected), required: true)
+                }
+            }
+            let receipt = saved ? #"{"saved":true}"# : #"{"saved":false}"#
+            startPageOperation { host in
+                await host.resolveHostCallRaw(callId: callID, rawJSON: receipt, error: nil)
             }
 
         case "replaceMessageVariables":
@@ -3735,6 +3823,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 )
                 await host.resolveHostCallRaw(callId: callID, rawJSON: result, error: nil)
             }
+        case "requestEventBoundary":
+            guard let id = dict["callId"] as? String, id.hasPrefix(pageID + ":") else { return }
+            let accepted = checkHookWrites()
+            startPageOperation { host in
+                await host.resolveHostCallRaw(callId: id, rawJSON: accepted ? "true" : "false", error: nil)
+            }
+
         case "virtualBackendFetch":
             handleVirtualBackendFetch(dict)
 
@@ -4214,9 +4309,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let upstreamError = activeVirtualRequestContext?.lastUpstreamError
         if upstreamError == nil {
             if dict["stage"] as? String == "output" {
-                activeVirtualRequestContext?.trace?.fail(.output, .outputFailed)
+                activeVirtualRequestContext?.trace?.fail(.output, .outputFailed, script: projection?.issue)
             } else if activeVirtualRequestContext?.attemptCount == 0 {
-                activeVirtualRequestContext?.trace?.fail(.beforeGeneration, .scriptFailure)
+                activeVirtualRequestContext?.trace?.fail(.handoff, .scriptFailure,
+                                                         script: projection?.issue ?? .init(.handoff))
             }
         }
         abortVirtualTurn(turnReqID, error: upstreamError ?? StoryModelTransportError.network)
@@ -4845,7 +4941,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         let savedState = workspace?.scriptState ?? StoryTavernScriptState.load(sessionID)
         let tasksPayload = StoryTaskJSWebViewRepresentable.Coordinator.serializeTasksForJS(
             preset, sessionID: sessionID, allowTaskBodies: masterTasksEnabled, scriptState: savedState,
-            helperPage: helperGzipPage
+            helperPage: helperGzipPage, sources: scriptSources
         )
         let oaiSettingsPayload = settingsForPage(preset, session: session, modelName: modelName)
         let hiddenModelControls = StoryTaskJSWebViewRepresentable.Coordinator.hiddenModelControlsHTML(modelName: modelName)
@@ -5855,8 +5951,11 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             window.__yjUpdateProjection=(variables,catalog,globals,metadata,pending)=>{
               currentVariables=hydrateDict(variables||{});
               if (globals) currentGlobalVariables=hydrateDict(globals);
-              runtime.refresh(catalog,metadata);
-              if (Array.isArray(pending)) runtime.stagePending(pending[0],false);
+              let conflict;
+              const changed=field=>{conflict ||= field;};
+              runtime.refresh(catalog,metadata,undefined,changed);
+              if (Array.isArray(pending)) runtime.stagePending(pending[0],false,changed);
+              return conflict;
             };
             const phaseResult=(phaseID,failedPhase)=>({
               type:'hookDone',phaseID,failedPhase,
@@ -6018,7 +6117,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               }).catch(()=>{
                 if (!current()) return;
                 stopOutput(turn.id);
-                postBridge({type:'runtimeIssue',kind:'output',pluginID:'SPreset'});
+                postBridge({type:'runtimeIssue',stage:'output',kind:'output',...turn.reply.outputIssue});
                 postBridge({type:'virtualTurnError',turnReqId:turn.id,stage:'output'});
               });
               return turn.tail;
@@ -6051,7 +6150,8 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 agentAbortController?.abort();
                 abortControllersByTurn[turnReqId] = ac;
                 turnBySignal.set(ac.signal, turnReqId);
-                const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply,boundNativeNames);
+                const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply,boundNativeNames,
+                                                              projecting ? turnReqId : null);
                 if(!ac.signal.aborted && outputTurn===turn) {
                   runtime.beginHostTransfer(turnReqId,ac,prepared.stream===true);
                   // A cancellation may land after fetch resolved, while output

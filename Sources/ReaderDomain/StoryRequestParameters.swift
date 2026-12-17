@@ -83,8 +83,13 @@ struct StoryRequestParameters {
                 body[key] = value
             }
         }
-        let excluded = Set(format?.customExcludeBodyKeys ?? []).subtracting(["messages", "model"])
+        var excluded = Set(format?.customExcludeBodyKeys ?? []).subtracting(["messages", "model"])
         for key in excluded { body.removeValue(forKey: key) }
+        if let effort = runtime.protocolSettings.reasoningEffort {
+            effort.apply(to: &body)
+            if effort == .providerDefault { excluded.insert("reasoning_effort") }
+            else { excluded.remove("reasoning_effort") }
+        }
         // Text and Gemini already resolve both aliases to one output field.
         // Resolve at the same point as the budget, before starting any hook.
         if kind != .chat, body["max_completion_tokens"] != nil { body.removeValue(forKey: "max_tokens") }

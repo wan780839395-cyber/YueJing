@@ -31,6 +31,28 @@ struct StoryModelProtocolEditor: View {
                     .id(settings.kind)
             }
             .yueMotion(value: settings.kind)
+            if settings.kind == .gemini {
+                Text("Gemini 原生不会发送 OpenAI 的思考强度参数。切回原协议后保留原选择。")
+                    .font(.caption).foregroundStyle(appearance.secondary)
+            } else {
+                StoryFittingRow(spacing: 14) {
+                    Text("思考强度").font(.subheadline.weight(.medium))
+                    Picker("思考强度", selection: $settings.reasoningEffort) {
+                        Text("跟随预设").tag(nil as StoryReasoningEffort?)
+                        ForEach(StoryReasoningEffort.allCases, id: \.self) { effort in
+                            Text(effort.title).tag(Optional(effort))
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+                    .accessibilityIdentifier("story.model.reasoningEffort")
+                }
+                Text(effortHint)
+                    .font(.footnote)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if settings.kind == .text {
                 VStack(alignment: .leading, spacing: 9) { templateEditor }
                     .padding(12)
@@ -74,6 +96,16 @@ struct StoryModelProtocolEditor: View {
         .yuePaper(appearance, selected: showStops, radius: 16)
         .foregroundStyle(appearance.foreground)
         .tint(appearance.accent)
+    }
+
+    private var effortHint: String {
+        let behavior: String
+        switch settings.reasoningEffort {
+        case nil: behavior = "由预设和发送前脚本决定是否传递思考强度。"
+        case .providerDefault: behavior = "发送时省略 reasoning_effort，由渠道决定。"
+        case let effort?: behavior = "即使预设或脚本改写，最终也会发送 reasoning_effort = \(effort.rawValue)。请确认渠道支持。"
+        }
+        return behavior + "只调整模型参数，思维链显示和预设里的思考提示词保持原样。"
     }
 
     private var hint: String {
@@ -144,6 +176,12 @@ struct StoryModelWirePreview: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(draft.modelProtocolSettings.kind.title, systemImage: "doc.text")
                 .font(LibraryAppearance.bookTitleFont)
+            if let effort = draft.modelProtocolSettings.reasoningEffort {
+                Text(effort == .providerDefault ? "思考强度跟随渠道，发送时省略该参数。" :
+                    "思考强度 · \(effort.title)，发送时优先使用本机选择。")
+                    .font(.footnote.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Text(description)
                 .font(.caption)
                 .foregroundStyle(appearance.secondary)

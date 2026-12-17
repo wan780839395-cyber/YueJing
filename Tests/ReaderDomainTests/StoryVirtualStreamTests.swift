@@ -497,6 +497,63 @@ struct StoryVirtualStreamTests {
         #expect(StoryRequestLogCenter(defaults: defaults).entries.isEmpty)
     }
 
+    // A player reopening diagnostics must see the failing callback and
+    // delivery state, never a raw exception or a private extension address.
+    @MainActor @Test func scriptDiagnosticsReopenWithTheFirstCauseAndOnlyObservedDelivery() throws {
+        let name = "StoryScriptReceipts." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let room = UUID()
+        let raw = "https://private.invalid/tool?key=private-fixture"
+        let exception = NSError(domain: raw, code: 4, userInfo: [NSLocalizedDescriptionKey: "private-message"])
+        let cause = StoryRequestDiagnostic.ScriptIssue(.event, source: .plugin, position: 2, reason: .type,
+                                                        event: .parameters)
+        let logs = StoryRequestLogCenter(defaults: defaults)
+        let plugin = StoryPluginExecutionLogCenter(defaults: defaults)
+        plugin.record(.init(sessionID: room, pluginID: StoryPluginExecutionEntry.browserKey(for: raw),
+            pluginName: cause.origin, phase: .preGeneration, engine: .wkWebViewHost,
+            status: .failed, detailSummary: cause.summary, scriptIssue: cause))
+        let warning = StoryPluginExecutionEntry.uncommittedPreferences
+        plugin.record(.init(sessionID: room, pluginID: "browser-preferences", pluginName: "插件设置",
+            phase: .postReply, engine: .wkWebViewHost, status: .failed, detailSummary: warning))
+        let legacy = StoryPluginExecutionEntry(sessionID: room, pluginID: "browser-preferences", pluginName: "插件设置",
+            phase: .postReply, engine: .wkWebViewHost, status: .failed, detailSummary: raw)
+        #expect(legacy.browserNotice == nil)
+        let trace = StoryRequestTrace(kind: .chat)
+        trace.fail(.handoff, .scriptFailure, script: cause)
+        trace.fail(.commit, .workspaceChanged)
+        logs.recordFailure(sessionID: room, role: .chat, error: exception, trace: trace)
+        let stale = StoryRequestTrace(kind: .chat)
+        stale.fail(.handoff, .workspaceChanged, script: .init(.lateWrite, reason: .changed))
+        logs.recordFailure(sessionID: room, role: .chat, error: exception, trace: stale)
+        for confirmed in [false, true] {
+            let sent = StoryRequestTrace(kind: .chat)
+            sent.dispatched(reasoningEffort: .low)
+            if confirmed { sent.received(200) }
+            sent.fail(.output, .outputFailed, script: .init(.output, source: .preset, reason: .reference))
+            logs.recordFailure(sessionID: room, role: .chat, error: exception, trace: sent)
+        }
+        let reopened = StoryRequestLogCenter(defaults: defaults).entries
+        try #require(reopened.count == 4)
+        #expect(reopened[0].diagnostic?.delivery == .responded && reopened[0].diagnostic?.reasoningEffort == .low)
+        #expect(reopened[1].diagnostic?.delivery == .unknown)
+        #expect(reopened[2].diagnostic?.code == .workspaceChanged && reopened[2].diagnostic?.script?.reason == .changed)
+        let first = try #require(reopened[3].diagnostic)
+        #expect(first.script == cause && first.code == .scriptFailure && first.stage == .handoff)
+        #expect(first.delivery == .notSent && first.reasoningEffort == nil)
+        #expect(first.failureMessage.contains("未向模型发送") && first.failureMessage.contains("重新预览"))
+        #expect(reopened[3].safeMessage.contains("请求参数就绪"))
+        let receipts = StoryPluginExecutionLogCenter(defaults: defaults)
+        let saved = receipts.latestEntry(forPluginID: raw, sessionID: room)
+        #expect(saved?.scriptIssue == cause && saved?.browserNotice == cause.summary)
+        #expect(receipts.latestEntry(forPluginID: "browser-preferences", sessionID: room)?.browserNotice == warning)
+        for key in ["story.requestLog.v1", "story.pluginExecutionLog.v1"] {
+            let bytes = try #require(defaults.data(forKey: key))
+            let text = String(decoding: bytes, as: UTF8.self)
+            #expect(!text.contains("private") && !text.contains("https") && !text.contains("fixture"))
+        }
+    }
+
     @Test func retryAdviceAcceptsHTTPDatesOrDecimalSecondsOnly() {
         let date = "Wed, 21 Oct 2015 07:28:00 GMT"
         #expect(StoryModelTransport.safeRetryAfter(date) == date)

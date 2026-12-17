@@ -29,7 +29,7 @@ public struct StoryRequestLogEntry: Codable, Equatable, Identifiable, Sendable {
     public var modelName: String? { nil }
     public var safeMessage: String {
         if let diagnostic, status == .failed || diagnostic.code == .savedTextOnly {
-            return diagnostic.code.message
+            return diagnostic.script?.summary ?? diagnostic.code.message
         }
         switch errorCategory {
         case .network: return "连接失败。"

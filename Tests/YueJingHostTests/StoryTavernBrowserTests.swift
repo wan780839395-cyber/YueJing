@@ -154,9 +154,11 @@ struct StoryTavernBrowserTests {
                     let wire = String(decoding: final, as: UTF8.self)
                     #expect(!wire.contains("NOT_PROJECTED") && !wire.contains("PRIVATE_STORY"))
                     if index == 3 {
+                        #expect(body["reasoning_effort"] == nil)
                         #expect(body["min_p"] == nil && body["top_a"] == nil && body["repetition_penalty"] == nil)
                         #expect(body["seed"] == nil && body["top_k"] == nil && body["temperature"] == nil)
                     } else {
+                        #expect(body["reasoning_effort"] as? String == (index == 1 ? "low" : "medium"))
                         #expect(body["min_p"] as? Double == (index == 1 ? 0.21 : 0.13))
                         #expect(body["top_a"] as? Int == 0 && body["top_k"] as? Int == 17)
                         #expect(body["repetition_penalty"] as? Double == 1.06 && body["seed"] as? Int == 0)
@@ -179,7 +181,7 @@ struct StoryTavernBrowserTests {
     @Test func webKitGeminiDefaultsAndOneShotOverridesReachTheNativeAdapter() async throws {
         typealias Coordinator = StoryTaskJSWebViewRepresentable.Coordinator
         let source = #"""
-        {"name":"Brook","temperature":0,"top_p":1,"top_k":0,"seed":-1,"min_p":0,"top_a":0,"repetition_penalty":1,
+        {"name":"Brook","temperature":0,"top_p":1,"top_k":0,"seed":-1,"min_p":0,"top_a":0,"repetition_penalty":1,"reasoning_effort":"high",
          "prompts":[{"identifier":"chatHistory","marker":true}],
          "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}]}
         """#
@@ -214,6 +216,7 @@ struct StoryTavernBrowserTests {
             let requests = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
             try #require(requests.count == 3)
             for (index, message) in requests.enumerated() {
+                #expect((message["parameters"] as? [String: Any])?["reasoning_effort"] == nil)
                 let request = try StoryHostGenerationRequest(message)
                 let wire = try request.body(for: model, allowCustomEndpoint: false)
                 let json = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
@@ -230,7 +233,7 @@ struct StoryTavernBrowserTests {
     }
 
     private static let samplerPreset = #"""
-    {"name":"Willow","temperature":0.4,"min_p":0.13,"top_a":0,"top_k":17,"repetition_penalty":1.06,"seed":0,
+    {"name":"Willow","temperature":0.4,"min_p":0.13,"top_a":0,"top_k":17,"repetition_penalty":1.06,"seed":0,"reasoning_effort":"medium",
      "presence_penalty":0.25,"custom_exclude_body":"presence_penalty","openai_max_tokens":96,
      "custom_url":"https://example.invalid/NOT_PROJECTED","custom_include_body":"{\"extra\":\"NOT_PROJECTED\"}",
      "prompts":[{"identifier":"chatHistory","marker":true}],
@@ -256,8 +259,8 @@ struct StoryTavernBrowserTests {
     const messages=[{role:'user',content:'ferry'}];
     check(!('presence_penalty' in page) && !('pres_pen_openai' in page),'exclude both names even with a profile default');
     await service.sendRequest(binding.id,messages);
-    if(text)await api.TextCompletionService.processRequest({prompt:messages,min_p:0.21,max_new_tokens:31},{presetName});
-    else await api.ChatCompletionService.processRequest({messages,min_p:0.21,max_completion_tokens:31},{presetName});
+    if(text)await api.TextCompletionService.processRequest({prompt:messages,min_p:0.21,max_new_tokens:31,reasoning_effort:'low'},{presetName});
+    else await api.ChatCompletionService.processRequest({messages,min_p:0.21,max_completion_tokens:31,reasoning_effort:'low'},{presetName});
     await api.generateRawData({prompt:'ferry',api:text?'textgenerationwebui':'openai'});
     await service.sendRequest(binding.id,messages,undefined,{includePreset:false});
     check(sent.length===4 && page.min_p===0.13 && page.openai_max_tokens===96,'one per call, no preset mutation');
@@ -551,7 +554,38 @@ struct StoryTavernBrowserTests {
         try await exerciseFirstTurn(failInitialNavigation: false, retry: true)
     }
 
-    private func exerciseFirstTurn(failInitialNavigation: Bool, gemini: Bool = false, retry: Bool = false) async throws {
+    // Pressing an option and typing the same text must carry the same
+    // annotation into the next turn, even after an explicit failed retry.
+    @Test func webKitReopenedDraftSavesThePlayerAnnotationAndOnlySendsAfterAValidProcessor() async throws {
+        try await exerciseFirstTurn(failInitialNavigation: false, annotated: true)
+    }
+
+    // ID collisions and error messages supplied by scripts must never identify
+    // a different extension, or move the underlying input into durable logs.
+    @Test func browserIssueAttributionRequiresAnUnambiguousDocumentBinding() throws {
+        let sources = StoryTavernBrowserRuntime.ScriptSources()
+        let id = "private-shared-identifier"
+        sources.tasks = [(id, "preset"), (id, "global"), ("other", "preset")]
+        sources.plugins = [("peer", false), ("peer-card", true), (id, false)]
+        var fields = ["pluginID": id, "event": "private-event", "cause": "private-exception"]
+        let unknown = sources.issue(.event, fields: fields)
+        #expect(unknown.source == .unknown && unknown.reason == .exception && unknown.event == nil)
+        fields["scope"] = "plugin"
+        let plugin = sources.issue(.event, fields: fields)
+        #expect(plugin.source == .plugin && plugin.position == 2)
+        fields["scope"] = "preset"
+        let task = sources.issue(.task, fields: fields)
+        #expect(task.source == .presetTask && task.position == 1)
+        sources.tasks.append((id, "preset"))
+        #expect(sources.issue(.task, fields: fields).source == .unknown)
+        fields["scope"] = "global"
+        #expect(sources.issue(.task, fields: fields).source == .globalTask)
+        let encoded = try JSONEncoder().encode([unknown, plugin, task])
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("private"))
+    }
+
+    private func exerciseFirstTurn(failInitialNavigation: Bool, gemini: Bool = false,
+                                   retry: Bool = false, annotated: Bool = false) async throws {
         let defaults = UserDefaults.standard
         let settings = [StoryTavernToolModeSettings.enabledKey, StoryCustomScheduledTaskStore.masterEnabledKey,
                         StoryPluginBridgeSettings.virtualFetchBridgeEnabledKey, StoryPluginBridgeSettings.bypassVirtualBridgeKey,
@@ -566,7 +600,7 @@ struct StoryTavernBrowserTests {
         let store = try LibraryStore(root: root)
         let service = LibraryService(store: store)
         let file = root.appendingPathComponent("renamed.json")
-        try Data(#"""
+        let template = #"""
         {"name":"North","prompts":[{"identifier":"chatHistory","marker":true}],
         "prompt_order":[{"character_id":100001,"order":[{"identifier":"chatHistory","enabled":true}]}],
         "extensions":{"SPreset":{
@@ -575,9 +609,24 @@ struct StoryTavernBrowserTests {
           "OutputPreprocessing":{"enabled":true,"script":"return output.trim();","consumeToolCalls":true,
             "toolCallFormatter":{"enabled":true,"script":"return tool_calls[0].result;"}}
         }}}
-        """#.utf8).write(to: file)
+        """#
+        // The observer is allowed to fail without writing. The final request
+        // hook is required and can abort after staging a ledger change.
+        let sample = annotated ? template
+            .replacingOccurrences(of: #""character_id":100001"#, with:
+                #""character_id":100001,"xiaobai_ext":{"scheduledTasks":[{"id":"startup","name":"Bell","interval":1,"triggerTiming":"plugin_init","commands":"<<taskjs>>window.bells=(window.bells||0)+1;<</taskjs>>\n/echo Ready"}]}"#)
+            .replacingOccurrences(of: "window.starts=0;", with:
+                "window.eventOn('chat_completion_settings_ready',async()=>{await Promise.resolve();throw new Error('observer');}); window.starts=0;")
+            .replacingOccurrences(of: "request.tools.push(", with:
+                "const row=context.chat.at(-1); context.chatMetadata.ledger={step:1}; context.saveMetadataDebounced(); row.extra.note={step:1}; " +
+                "if(window.failJournal) throw new TypeError('private-fixture-value'); delete request.reasoning_effort; request.tools.push(")
+            : template
+        try Data(sample.utf8).write(to: file)
         let preset = try await service.importStoryPreset(from: file)
-        let configuration = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "fixture")
+        var protocolSettings = StoryModelProtocolSettings()
+        if annotated { protocolSettings.reasoningEffort = .low }
+        let configuration = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!,
+            model: "fixture", runtime: .init(protocolSettings: protocolSettings))
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
         let window = UIWindow(windowScene: scene)
@@ -587,7 +636,8 @@ struct StoryTavernBrowserTests {
         defer { window.isHidden = true }
         // A late notification must not invalidate the next prepared
         // workspace. Real writes must still reach its edit checks.
-        for event in ["virtualTurnChunk", "virtualTurnError", "processedReply", "processedPartial", "virtualTurnDone"] {
+        for event in ["virtualTurnChunk", "virtualTurnError", "processedReply", "processedPartial", "virtualTurnDone",
+                      "virtualBackendFetch", "requestEventBoundary"] {
             let old = ["turnReqId": "earlier"]
             #expect(!StoryPersistentWebHost.acceptsCallback(event, fields: old, phase: nil, turn: nil))
             #expect(!StoryPersistentWebHost.acceptsCallback(event, fields: old, phase: nil, turn: "new"))
@@ -663,7 +713,8 @@ struct StoryTavernBrowserTests {
                 host.finishGeneration(requestID: requestID)
                 host.teardown()
             }
-            let editor = StoryActionDraftStore(cache: StorySessionDraftCache())
+            let cache = StorySessionDraftCache()
+            var editor = StoryActionDraftStore(cache: cache)
             editor.open(room.id)
             let warm = Task { @MainActor in
                 guard !failInitialNavigation else { return }
@@ -686,6 +737,20 @@ struct StoryTavernBrowserTests {
                 #expect(try await service.storyTavernVariables(sessionID: parent.id)["door"] == nil)
                 editor.close(room.id)
                 continue
+            }
+            if annotated && fromCard {
+                for _ in 0..<2 {
+                    try await rejectPlayerAnnotation(room: room, preset: preset, service: service, host: host,
+                        editor: editor, configuration: configuration, backend: backend)
+                }
+                editor.close(room.id)
+                editor = StoryActionDraftStore(cache: cache)
+                editor.open(room.id)
+                try #require(editor.text == "靠近门铃")
+                // No new tap and no explicit save. An edit arriving after
+                // preview must be distinguished from a broken processor.
+                try await rejectPlayerAnnotation(room: room, preset: preset, service: service, host: host,
+                    editor: editor, configuration: configuration, backend: backend, lateMetadata: true)
             }
             host.prepareGeneration(session: room, requestID: requestID, usesHooks: true)
             let frame = try await store.storyTavernHookWorkspace(for: room, requestID: requestID, turns: [],
@@ -763,8 +828,87 @@ struct StoryTavernBrowserTests {
             #expect(trace.evidence().owner == .script)
             let counts = try await host.webView.evaluateJavaScript("[window.starts,window.worldEvents,window.calls].join(',')")
             #expect(counts as? String == "1,1,1")
+            if annotated {
+                let starts = try await host.webView.evaluateJavaScript("window.bells")
+                #expect(starts as? Int == 1)
+                let body = try #require(try JSONSerialization.jsonObject(with: requests[0]) as? [String: Any])
+                #expect(body["reasoning_effort"] as? String == "low")
+                let reloaded = try LibraryStore(root: root)
+                let history = try await reloaded.storyTurns(sessionID: room.id)
+                let json = StoryTavernChatProjection.json(turns: history, name1: "旅人", name2: "守门人")
+                let rows = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]])
+                let extra = try #require(rows.first?["extra"] as? [String: Any])
+                #expect((extra["note"] as? [String: Int])?["step"] == 1)
+                #expect((rows.last?["extra"] as? [String: Any])?["note"] == nil)
+                let next = try await reloaded.storyTavernHookWorkspace(for: room, requestID: UUID(),
+                    turns: history, rewindingLast: nil, action: "再等一会", preset: preset, runtime: configuration.runtime)
+                let ledger = try #require(try JSONSerialization.jsonObject(with: next.metadata.json) as? [String: Any])
+                #expect((ledger["ledger"] as? [String: Int])?["step"] == 1)
+                #expect(next.pendingUser?.envelope?.originalUser == nil)
+                #expect(await backend.requests.count == 1)
+                next.cancel()
+            }
             editor.close(room.id)
         }
+    }
+
+    private func rejectPlayerAnnotation(room: StorySession, preset: StoryPresetVersion, service: LibraryService,
+                                        host: StoryPersistentWebHost, editor: StoryActionDraftStore,
+                                        configuration: StoryModelConfiguration, backend: FirstTurnBackend,
+                                        lateMetadata: Bool = false) async throws {
+        let request = UUID(), trace = StoryRequestTrace(kind: .chat)
+        let original = try await service.store.storyTavernMetadata(sessionID: room.id)
+        host.prepareGeneration(session: room, requestID: request, usesHooks: true)
+        defer { host.finishGeneration(requestID: request) }
+        let frame = try await service.store.storyTavernHookWorkspace(for: room, requestID: request, turns: [],
+            rewindingLast: nil, action: editor.text, preset: preset, runtime: configuration.runtime)
+        frame.requestTrace = trace
+        frame.requiresBrowserProcessing = true
+        let ready = await host.runHooks(session: room, preset: preset, turns: [], modelName: "fixture",
+            service: service, phase: .preGeneration(.normal, requestID: request), workspace: frame)
+        try #require(!frame.isSealed)
+        var tavern = StoryTavernConfiguration()
+        tavern.webHookRequestID = request
+        tavern.hookWorkspace = frame
+        tavern.requiresBrowserProcessing = true
+        tavern.toolModeEnabled = true
+        let draft = try await service.prepareStoryGeneration(session: room, expectedCount: 0, action: editor.text,
+            configuration: configuration, preset: ready.preset, tavern: tavern)
+        _ = try await host.webView.evaluateJavaScript(lateMetadata
+            ? "window.SillyTavern.getContext().chatMetadata.afterPreview = true; void 0"
+            : "window.failJournal=true; void 0")
+        editor.sending(editor.text, as: draft.id)
+        do {
+            _ = try await service.runConfirmedStoryGeneration(draft, trace: trace, analysisCompletion: { _, _ in
+                Issue.record("Unexpected secondary request")
+                throw CancellationError()
+            }) { config, bytes, tools in
+                let reply = try await StoryBridgedToolConversation.complete(sessionID: room.id, configuration: config,
+                    body: bytes, tools: tools, requireDirectApproval: false, executor: { _, model, body, names, approval, partial in
+                        try await host.performVirtualGeneration(requestID: request, configuration: model, body: body,
+                            generationType: .normal, nativeToolNames: names, requireDirectApproval: approval, onPartial: partial)
+                    }, partial: { _ in })
+                return try #require(reply)
+            }
+            Issue.record("An incomplete processor or a stale preview must not be accepted")
+        } catch {
+            let details = trace.evidence(for: error)
+            #expect(details.delivery == .notSent)
+            if lateMetadata {
+                #expect(details.stage == .handoff && details.code == .workspaceChanged)
+                #expect(details.script == StoryRequestDiagnostic.ScriptIssue(.metadata, reason: .changed))
+            } else {
+                #expect(details.code == .scriptFailure)
+                #expect(details.script == StoryRequestDiagnostic.ScriptIssue(.request, source: .preset, reason: .type))
+            }
+            #expect(!details.failureMessage.contains("private-fixture-value"))
+        }
+        let rows = try await service.store.storyTurns(sessionID: room.id)
+        _ = editor.reconcileAfterInterruption { id in rows.contains { $0.id == id } }
+        #expect(rows.isEmpty && editor.text == "靠近门铃")
+        #expect(await backend.requests.isEmpty)
+        #expect(try await service.store.storyTavernMetadata(sessionID: room.id) == original)
+        #expect(try await service.storyTavernVariables(sessionID: room.id)["door"] == nil)
     }
 
     private func exerciseGatewayFailures(room: StorySession, preset: StoryPresetVersion, service: LibraryService,

@@ -246,6 +246,45 @@ final class StoryWorldbookApprovals {
 enum StoryTavernBrowserRuntime {
     enum ConfigurationError: Error { case unavailable }
 
+    /// Capture the actual bindings serialized for this document. Never infer
+    /// ownership from the latest settings, display name or an unscoped ID.
+    @MainActor final class ScriptSources {
+        typealias Issue = StoryRequestDiagnostic.ScriptIssue
+        var plugins: [(id: String, card: Bool)] = []
+        var tasks: [(id: String, scope: String)] = []
+        var manual = false
+
+        func issue(_ operation: Issue.Operation, fields: [String: Any]) -> Issue {
+            let id = fields["pluginID"] as? String
+            let scope = fields["scope"] as? String
+            var source = Issue.Source.unknown
+            var position: Int?
+            if scope == "processor", id == "SPreset" {
+                source = .preset
+            } else if manual && scope == "manual" {
+                source = .manual
+            } else if let id, scope == "plugin" {
+                let matches = plugins.filter { $0.id == id }
+                if matches.count == 1, let match = matches.first {
+                    source = match.card ? .card : .plugin
+                    position = plugins.filter { $0.card == match.card }.firstIndex { $0.id == id }.map { $0 + 1 }
+                }
+            } else if let id, let scope, ["preset", "character", "global"].contains(scope) {
+                let group = tasks.filter { $0.scope == scope }
+                let matches = group.indices.filter { group[$0].id == id }
+                if matches.count == 1, let index = matches.first {
+                    source = scope == "preset" ? .presetTask : scope == "character" ? .characterTask : .globalTask
+                    position = index + 1
+                }
+            }
+            let reason = (fields["cause"] as? String).flatMap(Issue.Reason.init(rawValue:))
+            let event = (fields["event"] as? String).flatMap(Issue.Event.init(rawValue:))
+            let write = [.metadata, .state, .pendingExtra, .messageState].contains(operation)
+            return .init(operation, source: source, position: position, reason: reason ?? (write ? .rejected : .exception),
+                         event: operation == .event ? event : nil)
+        }
+    }
+
     // On WebKit versions that treat a custom-scheme script as mixed content
     // under HTTPS, the load can fail before the scheme handler is called.
     // Use the registered scheme for a mounted page, with a separate host from
@@ -583,6 +622,7 @@ enum StoryTavernBrowserRuntime {
         case "missingPopper": "此页面没有找到内置 Popper。请重新打开面板，并核对是否有同名自选库覆盖。"
         case "missingHighlight": "此页面没有找到内置代码高亮组件 hljs。请重新打开面板，并核对是否有同名自选库覆盖。"
         case "load": "扩展入口或任务脚本加载失败"
+        case "task": "请核对执行入口与依赖，再重新打开面板。"
         case "tool": "工具注册或执行失败"
         case "request": "请求处理脚本失败，已停止本次请求"
         case "output", "formatter": "响应处理或工具格式化失败"
@@ -595,6 +635,7 @@ enum StoryTavernBrowserRuntime {
         case "cardFields": "角色卡插件数据未能读取或保存，请核对原卡、讲者与字段权限"
         case "state": "脚本变量保存失败"
         case "messageState": "消息变量未保存，消息可能已被其他页面修改。"
+        case "pendingExtra": "本次发言的附加字段未能暂存，请核对写入该消息的脚本。"
         case "messageText": "不能把已有消息改成空白。这组修改未保存，请保留原文或填写新内容。"
         case "hearing": "该幕包含当前成员未亲历的消息，脚本不能改写原话或消息变量。"
         case "metadata": "聊天扩展数据未保存，可能已被其他页面修改。请核对当前内容后再操作。"
@@ -605,7 +646,7 @@ enum StoryTavernBrowserRuntime {
         }
     }
 
-    @MainActor static func recordEvent(_ dict: [String: Any], sessionID: UUID) {
+    @MainActor static func recordEvent(_ dict: [String: Any], sessionID: UUID, issue: StoryRequestDiagnostic.ScriptIssue? = nil) {
         guard let fired = dict["listeners"] as? Int, fired > 0,
               let failed = dict["failed"] as? Int, (0...fired).contains(failed) else { return }
         let event = dict["event"] as? String ?? ""
@@ -631,10 +672,12 @@ enum StoryTavernBrowserRuntime {
             phase = .scriptButton
             label = "自定义事件"
         }
+        let speaker = issue?.source == .plugin ? dict["pluginID"] as? String : nil
         StoryPluginExecutionLogCenter.shared.record(.init(
-            sessionID: sessionID, pluginID: "host-event", pluginName: "宿主事件",
+            sessionID: sessionID, pluginID: speaker.map { StoryPluginExecutionEntry.browserKey(for: $0) } ?? "host-event",
+            pluginName: "宿主事件",
             phase: phase, engine: .wkWebViewHost, status: failed > 0 ? .failed : .effective,
-            detailSummary: "\(label) · 已完成 \(fired - failed) 个回调，失败 \(failed) 个"
+            detailSummary: "\(label) · 已完成 \(fired - failed) 个回调，失败 \(failed) 个", scriptIssue: issue
         ))
     }
 
@@ -798,7 +841,25 @@ enum StoryTavernBrowserRuntime {
       const own = (a, k) => a != null && Object.prototype.hasOwnProperty.call(a,k);
       const copy = x => x == null ? x : JSON.parse(JSON.stringify(x));
       const stringify = v => v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v);
-      const report = (kind, id) => post({type:'runtimeIssue', kind, pluginID:String(id || 'host')});
+      const report = (kind, id, details) => post({type:'runtimeIssue', kind, pluginID:String(id || 'host'),...details});
+      // Never bridge exception text, a stack, a custom event name or a script
+      // body. Only callbacks bound by this page have a verifiable owner.
+      const listenerOwners=new WeakMap(), requestInputs=new WeakMap();
+      function failureReason(error) {
+        try {
+          switch(error?.name) {
+            case 'ReferenceError':return 'reference';
+            case 'TypeError':return 'type';
+            case 'SyntaxError':return 'syntax';
+          }
+        } catch (_) {}
+        return 'exception';
+      }
+      function scriptOwner(item) {
+        if(!item?.id)return {};
+        if(item.manual)return {scope:'manual'};
+        return {pluginID:item.id,scope:item.commands ? (item.scope || 'preset') : 'plugin'};
+      }
       const readOnlyHistory=!!config.rewinding;
       function rejectRewindEdit() {
         report('rewind','host');
@@ -914,19 +975,27 @@ enum StoryTavernBrowserRuntime {
         refreshBranchTags?.(data);
         refreshHostBindings('shouldWIAddPrompt');
       };
-      window.__yjReceiveMetadata=raw=>{
-        if (!raw || raw.revision===checkpoint.revision) return;
-        const incoming=decodeMetadata(raw);
+      window.__yjReceiveMetadata=(raw,onConflict)=>{
+        if (!raw) return;
+        // A mutation of the retained JS object does not change the native
+        // revision. At confirmation compare it with the last drained proposal.
+        const same=raw.revision===checkpoint.revision;
+        if (same && !onConflict) return;
+        const incoming=same ? checkpoint : decodeMetadata(raw);
         if (!incoming) return;
         let draft;
         try {draft=readMetadata();} catch (_) {}
-        const stale=!sameJSON(draft,checkpoint.data) && !sameJSON(draft,incoming.data);
+        const stale=!sameJSON(draft,checkpoint.data) && (same || !sameJSON(draft,incoming.data));
+        if (same && !stale) return;
         metadataEpoch++;
         metadataWrite=null;
         queuedMetadata=null;
         checkpoint=incoming;
         showMetadata(incoming.data);
-        if (stale) report('metadata','host');
+        if (stale) {
+          report('metadata','host',{cause:'changed'});
+          onConflict?.('metadata');
+        }
       };
       window.__yjReceiveMetadata(config.metadata);
       async function writeMetadata(epoch) {
@@ -981,6 +1050,11 @@ enum StoryTavernBrowserRuntime {
               const data=messageData(pendingRow);
               if (!sameJSON(messageBases.get(pendingRow),data)) writeMessage(pendingRow,data);
             } catch (_) { report('messageState','message'); }
+            if (!readOnlyHistory && !readOnlyMessage(pendingRow)) {
+              try {
+                if (!sameJSON(pendingExtraBase,pendingRow.extra)) await stagePendingExtra(pendingRow);
+              } catch (_) { report('pendingExtra','message'); }
+            }
           }
         }
         while (queuedChatSave || metadataWrite || pendingMessages.size || presetWrite || preferenceWrites.size || savePending) {
@@ -1000,7 +1074,17 @@ enum StoryTavernBrowserRuntime {
       const messageBases=new WeakMap();
       const heardRows=new WeakSet();
       const readOnlyMessage=row=>row?.is_hearing_projection===true || heardRows.has(row);
-      let pendingRow=null,pendingEditable=false;
+      let pendingRow=null,pendingEditable=false,pendingExtraBase;
+      async function stagePendingExtra(row) {
+        // ST scripts also store per-input data outside the variables object.
+        // Pin it to this proposal, never to a chat index or the previous swipe.
+        if (!dictionary(row.extra)) throw new TypeError();
+        const json=JSON.stringify(row.extra);
+        const receipt=await call({type:'savePendingExtra',turn_id:row.turn_id,
+          previous:JSON.stringify(pendingExtraBase),json});
+        if (!receipt?.saved || row!==pendingRow) throw new Error();
+        pendingExtraBase=JSON.parse(json);
+      }
       const pendingUser=row=>!!pendingRow && row===pendingRow;
       const messageScope = o => (typeof o==='string' ? o : o?.type)==='message';
       const messageKey = row => row?.turn_id && !row.is_system && row.sequence!==0
@@ -1357,15 +1441,30 @@ enum StoryTavernBrowserRuntime {
           throw new Error('Pending input is read-only or empty');
         }
       }
-      function stagePending(incoming,editable) {
+      function stagePending(incoming,editable,onConflict) {
         pendingEditable=!!editable;
         if (!incoming?.turn_id || !incoming.is_user || incoming.is_system || !incoming.sequence) {
           pendingRow=null;
+          pendingExtraBase=undefined;
           return -1;
         }
         const chat=getContext().chat;
         const existing=messageByKey(messageKey(incoming));
         if (existing && existing===pendingRow && existing.mes===incoming.mes && readOnlyMessage(existing)===readOnlyMessage(incoming)) {
+          // A delayed timer can edit the page's object in place while the
+          // player is reviewing the proposal. Don't import it into the next
+          // phase as if the player had previewed that change.
+          if (!editable && !readOnlyHistory && !readOnlyMessage(existing)) {
+            const extra=incoming.extra || {};
+            if (!sameJSON(existing.extra,extra)) {
+              if (!sameJSON(existing.extra,pendingExtraBase)) {
+                report('pendingExtra','message',{cause:'changed'});
+                onConflict?.('pendingExtra');
+              }
+              existing.extra=copy(extra);
+            }
+            pendingExtraBase=copy(extra);
+          }
           if (!pendingMessages.has(messageKey(existing)) && !sameJSON(existing.data,incoming.data || {})) {
             existing.data=messageData(incoming);
             messageBases.set(existing,messageData(incoming));
@@ -1374,6 +1473,7 @@ enum StoryTavernBrowserRuntime {
         }
         const id=existing?chat.indexOf(existing):chat.length;
         const row=pendingRow=bindMessage({...incoming,id,message_id:id});
+        pendingExtraBase=copy(row.extra);
         let text=String(row.mes ?? row.message ?? '');
         const set=value=>{
           if (value===text) return;
@@ -1632,10 +1732,11 @@ enum StoryTavernBrowserRuntime {
         const keyOf=mode?canonicalEventName:value=>value==null?'':String(value);
         const relayName=key=>key==='chat_id_changed'?'chat_changed':
           key==='GENERATION_AFTER_COMMANDS'?'generation_after_commands':key;
-        const trace=(key,count,failed)=>{
+        const trace=(key,count,failed,details)=>{
           if(!mode || !count || key==='stream_token_received')return;
-          post({type:'eventReceipt',event:trusted.has(key)?relayName(key):'custom',listeners:count,failed});
+          post({type:'eventReceipt',event:trusted.has(key)?relayName(key):'custom',listeners:count,failed,...details});
         };
+        const failure=(fn,error)=>({...listenerOwners.get(fn),cause:failureReason(error)});
         function subscribe(name,handler,placement) {
           const key=keyOf(name);
           if(!key || typeof handler!=='function')return noop;
@@ -1673,13 +1774,14 @@ enum StoryTavernBrowserRuntime {
               return handler.apply(source,args);
             };
             item.invoke.listener=handler;
+            if(listenerOwners.has(handler))listenerOwners.set(item.invoke,listenerOwners.get(handler));
           }
           group.add(item);
           if(placement==='first')list.unshift(item.invoke);else list.push(item.invoke);
           if(replayable(key) && cached.has(key)) {
-            const failed=()=>trace(key,1,1);
+            const failed=error=>trace(key,1,1,failure(item.invoke,error));
             try {Promise.resolve(item.invoke.apply(source,cached.get(key))).catch(failed);}
-            catch (_) {failed();}
+            catch (error) {failed(error);}
           }
           return stop;
         }
@@ -1711,28 +1813,55 @@ enum StoryTavernBrowserRuntime {
             try {post({type:'inlineEvent',event:key,args});} catch (_) {}
           }
         }
+        // Only the four mutable request events need a per-listener snapshot.
+        // Share strings (including long prompts and images) instead of
+        // serializing the entire request for each listener.
+        function requestSnapshot(value) {
+          if(!value || typeof value!=='object')return value;
+          if(Array.isArray(value))return value.map(requestSnapshot);
+          const result=Object.create(null);
+          for(const key of Object.keys(value))result[key]=requestSnapshot(value[key]);
+          return result;
+        }
         async function deliver(name,args) {
           const key=keyOf(name), list=(table[key] || []).slice();
-          let failed=0;
+          const audit=mode==='resident' && requestInputs.get(args[0]);
+          let failed=0,first;
           for(const fn of list) {
-            try {await fn.apply(source,args);} catch (_) {failed++;}
+            let before;
+            if(audit)try {before=requestSnapshot(args[0]);} catch (_) {}
+            try {await fn.apply(source,args);} catch (error) {
+              failed++;
+              const detail=failure(fn,error);
+              first ||= detail;
+              if(audit) {
+                audit.failed=true;
+                let unchanged=false;
+                try {unchanged=sameJSON(before,args[0]);} catch (_) {}
+                if(!unchanged && !audit.partial) {
+                  audit.partial=true;
+                  first={...detail,partial:true};
+                }
+              }
+            }
           }
-          trace(key,list.length,failed);
+          trace(key,list.length,failed,first);
         }
         // Despite its historical name emitAndWait starts every listener in
         // the same turn. Only the error receipt waits for returned promises.
         function emitAndWait(name,...args) {
           const key=keyOf(name), list=(table[key] || []).slice(), pending=[];
-          let failed=0;
+          let failed=0,first;
           for(const fn of list) {
+            const rejected=error=>{failed++;first ||= failure(fn,error);};
             try {
               const result=fn.apply(source,args);
-              if(result && typeof result.then==='function')pending.push(Promise.resolve(result).catch(()=>{failed++;}));
-            } catch (_) {failed++;}
+              if(result && typeof result.then==='function')pending.push(Promise.resolve(result).catch(rejected));
+            } catch (error) {rejected(error);}
           }
           announce(key,args);
-          if(pending.length)void Promise.all(pending).then(()=>trace(key,list.length,failed));
-          else trace(key,list.length,failed);
+          if(pending.length)void Promise.all(pending).then(()=>trace(key,list.length,failed,first));
+          else trace(key,list.length,failed,first);
         }
         Object.assign(source,{autoFireAfterEmit:replayNames,autoFireLastArgs:cached,
           on:(name,fn)=>subscribe(name,fn,'on'),once:(name,fn)=>subscribe(name,fn,'once'),
@@ -1780,7 +1909,7 @@ enum StoryTavernBrowserRuntime {
         installEmitter(events,[types.APP_INITIALIZED,types.APP_READY],mode);
       }
       window.__stScriptModule.EventEmitter=EventEmitter;
-      function helperEvents(active,receiver=()=>events) {
+      function helperEvents(active,receiver=()=>events,owner) {
         const scoped=typeof active==='function', owned=new Map();
         const enabled=()=>!scoped || active();
         const unsubscribe=(name,fn,firstOnly=false)=>{
@@ -1831,6 +1960,7 @@ enum StoryTavernBrowserRuntime {
             return fn.apply(receiver(),args);
           }:fn;
           if(record.wrapped!==fn)record.wrapped.listener=fn;
+          if(owner)listenerOwners.set(record.wrapped,scriptOwner(owner));
           group.add(record);
           const register=events[method] || events.on;
           const result=register.call(events,name,record.wrapped);
@@ -1861,8 +1991,8 @@ enum StoryTavernBrowserRuntime {
         };
       }
       const eventAPI=helperEvents();
-      function scriptEvents(active) {
-        const listeners=helperEvents(active,()=>source);
+      function scriptEvents(active,owner) {
+        const listeners=helperEvents(active,()=>source,owner);
         const source={...events,on:listeners.eventOn,once:listeners.eventOnce,
           off:listeners.eventOff,removeListener:listeners.eventRemoveListener,
           makeFirst:listeners.eventMakeFirst,makeLast:listeners.eventMakeLast,
@@ -1875,7 +2005,7 @@ enum StoryTavernBrowserRuntime {
         const bindings=moduleBindings.get(digest);
         if(!bindings)return shared;
         if(!bindings.modules) {
-          const {listeners,source}=scriptEvents(bindings.active);
+          const {listeners,source}=scriptEvents(bindings.active,bindings.owner);
           bindings.stops.add(listeners.eventClearAll);
           bindings.context=()=>({...baseContext(),eventSource:source});
           bindings.source=source;
@@ -1979,8 +2109,18 @@ enum StoryTavernBrowserRuntime {
         post({type:'setProps',name:target.id,scope:ref.scope,props:edits});
         return true;
       }
-      function sourceOf(t) {
-        return String(t.commands || '').replace(/^[\s\S]*?<<taskjs>>/i,'').replace(/<<\/taskjs>>\s*$/i,'').trim();
+      function executeTask(item,rewritten) {
+        // Import rewriting applies to the body. The commands outside it
+        // belong to this same task, in both automatic and manual runs.
+        const raw=String(item.commands || '');
+        const open=/<<taskjs>>/i.exec(raw);
+        if(!open)return execute(item,rewritten ?? raw);
+        const tail=raw.slice(open.index+open[0].length);
+        const block=/^([\s\S]*)<<\/taskjs>>([\s\S]*)$/i.exec(tail);
+        if(!block)return execute(item,rewritten ?? tail.trim());
+        return execute(item,rewritten ?? block[1].trim(),{
+          before:raw.slice(0,open.index).trim(),after:block[2].trim()
+        });
       }
       async function runTask(name,scope,manual=true) {
         const ref = find(name,scope);
@@ -1995,7 +2135,7 @@ enum StoryTavernBrowserRuntime {
           if (!/<<taskjs>>/i.test(t.commands || '')) {
             return await taskGeneration({type:'runTask',name:t.id,scope:ref.scope},{...t,scope:ref.scope});
           }
-          return await execute({...t,manual},t.browserSource || sourceOf(t));
+          return await executeTask({...t,manual},t.browserSource);
         } finally { activeTasks.delete(key); }
       }
       window.XBTasks = {list:scope=>refs.filter(r=>!scope || r.scope===scope), find,setProps,run:runTask,
@@ -3069,7 +3209,7 @@ enum StoryTavernBrowserRuntime {
         };
         if(frame)frame.realm.__yjImportHost=args.__yjImportHost;
       }
-      async function execute(item,src) {
+      async function execute(item,src,commands) {
         if (item.manual) window.__xbManualRunTasks['task:'+item.id] = Date.now();
         {
           const aliases=variableAPI(item);
@@ -3101,7 +3241,7 @@ enum StoryTavernBrowserRuntime {
           // Only another run of this task replaces its bindings. A loose
           // extension with the same ID has a separate installation identity.
           const bindings=frame || beginBindings(item.commands || item.helper?contextKey(item.scope,item.id):item);
-          const {listeners,source}=scriptEvents(bindings.active);
+          const {listeners,source}=scriptEvents(bindings.active,item);
           bindings.stops.add(listeners.eventClearAll);
           const scoped={...helper,...aliases,...listeners,triggerSlash:script,generateRaw,generate:generateRaw,generateQuietPrompt:generateRaw};
           const ownSlash={executeSlashCommands:script,processCommands:message=>processCommands(message,script),
@@ -3170,15 +3310,35 @@ enum StoryTavernBrowserRuntime {
             // An exported gzip loader is often a small preamble followed by a
             // bare async IIFE. Preserve the Script completion value so startup
             // waits for its decode and indirect eval, without executing it twice.
-            const iife=gzip && /\(\s*async\s+function(?:\s+[\w$]+)?\s*\(/.test(src) && /\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(src);
-            const body=iife?'return await eval('+JSON.stringify(src)+');':'return await (async function(){\n'+src+'\n}).call(window);';
-            const fn=new Build(...Object.keys(args),body);
-            return await fn(...Object.values(args));
+            const compile=code=>{
+              const iife=gzip && /\(\s*async\s+function(?:\s+[\w$]+)?\s*\(/.test(code) && /\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(code);
+              const body=iife?'return await eval('+JSON.stringify(code)+');':'return await (async function(){\n'+code+'\n}).call(window);';
+              return new Build(...Object.keys(args),body);
+            };
+            // A literal pair of tags inside valid JS is still just text.
+            // Compile all blocks before running the first command.
+            let steps;
+            try {steps=[compile(src)];}
+            catch (error) {
+              if(!commands || error.name!=='SyntaxError')throw error;
+              const blocks=src.split(/<<\/taskjs>>([\s\S]*?)<<taskjs>>/i);
+              if(blocks.length===1)throw error;
+              steps=blocks.map((part,i)=>i%2?part.trim():compile(part.trim()));
+            }
+            if(commands?.before)steps.unshift(commands.before);
+            if(commands?.after)steps.push(commands.after);
+            let result;
+            for(const step of steps) {
+              if(!bindings.active())throw abortError();
+              if(typeof step==='function')result=await step(...Object.values(args));
+              else if(step)result=await script(step);
+            }
+            return result;
           } catch (error) {bindings.close();throw error;}
         }
       }
 
-      const ambiguousTools=new Set();
+      const ambiguousTools=new Set(), presetTools=new WeakSet();
       function registerFunctionTool(def,description,parameters,action) {
         if(typeof def==='string')def={name:def,description,parameters,action};
         if (!def || !def.name || typeof def.action !== 'function') throw new Error('Missing tool handler');
@@ -6579,7 +6739,8 @@ enum StoryTavernBrowserRuntime {
       const presetProtocol=Symbol('preset protocol');
       function createGenerationParameters(settings,model,type,messages,options={},kind) {
         const state=settings || chatSettings();
-        const inactive=config.inactivePresetSamplers?.[kind ?? state.yj_model_binding?.kind];
+        const protocol=kind ?? state.yj_model_binding?.kind;
+        const inactive=config.inactivePresetSamplers?.[protocol];
         if(!Array.isArray(messages))throw new TypeError('Expected chat messages');
         const data={messages:copy(messages),model:model || getChatCompletionModel(state),
           chat_completion_source:state.chat_completion_source || 'openai',stream:!!state.stream_openai && type!=='quiet'};
@@ -6588,6 +6749,9 @@ enum StoryTavernBrowserRuntime {
           const value=state[alias] ?? state[key];
           if(typeof value==='number' && Number.isFinite(value) && inactive?.[key]!==value)data[key]=value;
         }
+        const effort=state.reasoning_effort;
+        if(protocol!=='gemini' && typeof effort==='string' && !['','auto','off','none'].includes(effort.toLowerCase()))
+          data.reasoning_effort=effort;
         const stops=getCustomStoppingStrings();
         if(stops.length)data.stop=stops;
         if(options.jsonSchema)data.json_schema=copy(options.jsonSchema);
@@ -9818,9 +9982,12 @@ enum StoryTavernBrowserRuntime {
                         formatMessage:f.formatMessageBody ? new AsyncFunction('args',f.formatMessageBody) : null};
             if(Array.isArray(f.parameters))formParameters.set(definition.parameters,f.parameters);
           }
-          if (definition) registerFunctionTool(definition);
+          if (definition) {
+            registerFunctionTool(definition);
+            presetTools.add(definition);
+          }
           else if (!tools.has(binding.resolvedName)) throw new Error('Missing tool');
-        } catch (_) {report('tool',id);}
+        } catch (error) {report('tool','SPreset',{scope:'processor',cause:failureReason(error)});}
       }
       const liveRequestHooks = () => {
         const map=events.events || {};
@@ -9857,7 +10024,7 @@ enum StoryTavernBrowserRuntime {
         return typeof result==='string'?result:typeof result?.output==='string'?result.output:
           typeof result?.content==='string'?result.content:fallback;
       }
-      async function prepareRequest(request,reply=standalone=newReply(),boundNativeNames) {
+      async function prepareRequest(request,reply=standalone=newReply(),boundNativeNames,turnID) {
         let req=copy(request);
         applyPluginMacros(req.messages);
         const context=baseContext(), nominal=Number(context.maxContext ?? context.chatCompletionSettings?.openai_max_context);
@@ -9872,7 +10039,7 @@ enum StoryTavernBrowserRuntime {
           const hook=typeof exports?.[name]==='function' ? exports[name] :
             Object.prototype.hasOwnProperty.call(window,name) ? window[name] : undefined;
           if (typeof hook!=='function') {
-            if (!registration.missing) report('interceptor',id);
+            if (!registration.missing) report('interceptor',id,{scope:'plugin',cause:'missing'});
             registration.missing=true;
             continue;
           }
@@ -9889,27 +10056,47 @@ enum StoryTavernBrowserRuntime {
               if (mes!==undefined && (rest.content===undefined || (was && rest.content===was.content))) rest.content=mes;
               return rest;
             });
-          } catch (_) {report('interceptor',id);throw new Error('Interceptor failed');}
+          } catch (error) {
+            report('interceptor',id,{scope:'plugin',cause:failureReason(error)});
+            throw new Error('Interceptor failed');
+          }
           if (stopImmediately) break;
         }
         if (cancelled) throw new Error('Generation aborted');
+        async function requestEvent(type,payload,...args) {
+          if(!turnID)return events.emit(type,payload,...args);
+          const audit={};
+          requestInputs.set(payload,audit);
+          try {await events.emit(type,payload,...args);}
+          finally {requestInputs.delete(payload);}
+          if(!audit.failed)return;
+          // A failed observer is isolated from subsequent processors only
+          // after the host has checked this event's own staged writes.
+          checkReply(reply);
+          if(audit.partial)throw new Error('Incomplete request event');
+          await drainWrites(true);
+          checkReply(reply);
+          if(!await call({type:'requestEventBoundary',turnReqId:turnID}))
+            throw new Error('Incomplete request event');
+          checkReply(reply);
+        }
         if (types.GENERATE_BEFORE_COMBINE_PROMPTS) {
           const payload={chat:req.messages,dryRun:false};
-          await events.emit(types.GENERATE_BEFORE_COMBINE_PROMPTS,payload);
+          await requestEvent(types.GENERATE_BEFORE_COMBINE_PROMPTS,payload);
           if (Array.isArray(payload.chat)) req.messages=payload.chat;
         }
         if (types.CHAT_COMPLETION_PROMPT_READY) {
           const ready={chat:req.messages,dryRun:false};
-          await events.emit(types.CHAT_COMPLETION_PROMPT_READY,ready);
+          await requestEvent(types.CHAT_COMPLETION_PROMPT_READY,ready);
           if (Array.isArray(ready.chat)) req.messages=ready.chat;
         }
         if (types.GENERATE_AFTER_DATA) {
           const data={prompt:req.messages};
-          await events.emit(types.GENERATE_AFTER_DATA,data,false);
+          await requestEvent(types.GENERATE_AFTER_DATA,data,false);
           if (!Array.isArray(data.prompt)) throw new Error('Expected chat messages in prompt');
           req.messages=data.prompt;
         }
-        if (types.CHAT_COMPLETION_SETTINGS_READY) await events.emit(types.CHAT_COMPLETION_SETTINGS_READY,req);
+        if (types.CHAT_COMPLETION_SETTINGS_READY) await requestEvent(types.CHAT_COMPLETION_SETTINGS_READY,req);
         const legacy=body=>body.functions!=null || body.function_call!=null;
         const disabled=body=>body.tool_choice==='none' || body.function_call==='none';
         const checkFormat=body=>{
@@ -9933,12 +10120,17 @@ enum StoryTavernBrowserRuntime {
         const beforeFinal=declared(req);
         const final=processors.FinalRequestProcessing;
         if (final?.enabled && final.script?.trim()) {
+          let invalid=false;
           try {
             const payload={request:req,context:baseContext()};
             const result=await processHook(final.script,payload,['request','context']);
             req=result?.request ?? result ?? payload.request;
-            if (!req || typeof req!=='object' || !Array.isArray(req.messages)) throw new Error('Invalid request draft');
-          } catch (_) {report('request','SPreset');throw new Error('Request processor failed');}
+            invalid=!req || typeof req!=='object' || !Array.isArray(req.messages);
+            if (invalid) throw new Error('Invalid request draft');
+          } catch (error) {
+            report('request','SPreset',{scope:'processor',cause:invalid?'invalidResult':failureReason(error)});
+            throw new Error('Request processor failed');
+          }
         }
         checkReply(reply);
         checkFormat(req);
@@ -9998,8 +10190,9 @@ enum StoryTavernBrowserRuntime {
           reply.visible=reply.incremental && !replace ? reply.visible+value : value;
           reply.raw=raw;
           return reply.visible;
-        } catch (_) {
+        } catch (error) {
           checkReply(reply);
+          reply.outputIssue={pluginID:'SPreset',scope:'processor',cause:failureReason(error)};
           throw new Error('Output processor failed');
         }
       }
@@ -10047,7 +10240,12 @@ enum StoryTavernBrowserRuntime {
             results.push({id:call.id,name:call.name,arguments:call.arguments,args,result,formatted,stealth:tool.stealth===true,
                           type:'function',function:{name:call.name,arguments:call.arguments}});
             handled.push(call.id);
-          } catch (_) {checkReply(reply);report('tool','SPreset');throw new Error('Tool failed');}
+          } catch (error) {
+            checkReply(reply);
+            reply.outputIssue={kind:'tool',cause:failureReason(error),
+              ...(presetTools.has(tool)?{pluginID:'SPreset',scope:'processor'}:{})};
+            throw new Error('Tool failed');
+          }
         }
         const formatter=cfg.toolCallFormatter;
         const visible=results.filter(r=>!r.stealth).map(r=>stringify(r.formatted || r.result)).filter(Boolean);
@@ -10059,7 +10257,11 @@ enum StoryTavernBrowserRuntime {
               ['tool_calls','content','output','request','context']);
             output=processedText(rendered,null);
             if (output===null) throw new Error('Invalid formatter result');
-          } catch (_) {checkReply(reply);report('formatter','SPreset');throw new Error('Formatter failed');}
+          } catch (error) {
+            checkReply(reply);
+            reply.outputIssue={kind:'formatter',pluginID:'SPreset',scope:'processor',cause:failureReason(error)};
+            throw new Error('Formatter failed');
+          }
         } else output=defaultText;
         return {text:await renderOutput(reply,output,results,true),handled};
       }
@@ -10658,7 +10860,11 @@ enum StoryTavernBrowserRuntime {
       }
       async function load(item) {
         const batch={source:String(item.name || item.id || ''),keys:[],macros:[]};
-        if(item.moduleURL && item.digest)moduleBindings.set(item.digest,beginBindings(item));
+        if(item.moduleURL && item.digest) {
+          const bindings=beginBindings(item);
+          bindings.owner=item;
+          moduleBindings.set(item.digest,bindings);
+        }
         let completed=false;
         registrationBatch=batch;
         try {
@@ -10695,8 +10901,7 @@ enum StoryTavernBrowserRuntime {
                 reason=({_: 'missingLodash', Popper:'missingPopper', hljs:'missingHighlight'})[symbol];
             }
           } catch (_) {}
-          if (reason) post({type:'runtimeIssue',kind,reason,pluginID:item.id});
-          else report(kind,item.id);
+          report(kind,item.id,{scope:'plugin',cause:failureReason(error),...(reason?{reason}:{})});
         }
         finally {
           registrationBatch=null;
@@ -10760,7 +10965,8 @@ enum StoryTavernBrowserRuntime {
           const t=ref.task;
           if (!t.autoRuns || !t.commands) continue;
           if (t.helper || t.presetStart || ['chat_changed','plugin_init','app_ready'].includes(t.triggerTiming)) {
-            try {await runTask(t.id,ref.scope,false);} catch(_){report('load',t.id);}
+            try {await runTask(t.id,ref.scope,false);}
+            catch(error){report('load',t.id,{scope:ref.scope,cause:failureReason(error)});}
           }
         }
       }
@@ -10773,23 +10979,23 @@ enum StoryTavernBrowserRuntime {
           if (turnID && completed.get(key)===turnID) continue;
           completed.set(key,turnID);
           try {await runTask(item.id,item.scope,false);}
-          catch (_) {report('task',item.id);}
+          catch (error) {report('task',item.id,{scope:item.scope,cause:failureReason(error)});}
         }
       }
       if (config.manual || !items.length) installPanelAPI();
-      const runtime={boot,runTask,runDue,execute,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
-        pluginSettings:settingsPanel.exchange,pauseSettings:settingsPanel.pause,
+      const runtime={boot,runTask,runDue,execute,executeTask,setPanelPresented,prepareRequest,newReply,processPartial,processReply,hasRequestWork,hasOutputProcessor,resetTaskOutputs,
+        pluginSettings:settingsPanel.exchange,pauseSettings:settingsPanel.pause,failureReason,
         stopSettings:settingsPanel.stop,revealSettings:settingsPanel.reveal,
         drainWrites,savePreferences:()=>savePreferences(),stagePending,lockPending,resumeSetup,announceExtras,announceSettings,refreshHostBindings,
         beginGroupGeneration,endGroupGeneration,beginHostGeneration,completeHostGeneration,receiveSharedPersonas,receiveCharacterEpoch,
         beginHostTransfer,endHostTransfer,recordHostStatus,
         selectedItem:id=>items.find(item=>item.id===id) || find(id)?.task || {id,scope:'preset'},
         toolNames:()=>config.toolMode===false?[]:Array.from(tools.keys()),
-        refresh:(catalogSnapshot,snapshot,persona)=>{
+        refresh:(catalogSnapshot,snapshot,persona,onConflict)=>{
           refreshVariables('chat');
           refreshVariables('global');
           refreshHostBindings('online_status','shouldWIAddPrompt');
-          window.__yjReceiveMetadata(snapshot);
+          window.__yjReceiveMetadata(snapshot,onConflict);
           powerUser.persona_description=persona ?? catalogSnapshot?.personaDescription ?? powerUser.persona_description;
           if (catalogSnapshot && presetCatalog?.presetRegexOwner!==catalogSnapshot.presetRegexOwner) {
             presetCatalog=catalogSnapshot;
