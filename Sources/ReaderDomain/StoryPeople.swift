@@ -372,6 +372,51 @@ public enum StoryPeople {
         default: break
         }
     }
+
+    /// Manually merges a duplicate or former-title character record (`sourceID`) into `targetID`,
+    /// preserving the old name as an alias, backfilling empty visual/dossier facts without
+    /// overwriting locked target fields, and re-pointing other characters' bonds to `targetID`.
+    @discardableResult
+    public static func merge(sourceID: UUID, into targetID: UUID, turn: Int = 0,
+                             in sheets: inout [StoryCharacterVisualSheet]) -> StoryCharacterVisualSheet? {
+        guard sourceID != targetID,
+              let sourceIndex = sheets.firstIndex(where: { $0.id == sourceID }),
+              let targetIndex = sheets.firstIndex(where: { $0.id == targetID }),
+              !sheets[sourceIndex].isProtagonist else { return nil }
+        let source = sheets[sourceIndex]
+        var target = sheets[targetIndex]
+
+        let candidateAliases = [source.name] + source.aliases
+        for raw in candidateAliases {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !matches(key(clean), target) else { continue }
+            target.aliases.append(clean)
+        }
+        if target.appearanceTokens.isEmpty { target.appearanceTokens = source.appearanceTokens }
+        if target.outfitTokens.isEmpty { target.outfitTokens = source.outfitTokens }
+        if target.weaponAndPropsTokens.isEmpty { target.weaponAndPropsTokens = source.weaponAndPropsTokens }
+        if target.roleTag.isEmpty { target.roleTag = source.roleTag }
+        if target.notes.isEmpty { target.notes = source.notes }
+        if target.portraitDisplayPath == nil && source.portraitDisplayPath != nil {
+            target.portraitImagePath = source.portraitImagePath
+            target.portrait = source.portrait
+        }
+        target.dossier.merge(from: source.dossier, excludingSelf: target.id)
+        target.dossier.remember(turn: max(0, turn), origin: .player,
+                                changes: ["合并档案 · " + source.name], reason: "玩家手动合并重复角色")
+        target.effectiveTurnIndex = max(target.effectiveTurnIndex, max(0, turn))
+        target.automaticTurn = nil
+        sheets[targetIndex] = target
+
+        for i in sheets.indices where sheets[i].id != sourceID && sheets[i].id != targetID {
+            if let bond = sheets[i].dossier.relations.removeValue(forKey: sourceID),
+               sheets[i].dossier.relations[targetID] == nil {
+                sheets[i].dossier.relations[targetID] = bond
+            }
+        }
+        sheets.removeAll { $0.id == sourceID }
+        return target
+    }
 }
 
 extension StoryPersonDossier {

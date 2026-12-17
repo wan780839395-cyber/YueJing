@@ -1013,6 +1013,24 @@ public enum StoryCharacterVisualStore {
         }
     }
 
+    @discardableResult
+    public static func mergePerson(sessionID: UUID, sourceID: UUID, into targetID: UUID,
+                                   turn: Int, defaults: UserDefaults = .standard) throws -> StoryCharacterVisualSheet {
+        let merged = try lock.withLock {
+            let key = storageKey(for: sessionID)
+            var list = try editableList(sessionID: sessionID, defaults: defaults)
+            guard let result = StoryPeople.merge(sourceID: sourceID, into: targetID, turn: turn, in: &list) else {
+                throw EditFailure.changed
+            }
+            let portraitKey = PortraitKey(session: sessionID, character: sourceID)
+            if reservations.active[portraitKey] != nil { reservations.active[portraitKey] = "" }
+            StoryTurnHistory.save(list, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
+            return result
+        }
+        postChanges(sessionID: sessionID, ids: [sourceID, targetID], candidates: [], defaults: defaults)
+        return merged
+    }
+
     public static func clear(sessionID: UUID, defaults: UserDefaults = .standard) {
         lock.withLock {
             invalidatePortraitsLocked(sessionID: sessionID)
@@ -1026,12 +1044,50 @@ public enum StoryCharacterVisualStore {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return [] }
         let visible = sheets.filter { $0.dossier.isKnown }
-        let claimed = StoryPeople.mentionedIDs(in: visible, context: trimmedPrompt)
+        var claimed = StoryPeople.mentionedIDs(in: visible, context: trimmedPrompt)
+        // Pinyin/romanized fallback so English image prompts still bind Chinese-named characters uniquely.
+        if !visible.isEmpty {
+            let lowerPrompt = trimmedPrompt.lowercased()
+            let hasLatin = lowerPrompt.unicodeScalars.contains { ($0.value >= 97 && $0.value <= 122) }
+            if hasLatin {
+                var romanizedOwners: [String: Set<UUID>] = [:]
+                for sheet in visible {
+                    for term in sheet.matchTerms {
+                        for roman in romanizedVariants(for: term) {
+                            romanizedOwners[roman, default: []].insert(sheet.id)
+                        }
+                    }
+                }
+                for (roman, owners) in romanizedOwners where owners.count == 1 {
+                    guard let owner = owners.first, !claimed.contains(owner) else { continue }
+                    let escaped = NSRegularExpression.escapedPattern(for: roman)
+                    if lowerPrompt.range(of: "(?<![a-z0-9])\(escaped)(?![a-z0-9])", options: .regularExpression) != nil {
+                        claimed.insert(owner)
+                    }
+                }
+            }
+        }
         return visible.filter { sheet in
             guard sheet.locked, !sheet.combinedDescriptor.isEmpty || sheet.portraitDisplayPath != nil
                     || !sheet.dossier.appearanceDescription.isEmpty || !sheet.dossier.identityDescription.isEmpty else { return false }
             return claimed.contains(sheet.id)
         }
+    }
+
+    private static func romanizedVariants(for term: String) -> [String] {
+        let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) else { return [] }
+        guard let latin = clean.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false)?
+            .lowercased() else { return [] }
+        let parts = latin.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return [] }
+        let spaced = parts.joined(separator: " ")
+        let compact = parts.joined()
+        var variants: [String] = []
+        if spaced.count >= 3 { variants.append(spaced) }
+        if compact.count >= 3 && compact != spaced { variants.append(compact) }
+        return variants
     }
 
     public static func applyConsistency(
@@ -1329,8 +1385,21 @@ extension StoryCharacterVisualStore {
         -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
         let matched = matchedSheets(for: prompt, in: sheets)
         let ranked: [(index: Int, position: String.Index, path: String?)] = matched.enumerated().map { index, sheet in
-            let hits: [String.Index] = sheet.matchTerms.compactMap { term in
+            var hits: [String.Index] = sheet.matchTerms.compactMap { term in
                 prompt.range(of: term, options: .caseInsensitive)?.lowerBound
+            }
+            if hits.isEmpty {
+                let lowerPrompt = prompt.lowercased()
+                for term in sheet.matchTerms {
+                    for roman in romanizedVariants(for: term) {
+                        if let range = lowerPrompt.range(of: roman) {
+                            let offset = lowerPrompt.distance(from: lowerPrompt.startIndex, to: range.lowerBound)
+                            if let pos = prompt.index(prompt.startIndex, offsetBy: offset, limitedBy: prompt.endIndex) {
+                                hits.append(pos)
+                            }
+                        }
+                    }
+                }
             }
             let position = hits.min() ?? prompt.endIndex
             return (index, position, sheet.portraitDisplayPath)

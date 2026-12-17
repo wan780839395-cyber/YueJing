@@ -130,6 +130,9 @@ struct StoryWorldIntelCard: View {
     let errorMessage: String?
     let appearance: LibraryAppearance
     let onDeconstruct: () -> Void
+    var onExportWorldBook: (() -> Void)? = nil
+    var isExportingWorldBook: Bool = false
+    var worldBookExportNotice: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -224,6 +227,43 @@ struct StoryWorldIntelCard: View {
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if !result.exclusiveTraits.isEmpty {
+                        Text("已生成 \(result.exclusiveTraits.count) 个本书专属特质与 \(result.keepsakes.count) 件专属奇物（可在第 4 步直接选用或盲盒抽取）。")
+                            .font(.caption2)
+                            .foregroundStyle(appearance.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !result.worldBookDrafts.isEmpty, let onExportWorldBook {
+                        HStack(spacing: 8) {
+                            Button(action: onExportWorldBook) {
+                                HStack(spacing: 5) {
+                                    if isExportingWorldBook {
+                                        ProgressView().controlSize(.mini).tint(appearance.accent)
+                                    } else {
+                                        Image(systemName: "books.vertical.fill")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    Text(isExportingWorldBook ? "正在导入世界书…" : "一键生成防剧透世界书（\(result.worldBookDrafts.count) 条）")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(appearance.accentSoft, in: Capsule())
+                                .frame(minHeight: 36)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isExportingWorldBook)
+                            .accessibilityIdentifier("story.setup.exportWorldBook")
+                        }
+                        .padding(.top, 2)
+                    }
+                    if let worldBookExportNotice {
+                        Text(worldBookExportNotice)
+                            .font(.caption2)
+                            .foregroundStyle(appearance.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } else if !isLoading {
                 Text("在第一步开启自动联网拆书，或在这里手动获取本书的角色与世界推荐。")
@@ -249,6 +289,7 @@ struct StoryWorldIntelCard: View {
 struct StoryCharacterTraitsBuildPanel: View {
     let difficulty: StoryCharacterDifficulty
     let ledger: StoryCharacterBuildLedger
+    var exclusiveTraits: [StoryCharacterTrait] = []
     @Binding var pickedTraits: [StoryCharacterTrait]
     @Binding var rolledTraits: [StoryCharacterTrait]
     @Binding var rollTicketsSpent: Int
@@ -256,6 +297,7 @@ struct StoryCharacterTraitsBuildPanel: View {
     let appearance: LibraryAppearance
 
     @State private var selectedTier: StoryTraitTier? = nil
+    @State private var selectedCategory: String? = nil
     @State private var searchText: String = ""
     @State private var activeOffer: StoryBuildRollEngine.TraitRollOffer? = nil
     @State private var noticeMessage: String? = nil
@@ -264,6 +306,26 @@ struct StoryCharacterTraitsBuildPanel: View {
         appearance.isDarkSurface
             ? Color(red: 0.87, green: 0.72, blue: 0.42)
             : Color(red: 0.62, green: 0.44, blue: 0.16)
+    }
+
+    private var mergedCatalog: [StoryCharacterTrait] {
+        var seen = Set<String>()
+        var result: [StoryCharacterTrait] = []
+        for item in exclusiveTraits + StoryCharacterTraitCatalog.all {
+            if seen.insert(item.id).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    private var availableCategories: [String] {
+        var list: [String] = []
+        if !exclusiveTraits.isEmpty { list.append("本书专属") }
+        for cat in StoryCharacterTraitCatalog.allCategories where !list.contains(cat) {
+            list.append(cat)
+        }
+        return list
     }
 
     private var ownedIDs: Set<String> {
@@ -276,8 +338,9 @@ struct StoryCharacterTraitsBuildPanel: View {
 
     private var filteredCatalog: [StoryCharacterTrait] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return StoryCharacterTraitCatalog.all.filter { trait in
+        return mergedCatalog.filter { trait in
             if let selectedTier, trait.tier != selectedTier { return false }
+            if let selectedCategory, trait.category != selectedCategory { return false }
             if !query.isEmpty {
                 return trait.name.localizedCaseInsensitiveContains(query)
                     || trait.summary.localizedCaseInsensitiveContains(query)
@@ -302,7 +365,8 @@ struct StoryCharacterTraitsBuildPanel: View {
         if let offer = StoryBuildRollEngine.rollTraits(
             excluding: ownedIDs,
             negativeCount: negativeCount,
-            ledger: ledger
+            ledger: ledger,
+            catalog: mergedCatalog
         ) {
             rollTicketsSpent += offer.chargedTickets
             activeOffer = offer
@@ -318,7 +382,7 @@ struct StoryCharacterTraitsBuildPanel: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("分级特质（\(StoryCharacterTraitCatalog.all.count) 项 · 短板最多 \(StoryCharacterBuildLedger.maxNegativeTraits) 个）")
+                    Text("分级特质（\(mergedCatalog.count) 项 · 短板最多 \(StoryCharacterBuildLedger.maxNegativeTraits) 个）")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                     Text("自选可退点；单抽盲盒固定扣 \(StoryCharacterBuildLedger.rollCost) 点不退券（按品阶稀有度加权，抽中短板退券并 +1 厄运补偿）")
@@ -511,10 +575,10 @@ struct StoryCharacterTraitsBuildPanel: View {
                 }
             }
 
-            // Tier filter chips + search
+            // Tier filter chips + category chips + search
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    tierChip(nil, title: "全部")
+                    tierChip(nil, title: "全部品阶")
                     tierChip(.legendary, title: "绝品")
                     tierChip(.rare, title: "珍品")
                     tierChip(.fine, title: "良品")
@@ -523,7 +587,16 @@ struct StoryCharacterTraitsBuildPanel: View {
                 }
             }
 
-            TextField("搜索特质名或分类…", text: $searchText)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    categoryChip(nil, title: "全部分类")
+                    ForEach(availableCategories, id: \.self) { category in
+                        categoryChip(category, title: category)
+                    }
+                }
+            }
+
+            TextField("搜索特质名、同人梗或分类…", text: $searchText)
                 .font(.caption)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -622,6 +695,22 @@ struct StoryCharacterTraitsBuildPanel: View {
         }
         .buttonStyle(.plain)
     }
+
+    private func categoryChip(_ category: String?, title: String) -> some View {
+        let selected = selectedCategory == category
+        return Button {
+            StoryHaptics.selection()
+            selectedCategory = category
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(selected ? (appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white) : appearance.foreground)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(selected ? goldAccent : appearance.subtleSurface.opacity(0.75), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 // MARK: - Keepsakes Panel (Self-Pick + Single-Roll Blind Box)
@@ -636,6 +725,8 @@ struct StoryCharacterKeepsakesBuildPanel: View {
     @Binding var rollTicketsSpent: Int
     let appearance: LibraryAppearance
 
+    @State private var selectedTier: StoryKeepsakeTier? = nil
+    @State private var searchText: String = ""
     @State private var activeOffer: StoryBuildRollEngine.KeepsakeRollOffer? = nil
     @State private var noticeMessage: String? = nil
 
@@ -649,6 +740,19 @@ struct StoryCharacterKeepsakesBuildPanel: View {
             }
         }
         return result
+    }
+
+    private var filteredCatalog: [StoryCharacterKeepsake] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return mergedCatalog.filter { item in
+            if let selectedTier, item.tier != selectedTier { return false }
+            if !query.isEmpty {
+                return item.name.localizedCaseInsensitiveContains(query)
+                    || item.description.localizedCaseInsensitiveContains(query)
+                    || item.promptRule.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }
     }
 
     private var ownedIDs: Set<String> {
@@ -801,9 +905,24 @@ struct StoryCharacterKeepsakesBuildPanel: View {
                 }
             }
 
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    keepsakeTierChip(nil, title: "全部品阶")
+                    keepsakeTierChip(.relic, title: "异宝")
+                    keepsakeTierChip(.treasured, title: "秘宝")
+                    keepsakeTierChip(.common, title: "凡物")
+                }
+            }
+
+            TextField("搜索奇物名、效果或作品梗…", text: $searchText)
+                .font(.caption)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(appearance.subtleSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 7) {
-                    ForEach(mergedCatalog) { item in
+                    ForEach(filteredCatalog) { item in
                         let isPicked = pickedKeepsakes.contains(where: { $0.id == item.id })
                         let isRolled = rolledKeepsakes.contains(where: { $0.id == item.id })
                         let canAdd = StoryCharacterBuildLedger.canAddPickedKeepsake(
@@ -861,6 +980,22 @@ struct StoryCharacterKeepsakesBuildPanel: View {
                 .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+    }
+
+    private func keepsakeTierChip(_ tier: StoryKeepsakeTier?, title: String) -> some View {
+        let selected = selectedTier == tier
+        return Button {
+            StoryHaptics.selection()
+            selectedTier = tier
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(selected ? (appearance.isDarkSurface ? Color.black.opacity(0.9) : Color.white) : appearance.foreground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected ? appearance.accent : appearance.subtleSurface, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 

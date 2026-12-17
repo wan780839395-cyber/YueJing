@@ -247,6 +247,9 @@ public enum StoryCinemaShot {
         guard usesArt || retake.action != .style else { throw StoryCinemaIssue.disabledArt }
 
         let people = cinema[.identity].enabled ? frame.sheets.filter { $0.dossier.isKnown } : []
+        let language = StoryInlineImageGuidance.promptLanguage(defaults: defaults)
+        let mode = StoryInlineImageGuidance.mode(defaults: defaults)
+        let isDirectorManaged = (mode == .directorAPI && direct == nil)
         var cues = direct?.script.cues ?? text
         var viewpoint: StoryCharacterVisualSheet?
         if let player = direct?.viewpoint, let index = StoryPeople.uniqueIndex(name: player, in: people),
@@ -254,12 +257,20 @@ public enum StoryCinemaShot {
             viewpoint = people[index]
             cues += "\n" + player
         }
+        // In AI director mode, trust the director's scene-faithful prompt instead of mechanically
+        // appending static outfit/weapon keyword overrides from local heuristics, while still
+        // binding all matching character portraits cleanly.
         let resolved = StoryCharacterVisualStore.resolveSceneVisualContext(for: cues, sheets: people,
-                                                                            preserveText: direct != nil)
+                                                                            preserveText: direct != nil || isDirectorManaged)
         let current = direct == nil ? resolved.consistency.prompt : ""
-        let anchor = cinema[.scene].enabled ?
-            StoryWorldVisualStore.applyWorldAnchor(to: current, genre: genre, profile: frame.world).prompt : current
-        let styled = StoryImageStylePreset.composePrompt(base: anchor, style: usesArt ? style : nil)
+        let customWorldTokens = frame.world.customWorldTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+        let anchor: String
+        if cinema[.scene].enabled && frame.world.enabled && !customWorldTokens.isEmpty {
+            anchor = StoryWorldVisualStore.applyWorldAnchor(to: current, genre: genre, profile: frame.world).prompt
+        } else {
+            anchor = current
+        }
+        let styled = StoryImageStylePreset.composePrompt(base: anchor, style: usesArt ? style : nil, language: language)
         let useFacts = cinema[.continuity].enabled && StoryInlineImageGuidance.includeSceneFacts(defaults: defaults)
         let facts = !useFacts ? "" : (direct == nil ? StoryAppearance.correct(frame.context, matching: resolved.matchedSheets) : frame.context)
         var lines = styled.isEmpty ? [] : [styled]
@@ -275,7 +286,9 @@ public enum StoryCinemaShot {
             }
             lines.append(direct.script.guidance)
         }
-        if !facts.isEmpty { lines.append("State at this instant\n" + facts) }
+        if !facts.isEmpty {
+            lines.append((language == .chinese ? "【此刻剧情衔接】\n" : "State at this instant\n") + facts)
+        }
         if cinema[.scene].enabled {
             let scene = cues + "\n" + facts
             for location in frame.locations where location.appears(in: scene) {
@@ -332,6 +345,7 @@ public enum StoryCinemaShot {
         }
         if canReference {
             var missingPortrait = false
+            var boundPortraits: [String] = []
             // Preserve the exact first-mention ordering even when one face was overridden manually.
             for path in resolved.referenceImagePaths {
                 guard let person = resolved.matchedSheets.first(where: { $0.portraitDisplayPath == path }),
@@ -343,6 +357,18 @@ public enum StoryCinemaShot {
                 }
                 paths.append(valid)
                 labels.append(StoryCinemaReferencePurpose.identity.label(for: person.name))
+                boundPortraits.append(person.name)
+            }
+            if !boundPortraits.isEmpty {
+                let offset = retake.references.count + (retake.action == .edit ? 1 : 0) + (usesArt && style.id == "style-reference" && !retake.references.contains(where: { $0.purpose == .style }) ? 1 : 0)
+                let mapping = boundPortraits.enumerated().map { idx, name in
+                    language == .chinese
+                        ? "第\(offset + idx + 1)张参考图对应「\(name)」的容貌"
+                        : "Reference image #\(offset + idx + 1) is \(name)'s facial identity"
+                }.joined(separator: language == .chinese ? "；" : "; ")
+                lines.append(language == .chinese
+                    ? "【参考图人物绑定】\(mapping)。仅继承各人五官与稳定辨识特征，站位、动作、表情与衣着严格服从本镜头画面描述，切勿张冠李戴。"
+                    : "Reference portrait mapping: \(mapping). Match facial identity only; follow this shot's staging, poses, expressions and clothing without swapping characters.")
             }
             let changedBody = frame.sheets.contains { person in
                 person.bodyIdentity != nil && ([person.name] + person.aliases).contains {
@@ -360,7 +386,6 @@ public enum StoryCinemaShot {
             }
         }
         var film: StoryFilmReport?
-        let mode = StoryInlineImageGuidance.mode(defaults: defaults)
         if mode != .off {
             var excluded: Set<StoryCinemaModule> = mode == .directImage ? [] : [.storyboard]
             if filmEnabled {
@@ -372,12 +397,18 @@ public enum StoryCinemaShot {
                     people: resolved.matchedSheets, settings: cinema, action: retake.action, defaults: defaults,
                     source: direct?.descriptionOrigin?.kind.title ?? (fromScript ? "直绘 · 取景原文" : "本镜已有描述"),
                     places: frame.locations, leadIn: direct?.script.leadIn ?? "", viewpoint: viewpoint?.name)
-                // Inline, preset and hand-written descriptions keep their own staging.
+                // Inline, preset and director descriptions keep their own staging.
                 // A retake's explicit instructions supersede any suggested camera.
                 if !fromScript || retake.action == .edit {
                     report.beat = ""
                     report.camera = ""
                     report.light = ""
+                }
+                // In AI director mode, strip local dictionary-based acting/continuity boilerplate
+                // so the image model follows the director's exact prose staging instead of generic cues.
+                if isDirectorManaged {
+                    report.acting = []
+                    report.continuity = []
                 }
                 // Direct scope omits the long default template. Keep a brief
                 // natural-performance cue even before a new actor has a dossier.
@@ -400,15 +431,31 @@ public enum StoryCinemaShot {
                 excluded.insert(.camera)
                 if cinema[.storyboard].optionID == "pov" { excluded.insert(.storyboard) }
             }
-            let direction = cinema.direction(forStory: direct != nil, excluding: excluded, singleFrame: true)
-            if !direction.isEmpty { lines.append(direction) }
-            lines.append("Render one concrete instant, without captions, watermarks or panel borders. Let visible action and the surrounding space carry the emotion.")
+            if isDirectorManaged {
+                let customNotes = StoryCinemaModule.allCases
+                    .filter { !excluded.contains($0) && cinema[$0].enabled }
+                    .compactMap { module -> String? in
+                        let note = cinema[module].note.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return note.isEmpty ? nil : "\(module.title)：\(note)"
+                    }
+                if !customNotes.isEmpty { lines.append(customNotes.joined(separator: "\n")) }
+            } else {
+                let direction = cinema.direction(forStory: direct != nil, excluding: excluded, singleFrame: true)
+                if !direction.isEmpty { lines.append(direction) }
+            }
+            lines.append(language == .chinese
+                ? "呈现这一个具体瞬间，画面干净，无字幕、无水印、无漫画分格边框，让动作、空间与光影传递情绪。"
+                : "Render one concrete instant, without captions, watermarks or panel borders. Let visible action and the surrounding space carry the emotion.")
         }
         let requested = cinema.imageSize(for: text, action: retake.action, fallback: size)
-        if cinema[.camera].enabled && cinema.ratio != .configured { lines.append("Compose for \(requested).") }
+        if cinema[.camera].enabled && cinema.ratio != .configured {
+            lines.append(language == .chinese ? "构图画幅：\(requested)。" : "Compose for \(requested).")
+        }
         let detail = retake.detail.trimmingCharacters(in: .whitespacesAndNewlines)
         if !retake.action.instruction.isEmpty { lines.append(retake.action.instruction) }
-        if !detail.isEmpty { lines.append("For this take, apply the reader's correction\n" + detail) }
+        if !detail.isEmpty {
+            lines.append((language == .chinese ? "本条重拍修正要求：\n" : "For this take, apply the reader's correction\n") + detail)
+        }
         return .init(prompt: lines.joined(separator: "\n"), paths: paths, labels: labels, size: requested,
                      notes: notes, direct: direct, people: resolved.matchedSheets.map(\.name), film: film)
     }

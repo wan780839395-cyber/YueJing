@@ -74,6 +74,9 @@ struct StoryCinemaSettingsSheet: View {
     @State private var settings = StoryCinemaSettings.load()
     @ObservedObject private var styles = StoryImageStyleObservableStore.shared
     @State private var message: String?
+    @State private var promptLanguage = StoryInlineImageGuidance.promptLanguage()
+    @State private var sendReferences = StoryInlineImageGuidance.sendReferenceImages()
+    @State private var showStyles = false
 
     // The editor also flushes an in-progress note while its sheet is being dismissed.
     // Persist that write even when the parent list will never render another frame.
@@ -120,24 +123,63 @@ struct StoryCinemaSettingsSheet: View {
             List {
                 Section {
                     StoryToolHeading(appearance: appearance, icon: "film",
-                                     title: value(.storyboard),
-                                     detail: "画风 · \(value(.art))\n摄影 · \(value(.camera))")
+                                     title: promptLanguage.title + " · " + value(.art),
+                                     detail: "画幅 · \(settings.ratio.title)\n参考图 · \(sendReferences ? "自动绑定定妆照" : "仅文字")")
                         .accessibilityIdentifier("story.cinema.summary")
                 }
                 .listRowBackground(appearance.surface)
-                StoryCinemaStudio(settings: editorSettings, appearance: appearance)
+                Section {
+                    Picker("生图提示词语言", selection: $promptLanguage) {
+                        ForEach(StoryIllustrationPromptLanguage.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .onChange(of: promptLanguage) { value in
+                        StoryInlineImageGuidance.setPromptLanguage(value)
+                    }
+                    .accessibilityIdentifier("story.cinema.language")
+
+                    Picker("画面比例", selection: editorSettings.ratio) {
+                        ForEach(StoryCinemaRatio.allCases, id: \.self) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .accessibilityIdentifier("story.cinema.ratio")
+
+                    Button {
+                        showStyles = true
+                    } label: {
+                        LabeledContent("默认画风", value: styles.selectedPreset.name)
+                    }
+                    .foregroundStyle(appearance.foreground)
+                    .accessibilityIdentifier("story.cinema.stylePicker")
+
+                    Toggle("自动附带角色定妆参考图", isOn: $sendReferences)
+                        .onChange(of: sendReferences) { value in
+                            StoryInlineImageGuidance.setSendReferenceImages(value)
+                        }
+                        .accessibilityIdentifier("story.cinema.sendRefs")
+                } header: {
+                    Text("核心画质与语言")
+                } footer: {
+                    Text("人物镜头与意境空镜由 AI 导演按正文氛围自动判断；人物入画时会自动按原文姓名绑定对应定妆参考图。")
+                }
+                .listRowBackground(appearance.surface)
+
                 StoryCinemaScopeSection(appearance: appearance)
+
                 Section {
                     moduleRow(.storyboard)
                     moduleRow(.art)
-                    DisclosureGroup("高级设置") {
+                    DisclosureGroup("更多细调（一般无需修改）") {
+                        StoryCinemaStudio(settings: editorSettings, appearance: appearance)
                         ForEach(StoryCinemaModule.allCases.filter { $0 != .storyboard && $0 != .art }) { module in
                             moduleRow(module)
                         }
                     }
                     .accessibilityIdentifier("story.cinema.advanced")
                 } header: {
-                    Text("分镜与画面")
+                    Text("分镜与画风")
                 } footer: {
                     Text("这些设置用于之后的配图，现有插画和人物定妆照保持原样。")
                 }
@@ -167,6 +209,9 @@ struct StoryCinemaSettingsSheet: View {
             }
         }
         .tint(appearance.accent)
+        .sheet(isPresented: $showStyles) {
+            StoryImageStylePickerSheet(appearance: appearance)
+        }
     }
 }
 

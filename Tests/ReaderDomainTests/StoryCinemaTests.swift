@@ -450,9 +450,12 @@ struct StoryCinemaTests {
         try settings.save(defaults: defaults)
         let inline = StoryInlineImageGuidance.formatGuidance(defaults: defaults)
         let professional = StoryIllustrationDirector.systemInstruction(cinema: settings, limit: 1, defaults: defaults)
-        #expect(inline.contains("[img: 英文画面描述]") && inline.contains("1 到 1"))
+        #expect(inline.contains("[img: 中文画面描述]") && inline.contains("1 到 1"))
         #expect(inline.contains("灯火倒映水面") && !inline.contains("码头俯瞰街巷"))
         #expect(professional.contains("码头俯瞰街巷") && professional.contains("JSON array"))
+        StoryInlineImageGuidance.setPromptLanguage(.english, defaults: defaults)
+        #expect(StoryInlineImageGuidance.formatGuidance(defaults: defaults).contains("[img: 英文画面描述]"))
+        StoryInlineImageGuidance.setPromptLanguage(.chinese, defaults: defaults)
         #expect(!professional.contains("[img:") && !inline.contains("JSON array"))
         for forbidden in ["f/1.4", "torso angle", "one or two named", "place the focal face on a third"] {
             #expect(!professional.contains(forbidden) && !StoryInlineImageGuidance.instruction.contains(forbidden))
@@ -1258,7 +1261,7 @@ struct StoryCinemaTests {
         let messages = try #require(json["messages"] as? [[String: String]])
         #expect((json["model"] as? String) == "test-director" && messages.count == 2)
         let system = try #require(messages.first?["content"])
-        #expect(system.contains("1 to 3") && system.contains("JSON array") && !system.contains("[img:"))
+        #expect(system.contains("1 到 3") && system.contains("JSON array") && !system.contains("[img:"))
         let user = try #require(messages.last?["content"])
         for hidden in ["隐藏理由", "背叛", "失踪的船夫", "深藏的秘密", "绿眸"] { #expect(!user.contains(hidden)) }
         #expect(user.contains("杏眼") && user.contains("先观察"))
@@ -1271,5 +1274,58 @@ struct StoryCinemaTests {
         #expect(annotated.belongs(to: script) && !annotated.belongs(to: annotated.text))
         let next = StoryInlineImageGuidance.formatGuidance(defaults: defaults)
         #expect(!next.contains("先观察") && !next.contains("失踪的船夫"))
+    }
+
+    @Test func chineseDirectorSupportsSceneryShotsExplicitCharactersPinyinMatchingAndReferenceLabels() throws {
+        let key = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+
+        #expect(StoryInlineImageGuidance.promptLanguage(defaults: defaults) == .chinese)
+        #expect(StoryInlineImageGuidance.shotMix(defaults: defaults) == .balanced)
+
+        let script = "你与方盈并肩站在石阶前。\n远处夕阳沉入海面，空无一人的孤亭立在崖边。"
+        let plan = try #require(try StoryIllustrationDirector.plan(script, limit: 2))
+        let reply = #"""
+        [
+          {"paragraph":1,"shotType":"character","characters":["月","方盈"],"prompt":"左侧少年转身微笑，右侧少女收起长剑。"},
+          {"paragraph":2,"shotType":"scenery","characters":[],"prompt":"落日沉入海面，空无一人的孤亭矗立在晚风崖边。"}
+        ]
+        """#
+        let applied = try plan.applying(reply)
+        #expect(applied.prompts.count == 2)
+        #expect(applied.prompts[0].contains("月") && applied.prompts[0].contains("方盈"))
+        #expect(!applied.prompts[1].contains("画面人物"))
+
+        // Pinyin fallback matches Chinese-named characters even in English prompts.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let portraitURL = tempDir.appendingPathComponent("fangying.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: portraitURL)
+        var fang = StoryCharacterVisualSheet(name: "方盈", appearanceTokens: "古铜肤色，高马尾",
+                                             outfitTokens: "旧青色宗门长袍", weaponAndPropsTokens: "玄铁长枪")
+        fang.activatePortrait(.init(path: portraitURL.path, bodyID: nil, turn: 1, method: .upload))
+        let matchedEN = StoryCharacterVisualStore.matchedSheets(for: "Fang Ying smiles beneath the sunset", in: [fang])
+        #expect(matchedEN.map(\.name) == ["方盈"])
+
+        defaults.set(StoryInlineImageGuidance.Mode.directorAPI.rawValue, forKey: StoryInlineImageGuidance.modeKey)
+        let frame = StoryCinemaFrame(sheets: [fang])
+        let shot = try StoryCinemaShot.plan(
+            base: "方盈披着素白披风立于石阶旁回首微笑。",
+            retake: .init(),
+            style: try #require(StoryImageStylePreset.builtInPresets.first { $0.id == "guofeng-cinema" }),
+            genre: .xianxia,
+            frame: frame,
+            cinema: .init(),
+            size: "1024x1024",
+            defaults: defaults
+        )
+        #expect(shot.paths == [portraitURL.path])
+        #expect(shot.prompt.contains("【参考图人物绑定】") && shot.prompt.contains("方盈"))
+        #expect(shot.prompt.contains("东方武侠仙侠电影实景剧照"))
+        // Director mode trusts the director's exact staging without forcing stale outfit/weapon boilerplate.
+        #expect(!shot.prompt.contains("旧青色宗门长袍") && !shot.prompt.contains("玄铁长枪"))
+        #expect(shot.film?.acting.isEmpty == true)
     }
 }

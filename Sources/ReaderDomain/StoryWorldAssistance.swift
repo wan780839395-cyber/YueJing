@@ -275,10 +275,18 @@ enum StoryWorldInference {
         case .dynamic: moment = frame.stage.elapsed > 0 || frame.stage.important
         case .autonomous: moment = frame.stage.elapsed > 0 || frame.stage.important || !frame.stage.summary.isEmpty
         }
+        let intervalAllowsWorld: Bool
+        if settings.worldEvolutionInterval <= 0 {
+            intervalAllowsWorld = false
+        } else if settings.worldEvolutionInterval == 1 {
+            intervalAllowsWorld = true
+        } else {
+            intervalAllowsWorld = frame.cursor.turn > 0 && frame.cursor.turn % settings.worldEvolutionInterval == 0
+        }
         let needsWorld = settings.world && settings.automaticWorld && !frame.assists.contains(.world) &&
-            (!schedule.named.isEmpty || ((moment || deferredWorld) && hasActors && state.lastInferredMinute != state.minute))
+            (!schedule.named.isEmpty || (((moment && intervalAllowsWorld) || deferredWorld) && hasActors && state.lastInferredMinute != state.minute))
         let both: Set<StoryTaskKind> = [.world, .people]
-        if needsPeople && needsWorld && publicPrompts(settings, purposes: both) && canShare(frame, purposes: both) {
+        if !settings.separateWorldInference && needsPeople && needsWorld && publicPrompts(settings, purposes: both) && canShare(frame, purposes: both) {
             return [Work(kind: .world, purposes: both, targets: arrivals, deferredWorld: deferredWorld, reviewCast: review)]
         }
         var jobs = [Work]()
@@ -428,7 +436,7 @@ enum StoryWorldInference {
                 guard !evidence.isEmpty else { throw StoryTaskProblem.noEvidence }
                 var contacts = [[String: Any]]()
                 let source = evidence.joined(separator: "\n")
-                for person in sheets where person.dossier.isKnown && !person.dossier.isArchived {
+                for person in sheets where person.dossier.isKnown && (!person.dossier.isArchived || person.dossier.isMinorTransient) {
                     let terms = ([person.name] + person.aliases).filter { !$0.isEmpty && source.contains($0) && publicText($0) }
                     guard !terms.isEmpty else { continue }
                     contacts.append(["id":person.id.uuidString, "mentions":terms, "player":person.isProtagonist])
@@ -533,14 +541,21 @@ enum StoryWorldInference {
             guard let bytes = try? JSONSerialization.data(withJSONObject: data) else { return nil }
             return try? decoder.decode(StoryWorldReply.Move.self, from: bytes)
         }
+        let sceneFallback: [String: Any]? = {
+            guard request.reviewCast, StoryStagePrivacy.visible(object),
+                  let raw = object["scene"] as? [String: Any], StoryStagePrivacy.visible(raw) else { return nil }
+            return raw
+        }()
         return try apply(.init(people: people, events: events), for: request, frame: &frame, current: current,
                          automatic: true, eventCount: eventRows?.count,
-                     castRows: request.reviewCast && StoryStagePrivacy.visible(object) ? object["cast"] as? [Any] : nil)
+                         castRows: request.reviewCast && StoryStagePrivacy.visible(object) ? object["cast"] as? [Any] : nil,
+                         sceneFallback: sceneFallback)
     }
 
     private static func apply(_ response: StoryWorldReply, for request: StoryWorldRequest,
                               frame: inout StoryWorldFrame, current: [StoryCharacterVisualSheet],
-                              automatic: Bool, eventCount: Int?, castRows: [Any]? = nil) throws -> AutomaticResult {
+                              automatic: Bool, eventCount: Int?, castRows: [Any]? = nil,
+                              sceneFallback: [String: Any]? = nil) throws -> AutomaticResult {
         var people = StorySceneCast.Delta(sheets: current)
         var applied = Set<StoryTaskKind>()
         var worldComplete = false
@@ -549,6 +564,29 @@ enum StoryWorldInference {
             applyCast($0, request: request, frame: &frame, people: &people, filled: &filled)
         } ?? false
         if reviewed { applied.insert(.people) }
+        if reviewed, let sceneFallback {
+            func cleanScene(_ key: String) -> String? {
+                guard let raw = sceneFallback[key] as? String else { return nil }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, publicText(trimmed) else { return nil }
+                return trimmed
+            }
+            if frame.stage.time.isEmpty, let value = cleanScene("time") {
+                frame.stage.time = value
+                if frame.state.time.isEmpty { frame.state.time = value }
+            }
+            if frame.stage.location.isEmpty, let value = cleanScene("location") {
+                frame.stage.location = value
+                if frame.state.location.isEmpty { frame.state.location = value }
+            }
+            if frame.stage.weather.isEmpty, let value = cleanScene("weather") {
+                frame.stage.weather = value
+                if frame.state.weather.isEmpty { frame.state.weather = value }
+            }
+            if frame.stage.summary.isEmpty, let value = cleanScene("summary") {
+                frame.stage.summary = value
+            }
+        }
         if request.includesPeople {
             for record in response.people ?? [] where request.targets.contains(record.id) {
                 guard let actor = people.sheets.first(where: { $0.id == record.id }),

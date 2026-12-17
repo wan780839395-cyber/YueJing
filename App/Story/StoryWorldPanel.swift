@@ -78,11 +78,11 @@ struct StoryWorldPanel: View {
         List {
             if let service = access.service(for: sessionID) {
                 if let scene { overview(scene, service:service) }
-                else if message == nil { ProgressView("正在取回场记") }
+                else if message == nil { ProgressView("正在读取当前局势") }
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
                 if settings.enabled {
-                    events(service)
                     if let scene, settings.world { plans(scene, service:service) }
+                    events(service)
                 }
                 StoryWorldQueueSection(sessionID: sessionID, turn: max(scene?.turn ?? 0, currentSequence),
                                        settings: $state.settings, appearance: appearance)
@@ -90,13 +90,13 @@ struct StoryWorldPanel: View {
             } else {
                 Section {
                     Label("本局使用纯酒馆模式", systemImage:"bubble.left.and.bubble.right")
-                    Text("保留预设、插件与对话本身。需要世界与场记时，可在本局角色管理中关闭纯酒馆模式。")
+                    Text("保留预设、插件与对话本身。需要当前局势与场外风声时，可在本局角色管理中关闭纯酒馆模式。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
         .storyToolSurface(appearance)
-        .navigationTitle("世界与场记")
+        .navigationTitle("当前局势")
         .navigationBarTitleDisplayMode(.inline)
         .tint(appearance.accent)
         .onAppear { isInForeground = true }
@@ -133,24 +133,29 @@ struct StoryWorldPanel: View {
 
     private var settingsLinks: some View {
         Section {
-            Toggle("启用世界与场记",isOn:$state.settings.enabled)
+            Toggle("启用局势记录与江湖风声",isOn:$state.settings.enabled)
                 .accessibilityIdentifier("story.world.enabled")
-            NavigationLink {
-                StoryWorldPreferences(settings:$state.settings)
-            } label: { Label("人物、日历与推演",systemImage:"person.2") }
-            NavigationLink {
-                StoryWorldRules(settings:$state.settings)
-            } label: { Label("复用预设场记与插件变量",systemImage:"text.badge.checkmark") }
-            NavigationLink {
-                StoryWorldBudget(settings:$state.settings, appearance:appearance)
-            } label: { Label("请求策略与模型",systemImage:"slider.horizontal.3") }
-            .accessibilityIdentifier("story.world.budget")
-            NavigationLink {
-                StoryWorldTransfer(settings:$state.settings)
-            } label: { Label("导入与分享方案",systemImage:"square.and.arrow.up") }
-            .accessibilityIdentifier("story.world.transfer")
-        } header: { Text("阅境增强 · 通用设置") }
-          footer: { Text("这些偏好在增强模式的故事间通用。人物、约定和见闻跟随当前分支。配图和定妆有各自的开关。") }
+            Toggle("每回合由 AI 自动核对新人物与局势",isOn:$state.settings.perTurnCastReview)
+                .accessibilityIdentifier("story.world.perTurnCastReview")
+            DisclosureGroup("更多设置（模型策略、日历与提取）") {
+                NavigationLink {
+                    StoryWorldBudget(settings:$state.settings, appearance:appearance)
+                } label: { Label("请求策略与模型",systemImage:"slider.horizontal.3") }
+                .accessibilityIdentifier("story.world.budget")
+                NavigationLink {
+                    StoryWorldPreferences(settings:$state.settings)
+                } label: { Label("人物、日历与推演细调",systemImage:"person.2") }
+                NavigationLink {
+                    StoryWorldRules(settings:$state.settings)
+                } label: { Label("复用预设场记与插件变量",systemImage:"text.badge.checkmark") }
+                NavigationLink {
+                    StoryWorldTransfer(settings:$state.settings)
+                } label: { Label("导入与分享方案",systemImage:"square.and.arrow.up") }
+                .accessibilityIdentifier("story.world.transfer")
+            }
+            .accessibilityIdentifier("story.world.moreSettings")
+        } header: { Text("局势与后台流水线设置") }
+          footer: { Text("人物、约定与江湖风声均随本局世界观和当前分支动态演变，不会套用固定世界模板。") }
     }
 
     private func overview(_ value: StoryWorldSnapshot, service: LibraryService) -> some View {
@@ -158,39 +163,34 @@ struct StoryWorldPanel: View {
             VStack(alignment:.leading,spacing:8) {
                 StoryToolHeading(appearance: appearance, icon: "clock",
                                  title: value.time.isEmpty ? value.elapsed : value.time,
-                                 detail: settings.enabled ? settings.activity.title + " · " + settings.strategy.title + "策略" : "世界与场记已关闭",
+                                 detail: settings.enabled ? "当前分支 · " + settings.evolutionIntervalTitle : "局势记录已关闭",
                                  titleIdentifier: "story.world.time")
                 if !value.location.isEmpty { Label(value.location,systemImage:"mappin.and.ellipse") }
                 if !value.weather.isEmpty { Label(value.weather,systemImage:"cloud.sun") }
                 if !value.present.isEmpty { Label(value.present.joined(separator:"、"),systemImage:"person.2") }
                 if !value.items.isEmpty { Label(value.items.joined(separator:" · "),systemImage:"shippingbox") }
                 if value.minute > 0 && !value.time.isEmpty {
-                    Text("已记录的剧情跨度 \(value.elapsed)").font(.footnote).foregroundStyle(.secondary)
+                    Text("剧情跨度 · \(value.elapsed)").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical,4)
             if currentSequence > 0 && value.recorded && value.turn == currentSequence {
-                Label("第 \(currentSequence) 幕场记已保存",systemImage:"checkmark.circle.fill")
+                Label("第 \(currentSequence) 幕局势已同步",systemImage:"checkmark.circle.fill")
                     .foregroundStyle(appearance.accent)
                     .accessibilityIdentifier("story.world.recorded")
-                let tags = value.summarySources.map { "<\($0)>" }.joined(separator:"、")
-                Label(tags.isEmpty ? "已检查本幕可用信息" : "已复用 \(tags)",systemImage:"text.alignleft")
-                if !value.variableFields.isEmpty {
-                    Text("插件提供了 \(value.variableFields.count) 类状态。原变量仍由插件维护。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
                 if !value.assists.isEmpty {
                     Text("已完成 " + value.assists.map(\.title).joined(separator:" · "))
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             } else if settings.enabled, let recovery, recovery.sessionID == sessionID, recovery.turn == currentSequence {
                 Button {
                     perform { try await service.store.recoverWorldScene(sessionID:sessionID, expected:recovery) }
-                } label: { Label("从本幕正文恢复场记",systemImage:"arrow.clockwise") }
+                } label: { Label("从本幕正文同步局势",systemImage:"arrow.clockwise") }
                 .disabled(update != nil)
                 .accessibilityIdentifier("story.world.recover")
             }
-        } header: { Text(value.recorded ? "本局 · 第 \(value.turn) 幕" : "本局") }
-          footer: { Text("世界时间跟着剧情走。离开阅境多久都不会偷偷快进。") }
+        } header: { Text(value.recorded ? "此时此地 · 第 \(value.turn) 幕" : "此时此地") }
+          footer: { Text("时间、地点与在场人物完全跟随本局正文，不写死任何世界观。") }
     }
 
     private func events(_ service: LibraryService) -> some View {
@@ -198,14 +198,23 @@ struct StoryWorldPanel: View {
             if settings.world {
                 NavigationLink {
                     StoryWorldReports(service:service, id:sessionID, yearbook:false)
-                } label: { Label("世界见闻",systemImage:"newspaper") }
+                } label: { Label("世界见闻与风声",systemImage:"newspaper") }
                 .accessibilityIdentifier("story.world.news")
-                Button { previewYearbook = true } label: { Label("世界年鉴 · 含剧透",systemImage:"eye.slash") }
+                Button { previewYearbook = true } label: { Label("幕后年鉴 · 含剧透",systemImage:"eye.slash") }
                     .accessibilityIdentifier("story.world.yearbook")
+                Picker("场外推演节奏", selection: $state.settings.worldEvolutionInterval) {
+                    ForEach(StoryWorldSettings.evolutionIntervalOptions, id: \.turns) { option in
+                        Text(option.title).tag(option.turns)
+                    }
+                }
+                .accessibilityIdentifier("story.world.evolutionInterval")
+                Toggle("场外推演独立请求（不与人物审核混用）", isOn: $state.settings.separateWorldInference)
+                    .accessibilityIdentifier("story.world.separatePipeline")
                 StoryWorldAssistButton(sessionID:sessionID, kind:.world)
             }
             StoryWorldAssistButton(sessionID:sessionID, kind:.worldBook)
-        } header: { Text(settings.world ? "江湖动向" : "世界书") }
+        } header: { Text(settings.world ? "江湖风声与场外推演" : "世界书") }
+          footer: { Text("默认每 5 幕独立推演一次场外动向，避免每回合耗费 Token 或串扰人物册。") }
     }
 
     private func plans(_ scene: StoryWorldSnapshot, service: LibraryService) -> some View {
@@ -230,11 +239,11 @@ struct StoryWorldPanel: View {
                     .disabled(update != nil || planTarget == nil)
                 }
             }
-            Button { editingPlan = planTarget } label: { Label("记下约定",systemImage:"calendar.badge.plus") }
+            Button { editingPlan = planTarget } label: { Label("记下约定或伏笔",systemImage:"calendar.badge.plus") }
                 .disabled(update != nil || planTarget == nil)
                 .accessibilityIdentifier("story.world.schedule")
-        } header: { Text("约定与行程") }
-          footer: { Text("到期只提醒尚未确定的事，由你或后续剧情决定结果。") }
+        } header: { Text("约定与伏笔") }
+          footer: { Text("像任务清单一样记下重要约定，到期提醒，结果由你和后续剧情决定。") }
     }
 
     private func finish(_ plan: StoryWorldPlan, confirmed: Bool, service: LibraryService) {

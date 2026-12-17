@@ -52,6 +52,8 @@ struct StoryLaunchView: View {
     @State private var isDeconstructingWorld = false
     @State private var deconstructionError: String? = nil
     @State private var deconstructionTask: Task<Void, Never>? = nil
+    @State private var isExportingDeconstructionWorldBook = false
+    @State private var deconstructionWorldBookNotice: String? = nil
     @State private var analysisRequestID: UUID?
     @State private var wizardPage: StorySetupWizardPage = .bookAndIdentity
     @State private var wizardTransitionForward = true
@@ -644,7 +646,10 @@ struct StoryLaunchView: View {
                         isLoading: isDeconstructingWorld,
                         errorMessage: deconstructionError,
                         appearance: appearance,
-                        onDeconstruct: { triggerWorldDeconstruction(forceRefresh: true) }
+                        onDeconstruct: { triggerWorldDeconstruction(forceRefresh: true) },
+                        onExportWorldBook: { exportDeconstructionWorldBook() },
+                        isExportingWorldBook: isExportingDeconstructionWorldBook,
+                        worldBookExportNotice: deconstructionWorldBookNotice
                     )
                 }
                 StorySetupRaceOriginSection(
@@ -747,6 +752,7 @@ struct StoryLaunchView: View {
                 StoryCharacterTraitsBuildPanel(
                     difficulty: creation.world.build.difficulty,
                     ledger: currentBuildLedger,
+                    exclusiveTraits: worldDeconstruction?.exclusiveTraits ?? [],
                     pickedTraits: $creation.world.build.pickedTraits,
                     rolledTraits: $creation.world.build.rolledTraits,
                     rollTicketsSpent: $creation.world.build.rollTicketsSpent,
@@ -1635,6 +1641,35 @@ struct StoryLaunchView: View {
         deconstructionTask?.cancel()
         deconstructionTask = nil
         isDeconstructingWorld = false
+    }
+
+    private func exportDeconstructionWorldBook() {
+        guard let service = model.service, let book = selectedBook, let result = worldDeconstruction,
+              !isExportingDeconstructionWorldBook else { return }
+        let records = result.makeWorldBookRecords(bookTitle: book.title, sessionID: nil)
+        guard !records.isEmpty else {
+            deconstructionWorldBookNotice = "当前拆书结果暂无可导入的世界书条目。"
+            return
+        }
+        isExportingDeconstructionWorldBook = true
+        deconstructionWorldBookNotice = nil
+        Task { @MainActor in
+            defer { isExportingDeconstructionWorldBook = false }
+            do {
+                var groupMap = StoryWorldBookGroupSettings.loadMap()
+                for record in records {
+                    try await service.saveStoryWorldBookEntry(record)
+                    groupMap[record.id] = StoryWorldBookGroupSettings.normalizedGroupName(record.groupName)
+                }
+                StoryWorldBookGroupSettings.saveMap(groupMap)
+                NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+                StoryHaptics.success()
+                let groupTitle = records.first?.groupName ?? "拆书世界书"
+                deconstructionWorldBookNotice = "已导入 \(records.count) 条防剧透世界书到「\(groupTitle)」。"
+            } catch {
+                deconstructionWorldBookNotice = "导入防剧透世界书失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func triggerWorldDeconstruction(forceRefresh: Bool = false) {

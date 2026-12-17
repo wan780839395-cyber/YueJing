@@ -25,6 +25,39 @@ public struct StoryWorldDeconstructionContext: Equatable, Sendable {
 }
 
 public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
+    public struct WorldBookDraft: Identifiable, Codable, Equatable, Sendable {
+        public let id: String
+        public let name: String
+        public let keywords: [String]
+        public let content: String
+        public let spoilerGuard: Bool
+
+        public init(id: String = UUID().uuidString, name: String, keywords: [String], content: String, spoilerGuard: Bool = true) {
+            self.id = id
+            self.name = name
+            self.keywords = keywords
+            self.content = content
+            self.spoilerGuard = spoilerGuard
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let rawID = (try c.decodeIfPresent(String.self, forKey: .id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            id = rawID.isEmpty ? "wb_" + UUID().uuidString : rawID
+            name = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let list = try? c.decodeIfPresent([String].self, forKey: .keywords) {
+                keywords = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else if let rawStr = try? c.decodeIfPresent(String.self, forKey: .keywords) {
+                keywords = rawStr.components(separatedBy: CharacterSet(charactersIn: ",，、;；\n"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else {
+                keywords = []
+            }
+            content = (try c.decodeIfPresent(String.self, forKey: .content) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            spoilerGuard = try c.decodeIfPresent(Bool.self, forKey: .spoilerGuard) ?? true
+        }
+    }
+
     public var worldGenre: StoryWorldGenre
     public var worldSummary: String
     public var powerSystem: String
@@ -34,6 +67,8 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
     public var canonRoles: [String]
     public var realmOptions: [StoryCharacterRealmOption]
     public var keepsakes: [StoryCharacterKeepsake]
+    public var exclusiveTraits: [StoryCharacterTrait]
+    public var worldBookDrafts: [WorldBookDraft]
 
     public init(
         worldGenre: StoryWorldGenre,
@@ -43,7 +78,10 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         races: [String],
         origins: [String],
         canonRoles: [String],
-        keepsakes: [StoryCharacterKeepsake], realmOptions: [StoryCharacterRealmOption] = []
+        keepsakes: [StoryCharacterKeepsake],
+        realmOptions: [StoryCharacterRealmOption] = [],
+        exclusiveTraits: [StoryCharacterTrait] = [],
+        worldBookDrafts: [WorldBookDraft] = []
     ) {
         self.worldGenre = worldGenre
         self.worldSummary = worldSummary
@@ -54,6 +92,8 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         self.canonRoles = canonRoles
         self.realmOptions = realmOptions
         self.keepsakes = keepsakes
+        self.exclusiveTraits = exclusiveTraits
+        self.worldBookDrafts = worldBookDrafts
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +108,32 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
         canonRoles = try c.decodeIfPresent([String].self, forKey: .canonRoles) ?? []
         realmOptions = try c.decodeIfPresent([StoryCharacterRealmOption].self, forKey: .realmOptions) ?? []
         keepsakes = try c.decodeIfPresent([StoryCharacterKeepsake].self, forKey: .keepsakes) ?? []
+        exclusiveTraits = try c.decodeIfPresent([StoryCharacterTrait].self, forKey: .exclusiveTraits) ?? []
+        worldBookDrafts = try c.decodeIfPresent([WorldBookDraft].self, forKey: .worldBookDrafts) ?? []
+    }
+
+    /// Converts deconstructed spoiler-safe worldbook drafts into persistable `StoryWorldBookRecord` entries.
+    public func makeWorldBookRecords(bookTitle: String, sessionID: UUID? = nil) -> [StoryWorldBookRecord] {
+        let cleanTitle = bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = cleanTitle.isEmpty ? "拆书世界书" : "《\(cleanTitle)》· 拆书世界书"
+        return worldBookDrafts.enumerated().compactMap { idx, draft in
+            let body = draft.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return nil }
+            let header = draft.name.isEmpty ? body : "【\(draft.name)】\(body)"
+            return StoryWorldBookRecord(
+                id: "decon_wb_\(cleanTitle.hashValue)_\(idx)_\(draft.id)",
+                sessionID: sessionID,
+                keywords: draft.keywords,
+                content: header,
+                constant: draft.keywords.isEmpty,
+                priority: max(1, 50 - idx),
+                scanDepth: 4,
+                position: .beforeHistory,
+                enabled: true,
+                groupName: group,
+                spoilerGuard: draft.spoilerGuard
+            )
+        }
     }
 }
 
@@ -140,6 +206,23 @@ public enum StoryWorldDeconstructor {
             races = ["普通人", "外来异客"]
             origins = ["初来此地的旅人", "本地普通居民", "受托办事的使者"]
         }
+        let titlePrefix = context.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackDrafts: [StoryWorldDeconstructionResult.WorldBookDraft] = [
+            .init(
+                id: "wb_world_overview",
+                name: titlePrefix.isEmpty ? "开篇世界概览" : "\(titlePrefix) · 世界概览",
+                keywords: titlePrefix.isEmpty ? ["世界", "开篇"] : [titlePrefix, "世界观"],
+                content: summary,
+                spoilerGuard: true
+            ),
+            .init(
+                id: "wb_power_system",
+                name: "力量与能力体系",
+                keywords: ["境界", "体系", "实力", "能力"],
+                content: power,
+                spoilerGuard: true
+            )
+        ]
         return .init(
             worldGenre: genre,
             worldSummary: summary,
@@ -148,7 +231,10 @@ public enum StoryWorldDeconstructor {
             races: races,
             origins: origins,
             canonRoles: [],
-            keepsakes: Array(StoryCharacterKeepsake.builtInCatalog.prefix(6)), realmOptions: startingRealms(for: genre)
+            keepsakes: Array(StoryCharacterKeepsake.builtInCatalog.prefix(6)),
+            realmOptions: startingRealms(for: genre),
+            exclusiveTraits: [],
+            worldBookDrafts: fallbackDrafts
         )
     }
 
@@ -175,6 +261,8 @@ public enum StoryWorldDeconstructor {
                - canonRoles: 0~5 个开篇阶段可代入的原著角色名（没有可为空数组）
                - realmOptions: 按作品实际力量或社会体系列出 0~5 个初始境界，每项含 id、name、cost、summary、promptRule。先给 0 点起步，再按 3、8、15 点拉开差距；没有明确位阶可返回 []，不把位阶等同于无敌。
                - keepsakes: 4~6 个贴合本书体系的开局随身物，每项含 id, name, tier (common|treasured|relic), cost (凡物1~2、秘宝3~4、异宝5~7), description, promptRule。
+               - exclusiveTraits: 3~5 个专为本书量身定制、带点抽象有趣或贴合本书风味梗的专属特质（含 1 个有趣短板 + 2~4 个正向特质），每项含 id, name, tier (flaw|common|fine|rare|legendary), cost (短板-3~-2、凡品1~2、良品3~4、珍品5~6、绝品8~9), category (填 "本书专属"), summary, promptRule。
+               - worldBookDrafts: 4~8 条防剧透世界书条目（覆盖开篇可见的势力、地理、核心规则、力量常识、独特术语），严禁剧透后续反转与幕后真相！每项含 id, name, keywords (触发关键词数组), content (简洁实用的设定正文), spoilerGuard (填 true)。
             """
         let payload: [String: Any] = [
             "bookTitle": context.bookTitle,
@@ -237,6 +325,37 @@ public enum StoryWorldDeconstructor {
             [0, 3, 8, 15].contains(item.cost) && !item.name.isEmpty && !item.id.isEmpty && realmIDs.insert(item.id).inserted
         }.prefix(5))
         if parsed.keepsakes.isEmpty { parsed.keepsakes = draft.fallback.keepsakes }
+        var traitIDs = Set<String>()
+        parsed.exclusiveTraits = Array(parsed.exclusiveTraits.enumerated().compactMap { idx, trait -> StoryCharacterTrait? in
+            let cleanName = trait.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanSummary = trait.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty, !cleanSummary.isEmpty else { return nil }
+            let cleanID = trait.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_tr_\(idx)" : trait.id
+            guard traitIDs.insert(cleanID).inserted else { return nil }
+            let cleanRule = trait.promptRule.trimmingCharacters(in: .whitespacesAndNewlines)
+            return StoryCharacterTrait(
+                id: cleanID,
+                name: cleanName,
+                tier: trait.tier,
+                cost: trait.cost,
+                category: "本书专属",
+                summary: cleanSummary,
+                promptRule: cleanRule.isEmpty ? cleanSummary : cleanRule
+            )
+        }.prefix(8))
+        var wbNames = Set<String>()
+        parsed.worldBookDrafts = Array(parsed.worldBookDrafts.enumerated().compactMap { idx, item -> StoryWorldDeconstructionResult.WorldBookDraft? in
+            let cleanContent = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanContent.isEmpty else { return nil }
+            let cleanName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dedupKey = cleanName.isEmpty ? cleanContent : cleanName
+            guard wbNames.insert(dedupKey).inserted else { return nil }
+            let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "decon_wb_\(idx)" : item.id
+            return .init(id: cleanID, name: cleanName, keywords: item.keywords, content: cleanContent, spoilerGuard: item.spoilerGuard)
+        }.prefix(12))
+        if parsed.worldBookDrafts.isEmpty {
+            parsed.worldBookDrafts = draft.fallback.worldBookDrafts
+        }
         return parsed
     }
 }

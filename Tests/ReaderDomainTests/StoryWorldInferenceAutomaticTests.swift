@@ -413,4 +413,135 @@ struct StoryWorldInferenceAutomaticTests {
         let worldReply = try StoryWorldReply.decode(worldRaw)
         #expect(worldReply.events?.first?.outcome == "停步\n避雨")
     }
+
+    @Test func castReviewTwoTierAdmissionAutoPromotesCrossTurnMinorAndSupportsManualMerge() throws {
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+
+        // Turn 1: one major named character + one minor background extra + one unnamed title.
+        let turn1Text = """
+        校场石阶上，方盈抬手抱拳。角落里一名灰衣助教匆匆记账后退下。远处站着白衣女祭司。
+        <scene>{"present":["方盈","灰衣助教","白衣女祭司"]}</scene>
+        """
+        let stage1 = try StorySceneRecorder.parse(text: turn1Text, sheets: [], settings: settings)
+        var frame1 = StoryWorldFrame(turn: 1, prior: nil, stage: stage1, source: nil, settings: settings)
+        let req1 = try prepare(frame1, [])
+        let ans1 = """
+        {"cast":[
+            {"name":"方盈","named":true,"importance":"major","present":true,"kind":"person","evidence":"校场石阶上，方盈抬手抱拳。"},
+            {"name":"灰衣助教","named":false,"importance":"minor","present":true,"kind":"person","evidence":"角落里一名灰衣助教匆匆记账后退下。"},
+            {"name":"白衣女祭司","named":false,"importance":"major","present":true,"kind":"person","evidence":"远处站着白衣女祭司。"}
+        ]}
+        """
+        let res1 = try StoryWorldInference.mergeAutomatic(ans1, for: req1, frame: &frame1, current: [])
+        let dir1 = StoryPersonDirectory(sheets: res1.delta.sheets)
+        var everyoneQuery = StoryPersonQuery()
+        everyoneQuery.shelf = .everyone
+        var archivedQuery = StoryPersonQuery()
+        archivedQuery.shelf = .archived
+        let everyone1 = Set(dir1.results(everyoneQuery).map(\.name))
+        let archived1 = Set(dir1.results(archivedQuery).map(\.name))
+        #expect(everyone1 == ["方盈", "白衣女祭司"])
+        #expect(archived1.contains("灰衣助教"))
+
+        // Turn 2: minor extra reappears (auto-promotes) + unnamed priestess reveals real name (in-place upgrade).
+        let priestessID = try #require(res1.delta.sheets.first(where: { $0.name == "白衣女祭司" })?.id)
+        let assistantID = try #require(res1.delta.sheets.first(where: { $0.name == "灰衣助教" })?.id)
+        let turn2Text = """
+        次日清晨，灰衣助教竟拦住了去路；白衣女祭司摘下面纱，轻声自报家门：“我叫沈清辞。”
+        <scene>{"present":["灰衣助教","沈清辞","白衣女祭司"]}</scene>
+        """
+        let stage2 = try StorySceneRecorder.parse(text: turn2Text, sheets: res1.delta.sheets, settings: settings)
+        var frame2 = StoryWorldFrame(turn: 2, prior: frame1, stage: stage2, source: nil, settings: settings)
+        let req2 = try prepare(frame2, res1.delta.sheets)
+        let ans2 = """
+        {"cast":[
+            {"id":"\(assistantID.uuidString)","name":"灰衣助教","named":false,"importance":"minor","present":true,"kind":"person","evidence":"次日清晨，灰衣助教竟拦住了去路"},
+            {"id":"\(priestessID.uuidString)","name":"沈清辞","aliases":["白衣女祭司"],"named":true,"importance":"major","present":true,"kind":"person","evidence":"白衣女祭司摘下面纱，轻声自报家门：“我叫沈清辞。”"}
+        ]}
+        """
+        let res2 = try StoryWorldInference.mergeAutomatic(ans2, for: req2, frame: &frame2, current: res1.delta.sheets)
+        let promoted = try #require(res2.delta.sheets.first(where: { $0.id == assistantID }))
+        #expect(!promoted.dossier.isArchived && promoted.dossier.significance == .major)
+        let upgraded = try #require(res2.delta.sheets.first(where: { $0.id == priestessID }))
+        #expect(upgraded.name == "沈清辞" && upgraded.aliases.contains("白衣女祭司"))
+        #expect(res2.delta.sheets.filter { $0.name == "白衣女祭司" || $0.name == "沈清辞" }.count == 1)
+
+        // Manual merge combines duplicate sheets while keeping aliases and non-empty fields.
+        var duplicate = StoryCharacterVisualSheet(name: "神秘女祭司", appearanceTokens: "雪白长袍")
+        duplicate.dossier[.faction] = "星辰神殿"
+        var mutableSheets = res2.delta.sheets + [duplicate]
+        let merged = try #require(StoryPeople.merge(sourceID: duplicate.id, into: priestessID, turn: 3, in: &mutableSheets))
+        #expect(merged.name == "沈清辞" && merged.aliases.contains("神秘女祭司"))
+        #expect(merged.dossier[.faction] == "星辰神殿")
+        #expect(!mutableSheets.contains(where: { $0.id == duplicate.id }))
+    }
+
+    @Test func worldEvolutionIntervalGatesOffstageWorkAndSeparatesFromCastReview() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Fresh user settings default to per-turn AI cast review, 5-turn cadence and separated offstage world pipeline.
+        let fresh = StoryWorldSettings.load(defaults: defaults)
+        #expect(fresh.perTurnCastReview && fresh.worldEvolutionInterval == 5 && fresh.separateWorldInference)
+
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.automaticWorld = true
+        settings.activity = .dynamic
+        settings.worldEvolutionInterval = 5
+        settings.separateWorldInference = true
+
+        // Turn 8 pure prose (no <scene> tag, no castHints): perTurnCastReview still triggers AI cast review
+        // and backfills missing scene location/weather/summary from AI output.
+        var perTurnSettings = settings
+        perTurnSettings.perTurnCastReview = true
+        let pureStage = try StorySceneRecorder.parse(text: "暮色四合，细雨淋湿青石街，谢明渊撑伞停在酒肆檐下。", sheets: [], settings: perTurnSettings)
+        var frame8 = StoryWorldFrame(turn: 8, prior: nil, stage: pureStage, source: nil, settings: perTurnSettings)
+        #expect(StoryWorldInference.needsCastReview(frame8, settings: perTurnSettings, people: []))
+        let req8 = try prepare(frame8, [], using: perTurnSettings)
+        let reply8 = """
+        {"cast":[{"name":"谢明渊","named":true,"importance":"major","present":true,"kind":"person","evidence":"谢明渊撑伞停在酒肆檐下。"}],
+         "scene":{"time":"暮色","location":"青石街酒肆","weather":"细雨","summary":"细雨傍晚，谢明渊撑伞停在酒肆檐下。"}}
+        """
+        let merged8 = try StoryWorldInference.mergeAutomatic(reply8, for: req8, frame: &frame8, current: [])
+        #expect(merged8.delta.sheets.map(\.name) == ["谢明渊"])
+        #expect(frame8.stage.location == "青石街酒肆" && frame8.stage.weather == "细雨" && !frame8.stage.summary.isEmpty)
+
+        var offstage = StoryCharacterVisualSheet(name: "秋石")
+        offstage.dossier.presence = .away
+        offstage.dossier[.goal] = "暗访北境商会"
+        let newcomer = StoryCharacterVisualSheet(name: "林月")
+        var activeNewcomer = newcomer
+        activeNewcomer.dossier.firstSeenTurn = 1
+        activeNewcomer.dossier.presence = .present
+        let people = [activeNewcomer, offstage]
+
+        var stage = StorySceneRecorder.Result()
+        stage.summary = "渡口雨停。"
+        stage.elapsed = 30
+        stage.paragraphs = ["渡口雨停。"]
+        stage.important = true
+        let frame1 = StoryWorldFrame(turn: 1, prior: nil, stage: stage, source: nil, settings: settings)
+        let jobsTurn1 = StoryWorldInference.jobs(settings: settings, frame: frame1, people: people)
+        // Turn 1 is not a multiple of 5: people job runs, offstage world waits.
+        #expect(jobsTurn1.contains(where: { $0.kind == .people }))
+        #expect(!jobsTurn1.contains(where: { $0.purposes.contains(.world) }))
+
+        var turn5Newcomer = activeNewcomer
+        turn5Newcomer.dossier.firstSeenTurn = 5
+        let frame5 = StoryWorldFrame(turn: 5, prior: frame1, stage: stage, source: nil, settings: settings)
+        let jobsTurn5 = StoryWorldInference.jobs(settings: settings, frame: frame5, people: [turn5Newcomer, offstage])
+        // Turn 5 runs BOTH people and world as two separate independent requests because separateWorldInference == true.
+        #expect(jobsTurn5.count == 2)
+        #expect(jobsTurn5.contains(where: { $0.kind == .people && $0.purposes == [.people] }))
+        #expect(jobsTurn5.contains(where: { $0.kind == .world && $0.purposes == [.world] }))
+
+        settings.worldEvolutionInterval = 0
+        let jobsManualOnly = StoryWorldInference.jobs(settings: settings, frame: frame5, people: [turn5Newcomer, offstage])
+        #expect(!jobsManualOnly.contains(where: { $0.purposes.contains(.world) }))
+    }
 }

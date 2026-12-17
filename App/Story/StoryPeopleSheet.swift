@@ -77,6 +77,13 @@ final class StoryPeopleModel: ObservableObject {
         try await source.save(sessionID: session.id, sheet: sheet, turn: turn)
     }
 
+    func merge(sourceID: UUID, into targetID: UUID) async throws {
+        guard !saving else { throw StoryCharacterVisualStore.EditFailure.changed }
+        saving = true
+        defer { saving = false }
+        try StoryCharacterVisualStore.mergePerson(sessionID: session.id, sourceID: sourceID, into: targetID, turn: turn)
+    }
+
     static func message(for error: Error) -> String {
         switch error {
         case StoryCharacterVisualStore.EditFailure.changed: "人物资料已有变化。请返回确认新内容后再编辑。"
@@ -284,7 +291,16 @@ private struct StoryPersonRow: View {
                 HStack {
                     Text(entry.name).font(.system(.headline, design: .serif))
                     if entry.pinned { Image(systemName: "pin.fill").foregroundStyle(appearance.accent).accessibilityLabel("已置顶") }
-                    if entry.archived { Image(systemName: "archivebox").foregroundStyle(.secondary).accessibilityLabel("已收纳") }
+                    if entry.isMinorTransient {
+                        Text("路人")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(appearance.subtleSurface, in: Capsule())
+                    } else if entry.archived {
+                        Image(systemName: "archivebox").foregroundStyle(.secondary).accessibilityLabel("已收纳")
+                    }
                 }
                 if !entry.subtitle.isEmpty { Text(entry.subtitle).font(.subheadline).foregroundStyle(.secondary) }
                 if let turn = firstSeen ? entry.firstSeen : entry.lastSeen {

@@ -44,7 +44,7 @@ private struct StoryPersonProfile: View {
 
     private struct Route: Identifiable {
         let id = UUID()
-        enum Content { case edit, bond(UUID?), portrait }
+        enum Content { case edit, bond(UUID?), portrait, merge }
         let content: Content
         let page: StoryPersonPage
     }
@@ -53,6 +53,7 @@ private struct StoryPersonProfile: View {
     @ObservedObject var model: StoryPeopleModel
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.dismiss) private var dismiss
     @State private var panel: Panel = .profile
     @State private var route: Route?
     @State private var error: String?
@@ -96,6 +97,11 @@ private struct StoryPersonProfile: View {
             case .edit: StoryPersonForm(page: value.page, model: model)
             case .bond(let other): StoryPersonBondForm(page: value.page, model: model, target: other)
             case .portrait: model.studio(for: value.page.sheet)
+            case .merge:
+                StoryPersonMergeSheet(page: value.page, model: model) {
+                    route = nil
+                    dismiss()
+                }
             }
         }
         .onDisappear { mutation?.cancel() }
@@ -143,6 +149,15 @@ private struct StoryPersonProfile: View {
             }
                 .accessibilityIdentifier("story.people.portraits")
             if !page.sheet.isProtagonist {
+                if page.sheet.dossier.isMinorTransient {
+                    Button { promoteFromMinor() } label: {
+                        Label("转正到正式人物册", systemImage: "person.badge.plus")
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.saving)
+                    .accessibilityIdentifier("story.people.promote")
+                }
                 StoryFittingRow(spacing: 16) {
                     Button { change(\.isPinned) } label: {
                         Label(page.sheet.dossier.isPinned ? "取消置顶" : (StoryPeople.handScope(for: page.sheet) == nil ? "置顶" : "置顶到常用"),
@@ -159,9 +174,19 @@ private struct StoryPersonProfile: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.saving)
+                if mergeTargets.isEmpty == false {
+                    Button { route = Route(content: .merge, page: page) } label: {
+                        Label("合并到已有角色", systemImage: "arrow.triangle.merge")
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.saving)
+                    .accessibilityIdentifier("story.people.merge")
+                }
             }
         } footer: {
             if page.sheet.dossier.life == .deceased { Text("故人册保留此人的形象、关系和经历。") }
+            else if page.sheet.dossier.isMinorTransient { Text("当前为暂记路人，不会刷屏正式人物册。再次登场、揭示真名或点击「转正」后将自动进入正式人物册。") }
             else if page.sheet.dossier.isArchived { Text("已收纳。移出收纳后，可以在「全部手牌」里找到。") }
             else if !page.sheet.isProtagonist {
                 if page.sheet.dossier.isPinned {
@@ -175,15 +200,106 @@ private struct StoryPersonProfile: View {
         }
     }
 
-    private func change(_ field: WritableKeyPath<StoryPersonDossier, Bool>) {
+    private var mergeTargets: [StoryCharacterVisualSheet] {
+        page.source.directory.people.values
+            .filter { $0.id != page.id && !$0.isProtagonist }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func promoteFromMinor() {
         guard var replacement = page.source.projected[page.id], !model.saving else { return }
-        replacement.dossier[keyPath: field].toggle()
+        replacement.dossier.significance = .major
+        replacement.dossier.isArchived = false
         error = nil
         mutation = Task { @MainActor in
             do { try await model.save(replacement, basedOn: page.source) }
             catch is CancellationError { return }
             catch { self.error = StoryPeopleModel.message(for: error) }
         }
+    }
+
+    private func change(_ field: WritableKeyPath<StoryPersonDossier, Bool>) {
+        guard var replacement = page.source.projected[page.id], !model.saving else { return }
+        replacement.dossier[keyPath: field].toggle()
+        if field == \.isArchived && !replacement.dossier.isArchived && replacement.dossier.significance == .minor {
+            replacement.dossier.significance = .major
+        }
+        error = nil
+        mutation = Task { @MainActor in
+            do { try await model.save(replacement, basedOn: page.source) }
+            catch is CancellationError { return }
+            catch { self.error = StoryPeopleModel.message(for: error) }
+        }
+    }
+}
+
+@MainActor
+private struct StoryPersonMergeSheet: View {
+    let page: StoryPersonPage
+    @ObservedObject var model: StoryPeopleModel
+    let onMerged: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var error: String?
+
+    private var targets: [StoryCharacterVisualSheet] {
+        page.source.directory.people.values
+            .filter { $0.id != page.id && !$0.isProtagonist }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("将「\(page.sheet.name)」并入下方选中的角色档案。原名会保留为别名，空缺资料与经历会自动补充，且不会覆盖目标角色已锁定的字段。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if let error {
+                    Section {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                }
+                Section("选择目标角色") {
+                    ForEach(targets) { target in
+                        Button {
+                            Task { @MainActor in
+                                do {
+                                    try await model.merge(sourceID: page.id, into: target.id)
+                                    onMerged()
+                                } catch {
+                                    self.error = StoryPeopleModel.message(for: error)
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(target.name).font(.headline).foregroundStyle(.primary)
+                                    if !target.aliases.isEmpty {
+                                        Text("别名：" + target.aliases.joined(separator: "、"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.triangle.merge")
+                                    .foregroundStyle(model.appearance.accent)
+                            }
+                            .frame(minHeight: 44)
+                        }
+                        .disabled(model.saving)
+                    }
+                }
+            }
+            .navigationTitle("合并重复角色")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .tint(model.appearance.accent)
     }
 }
 

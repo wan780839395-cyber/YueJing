@@ -53,6 +53,7 @@ public struct StoryPersonDirectory: Sendable {
         public let subtitle: String
         public let pinned: Bool
         public let archived: Bool
+        public let isMinorTransient: Bool
         public let firstSeen: Int?
         public let lastSeen: Int?
         let names: [String]
@@ -87,7 +88,8 @@ public struct StoryPersonDirectory: Sendable {
             if !dossier.faction.isEmpty { factions.insert(dossier.faction) }
             let subtitle = Self.subtitle(sheet)
             result.append(.init(id: sheet.id, name: sheet.name, subtitle: subtitle, pinned: dossier.isPinned,
-                                archived: dossier.isArchived, firstSeen: dossier.firstSeenTurn, lastSeen: dossier.lastSeenTurn,
+                                archived: dossier.isArchived, isMinorTransient: dossier.isMinorTransient,
+                                firstSeen: dossier.firstSeenTurn, lastSeen: dossier.lastSeenTurn,
                                 names: names, relations: labels))
             people[sheet.id] = sheet
         }
@@ -127,15 +129,15 @@ public struct StoryPersonDirectory: Sendable {
     private static func includes(_ sheet: StoryCharacterVisualSheet, shelf: StoryPersonShelf) -> Bool {
         let d = sheet.dossier
         switch shelf {
-        case .everyone: return true
+        case .everyone: return !d.isMinorTransient
         case .hand: return StoryPeople.handScope(for: sheet) == .common
         case .favorites: return d.isPinned
-        case .here: return d.presence == .present && d.life != .deceased
-        case .company: return d.companionship == .travelling && d.life != .deceased
-        case .departed: return d.companionship == .departed
-        case .absent: return d.presence == .longAbsent
-        case .missing: return d.life == .missing
-        case .rumors: return d.life == .rumoredDead
+        case .here: return !d.isMinorTransient && d.presence == .present && d.life != .deceased
+        case .company: return !d.isMinorTransient && d.companionship == .travelling && d.life != .deceased
+        case .departed: return !d.isMinorTransient && d.companionship == .departed
+        case .absent: return !d.isMinorTransient && d.presence == .longAbsent
+        case .missing: return !d.isMinorTransient && d.life == .missing
+        case .rumors: return !d.isMinorTransient && d.life == .rumoredDead
         case .memorial: return d.life == .deceased
         case .archived: return d.isArchived
         }
@@ -143,7 +145,9 @@ public struct StoryPersonDirectory: Sendable {
 
     private static func subtitle(_ sheet: StoryCharacterVisualSheet) -> String {
         let d = sheet.dossier
-        var parts: [String] = [sheet.isProtagonist ? "主角" : sheet.roleTag, d.faction, d.realm]
+        var parts: [String] = []
+        if d.isMinorTransient { parts.append("暂记路人") }
+        parts.append(contentsOf: [sheet.isProtagonist ? "主角" : sheet.roleTag, d.faction, d.realm])
         if d.life != .unknown && d.life != .alive { parts.append(d.life.title) }
         if d.life != .deceased {
             if d.presence != .unknown { parts.append(d.presence.title) }

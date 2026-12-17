@@ -61,6 +61,17 @@ public enum StoryPersonCompanionship: String, StoryPersonChoice, Codable {
     }
 }
 
+public enum StoryPersonSignificance: String, StoryPersonChoice, Codable {
+    case major, supporting, minor
+    public var title: String {
+        switch self {
+        case .major: "主要人物"
+        case .supporting: "配角"
+        case .minor: "暂记路人"
+        }
+    }
+}
+
 public enum StoryPersonAxis: String, StoryPersonChoice, Codable {
     case label, trust, closeness, dependence, admiration, vigilance, guilt, gratitude, affection, resentment
     public var title: String {
@@ -224,6 +235,8 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
     public var isKnown = true
     public var isPinned = false
     public var isArchived = false
+    public var significance: StoryPersonSignificance?
+    public var appearanceTurns: [Int] = []
     public var groups: [String] = []
     public var privateNotes = ""
     public var customFields: [String: String] = [:]
@@ -237,8 +250,14 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
     // story-time changes remove this marker, including edits to an empty field.
     private var projectedFields: Set<String> = []
 
+    /// One-turn minor extras stay archived in the temporary pool until they reappear,
+    /// reveal a real name, or are manually promoted by the reader.
+    public var isMinorTransient: Bool {
+        significance == .minor && isArchived && !isPinned
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case isKnown, isPinned, isArchived, groups, privateNotes, customFields, firstSeenTurn, lastSeenTurn
+        case isKnown, isPinned, isArchived, significance, appearanceTurns, groups, privateNotes, customFields, firstSeenTurn, lastSeenTurn
         case relations, history, facts, lockedFields, projectedFields
     }
 
@@ -249,6 +268,8 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
         isKnown = try c.decodeIfPresent(Bool.self, forKey: .isKnown) ?? true
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        significance = try c.decodeIfPresent(StoryPersonSignificance.self, forKey: .significance)
+        appearanceTurns = try c.decodeIfPresent([Int].self, forKey: .appearanceTurns) ?? []
         groups = try c.decodeIfPresent([String].self, forKey: .groups) ?? []
         privateNotes = try c.decodeIfPresent(String.self, forKey: .privateNotes) ?? ""
         customFields = try c.decodeIfPresent([String: String].self, forKey: .customFields) ?? [:]
@@ -266,6 +287,8 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
         if !isKnown { try c.encode(false, forKey: .isKnown) }
         if isPinned { try c.encode(true, forKey: .isPinned) }
         if isArchived { try c.encode(true, forKey: .isArchived) }
+        try c.encodeIfPresent(significance, forKey: .significance)
+        if !appearanceTurns.isEmpty { try c.encode(appearanceTurns, forKey: .appearanceTurns) }
         if !groups.isEmpty { try c.encode(groups, forKey: .groups) }
         if !privateNotes.isEmpty { try c.encode(privateNotes, forKey: .privateNotes) }
         if !customFields.isEmpty { try c.encode(customFields, forKey: .customFields) }
@@ -452,6 +475,62 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
     mutating func observe(_ turn: Int) {
         firstSeenTurn = min(firstSeenTurn ?? turn, turn)
         lastSeenTurn = max(lastSeenTurn ?? turn, turn)
+    }
+
+    mutating func recordAppearance(_ turn: Int) {
+        observe(turn)
+        if turn >= 0 && !appearanceTurns.contains(turn) {
+            appearanceTurns.append(turn)
+            appearanceTurns.sort()
+        }
+    }
+
+    mutating func merge(from other: StoryPersonDossier, excludingSelf selfID: UUID) {
+        isPinned = isPinned || other.isPinned
+        if isMinorTransient && !other.isMinorTransient {
+            significance = other.significance ?? .major
+            isArchived = false
+        } else if significance == nil, let otherSig = other.significance, otherSig != .minor {
+            significance = otherSig
+        }
+        for turn in other.appearanceTurns {
+            recordAppearance(turn)
+        }
+        if let first = other.firstSeenTurn {
+            firstSeenTurn = min(firstSeenTurn ?? first, first)
+        }
+        if let last = other.lastSeenTurn {
+            lastSeenTurn = max(lastSeenTurn ?? last, last)
+        }
+        for group in other.groups where !groups.contains(group) {
+            groups.append(group)
+        }
+        if privateNotes.isEmpty {
+            privateNotes = other.privateNotes
+        } else if !other.privateNotes.isEmpty && !privateNotes.contains(other.privateNotes) {
+            privateNotes += "\n" + other.privateNotes
+        }
+        for (k, v) in other.customFields where customFields[k]?.isEmpty != false && !v.isEmpty {
+            customFields[k] = v
+        }
+        for (key, fact) in other.facts {
+            guard !lockedFields.contains(key), !Self.unknownValues.contains(fact.value.lowercased()) else { continue }
+            if facts[key] == nil || Self.unknownValues.contains(facts[key]?.value.lowercased() ?? "") {
+                facts[key] = fact
+                projectedFields.remove(key)
+            }
+        }
+        for (targetID, bond) in other.relations where targetID != selfID {
+            if relations[targetID] == nil {
+                relations[targetID] = bond
+            }
+        }
+        for item in other.history {
+            if !history.contains(where: { $0.turn == item.turn && $0.summary == item.summary && $0.reason == item.reason }) {
+                history.append(item)
+            }
+        }
+        history.sort { $0.turn < $1.turn }
     }
 
     static func change(_ title: String, _ old: String, _ new: String) -> String {

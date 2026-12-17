@@ -186,6 +186,75 @@ struct StoryCharacterBuildAndDeconstructionTests {
         let fallback = try await StoryWorldDeconstructor.deconstruct(draft) { _, _ in "not json" }
         #expect(!fallback.origins.isEmpty && !fallback.keepsakes.isEmpty)
     }
+
+    @Test func expandedTraitsAndKeepsakesCatalogIsStrictlyGradedAndDeconstructionExportsSpoilerSafeWorldBook() async throws {
+        let traits = StoryCharacterTraitCatalog.all
+        let keepsakes = StoryCharacterKeepsake.builtInCatalog
+        #expect(traits.count >= 300)
+        #expect(keepsakes.count >= 140)
+        #expect(traits.count + keepsakes.count >= 450)
+        #expect(Set(traits.map(\.id)).count == traits.count)
+        #expect(Set(keepsakes.map(\.id)).count == keepsakes.count)
+        #expect(!traits.contains(where: { $0.id.hasPrefix("tale_") }))
+        #expect(!keepsakes.contains(where: { $0.id.hasPrefix("ks_tale_") }))
+        for trait in traits {
+            switch trait.tier {
+            case .flaw: #expect((-3...(-2)).contains(trait.cost))
+            case .common: #expect((1...2).contains(trait.cost))
+            case .fine: #expect((3...4).contains(trait.cost))
+            case .rare: #expect((5...6).contains(trait.cost))
+            case .legendary: #expect((8...9).contains(trait.cost))
+            }
+        }
+        for item in keepsakes {
+            switch item.tier {
+            case .common: #expect((1...2).contains(item.cost))
+            case .treasured: #expect((3...4).contains(item.cost))
+            case .relic: #expect((5...7).contains(item.cost))
+            }
+        }
+
+        let ctx = StoryWorldDeconstructionContext(
+            bookTitle: "诡秘测试卷",
+            chapterTitles: ["第一章 绯红"],
+            openingProse: "绯红月光洒满廷根市的旧书桌。",
+            worldSnippets: ["序列九占卜家"],
+            worldGenre: .westernFantasy
+        )
+        let config = StoryModelConfiguration(endpoint: URL(string: "https://fixture.invalid/v1/chat/completions")!, model: "local")
+        let draft = try StoryWorldDeconstructor.prepareDraft(context: ctx, configuration: config)
+        let result = try await StoryWorldDeconstructor.deconstruct(draft) { _, _ in
+            #"""
+            {
+              "worldGenre":"westernFantasy",
+              "worldSummary":"蒸汽与神秘学交织的雾都。",
+              "powerSystem":"魔药与序列途径。",
+              "ageSuggestions":["二十出头"],
+              "races":["人类"],
+              "origins":["值夜者文职"],
+              "canonRoles":["克莱恩"],
+              "keepsakes":[{"id":"dk1","name":"旧黄铜左轮","tier":"common","cost":2,"description":"可靠手枪","promptRule":"防身。"}],
+              "exclusiveTraits":[
+                {"id":"dt1","name":"右眼单片镜PTSD","tier":"flaw","cost":5,"category":"本书专属","summary":"见到戴单片眼镜的人就想立刻跑路。","promptRule":"遇单片眼镜者本能高度戒备。"},
+                {"id":"dt2","name":"灰雾旁听席","tier":"rare","cost":99,"category":"本书专属","summary":"隐约能听见高维祈祷回音。","promptRule":"关键抉择偶有直觉提示。"}
+              ],
+              "worldBookDrafts":[
+                {"id":"w1","name":"廷根市与黑荆棘安保","keywords":["廷根","黑荆棘"],"content":"廷根市官方值夜者的对外伪装机构。","spoilerGuard":true},
+                {"id":"w2","name":"序列魔药常识","keywords":["魔药","序列"],"content":"服用魔药需遵守扮演法以防失控。","spoilerGuard":true}
+              ]
+            }
+            """#
+        }
+        #expect(result.exclusiveTraits.count == 2)
+        #expect(result.exclusiveTraits[0].tier == .flaw && result.exclusiveTraits[0].cost == -3)
+        #expect(result.exclusiveTraits[1].tier == .rare && result.exclusiveTraits[1].cost == 6)
+        #expect(result.worldBookDrafts.count == 2)
+
+        let records = result.makeWorldBookRecords(bookTitle: "诡秘测试卷")
+        #expect(records.count == 2)
+        #expect(records.allSatisfy { $0.spoilerGuard && $0.groupName == "《诡秘测试卷》· 拆书世界书" })
+        #expect(records[0].keywords == ["廷根", "黑荆棘"])
+    }
 }
 
 extension StoryCharacterBuildAndDeconstructionTests {

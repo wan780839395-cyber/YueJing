@@ -57,6 +57,42 @@ struct StorySceneMemory: Sendable {
 
 public enum StoryIllustrationBatchMode: String, CaseIterable, Sendable { case concurrent, sequential }
 
+public enum StoryIllustrationPromptLanguage: String, CaseIterable, Identifiable, Sendable {
+    case chinese, english
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .chinese: "中文（默认）"
+        case .english: "英文"
+        }
+    }
+    public var subtitle: String {
+        switch self {
+        case .chinese: "中文直接描述画面、人物原名与空间站位，更贴合中文原著与定妆照绑定"
+        case .english: "使用英文生图描述，适合偏好纯英文提示词的生图模型"
+        }
+    }
+}
+
+public enum StoryIllustrationShotMix: String, CaseIterable, Identifiable, Sendable {
+    case balanced, characterFocused, scenicMood
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .balanced: "电影混搭（默认）"
+        case .characterFocused: "偏向人物"
+        case .scenicMood: "多出意境空镜"
+        }
+    }
+    public var subtitle: String {
+        switch self {
+        case .balanced: "人物对手戏与夕阳、孤峰、古亭等空镜意境自然穿插"
+        case .characterFocused: "优先捕捉角色互动、神态与关键动作"
+        case .scenicMood: "积极穿插无人的环境空镜、天色光影与器物特写"
+        }
+    }
+}
+
 public enum StoryInlineImageGuidance {
     public static let enabledKey = "story.inlineImageGuidance.enabled"
     public enum Mode: String, CaseIterable, Sendable {
@@ -81,6 +117,20 @@ public enum StoryInlineImageGuidance {
     }
     public static let batchModeKey = "story.illustration.batchMode", sendReferenceImagesKey = "story.illustration.sendReferences"
     public static let includeSceneFactsKey = "story.illustration.includeSceneFacts", autoIllustrateKey = "story.illustration.auto"
+    public static let promptLanguageKey = "story.illustration.promptLanguage"
+    public static let shotMixKey = "story.illustration.shotMix"
+    public static func promptLanguage(defaults: UserDefaults = .standard) -> StoryIllustrationPromptLanguage {
+        defaults.string(forKey: promptLanguageKey).flatMap(StoryIllustrationPromptLanguage.init) ?? .chinese
+    }
+    public static func setPromptLanguage(_ language: StoryIllustrationPromptLanguage, defaults: UserDefaults = .standard) {
+        defaults.set(language.rawValue, forKey: promptLanguageKey)
+    }
+    public static func shotMix(defaults: UserDefaults = .standard) -> StoryIllustrationShotMix {
+        defaults.string(forKey: shotMixKey).flatMap(StoryIllustrationShotMix.init) ?? .balanced
+    }
+    public static func setShotMix(_ mix: StoryIllustrationShotMix, defaults: UserDefaults = .standard) {
+        defaults.set(mix.rawValue, forKey: shotMixKey)
+    }
     public static func batchMode(defaults: UserDefaults = .standard) -> StoryIllustrationBatchMode {
         defaults.string(forKey: batchModeKey).flatMap(StoryIllustrationBatchMode.init) ?? .concurrent
     }
@@ -92,14 +142,18 @@ public enum StoryInlineImageGuidance {
     public static func setIncludeSceneFacts(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: includeSceneFactsKey) }
     public static func autoIllustrate(defaults: UserDefaults = .standard) -> Bool { flag(autoIllustrateKey, defaults) }
     public static func setAutoIllustrate(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: autoIllustrateKey) }
-    public static let instruction = "After each chosen passage, add a single [img: English scene description] line. Capture one revealing instant in natural visual language. Follow the story's action, identities and setting. Let the moment determine viewpoint, scale, visible details and who, if anyone, is in frame."
+    public static let instruction = "在选定的剧情段落后另起一行写入 [img: 中文画面描述]。只定格一个具体瞬间，写清空间站位、动作神态、环境光影与入画人物原名；遇到景物氛围、转场或情绪留白时，也可直接画空无一人的意境空镜或关键器物特写。"
+    public static let englishInstruction = "After each chosen passage, add a single [img: English scene description] line. Capture one revealing instant in natural visual language. Follow the story's action, identities and setting. Let the moment determine viewpoint, scale, visible details and who, if anyone, is in frame."
     public static func formatGuidance(defaults: UserDefaults = .standard) -> String {
         let cinema = StoryCinemaSettings.load(defaults: defaults)
         let limit = cinema.imageLimit(count(defaults: defaults))
-        let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。即使正文包在 <game> 等容器内，也要在对应段落后另起一行写 [img: 英文画面描述]，不要集中放在末尾。"
+        let language = promptLanguage(defaults: defaults)
+        let tagSample = language == .chinese ? "[img: 中文画面描述]" : "[img: 英文画面描述]"
+        let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。即使正文包在 <game> 等容器内，也要在对应段落后另起一行写 \(tagSample)，不要集中放在末尾。"
+        let mixHint = "不必每张图都出现人物；遇黄昏海面、远山孤亭、雨夜街巷或情绪留白处，可自然切换为无人的意境空镜或器物特写。"
         let preferences = cinema.direction(forStory: true, excluding: [.art, .identity, .scene, .continuity, .references])
         let rhythm = limit > 1 && cinema[.storyboard].enabled ? "相邻镜头各自表现行动、反应或余韵，按当时的站位、视线和持物衔接。" : ""
-        return [format, rhythm, preferences].filter { !$0.isEmpty }.joined(separator: "\n")
+        return [format, mixHint, rhythm, preferences].filter { !$0.isEmpty }.joined(separator: "\n")
     }
     // Direct selection can choose a whole paragraph. Authenticate the copy by exact
     // content digest and adjacency before eliding it from the next text request.
