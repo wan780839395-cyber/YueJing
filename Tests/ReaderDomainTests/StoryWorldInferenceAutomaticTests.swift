@@ -418,15 +418,15 @@ struct StoryWorldInferenceAutomaticTests {
         var settings = StoryWorldSettings()
         settings.strategy = .balanced
         settings.automaticPeople = true
+        settings.perTurnCastReview = true
 
         // Turn 1: one major named character + one minor background extra + one unnamed title.
         let turn1Text = """
         校场石阶上，方盈抬手抱拳。角落里一名灰衣助教匆匆记账后退下。远处站着白衣女祭司。
-        <scene>{"present":["方盈","灰衣助教","白衣女祭司"]}</scene>
         """
         let stage1 = try StorySceneRecorder.parse(text: turn1Text, sheets: [], settings: settings)
         var frame1 = StoryWorldFrame(turn: 1, prior: nil, stage: stage1, source: nil, settings: settings)
-        let req1 = try prepare(frame1, [])
+        let req1 = try prepare(frame1, [], using: settings)
         let ans1 = """
         {"cast":[
             {"name":"方盈","named":true,"importance":"major","present":true,"kind":"person","evidence":"校场石阶上，方盈抬手抱拳。"},
@@ -450,11 +450,10 @@ struct StoryWorldInferenceAutomaticTests {
         let assistantID = try #require(res1.delta.sheets.first(where: { $0.name == "灰衣助教" })?.id)
         let turn2Text = """
         次日清晨，灰衣助教竟拦住了去路；白衣女祭司摘下面纱，轻声自报家门：“我叫沈清辞。”
-        <scene>{"present":["灰衣助教","沈清辞","白衣女祭司"]}</scene>
         """
         let stage2 = try StorySceneRecorder.parse(text: turn2Text, sheets: res1.delta.sheets, settings: settings)
         var frame2 = StoryWorldFrame(turn: 2, prior: frame1, stage: stage2, source: nil, settings: settings)
-        let req2 = try prepare(frame2, res1.delta.sheets)
+        let req2 = try prepare(frame2, res1.delta.sheets, using: settings)
         let ans2 = """
         {"cast":[
             {"id":"\(assistantID.uuidString)","name":"灰衣助教","named":false,"importance":"minor","present":true,"kind":"person","evidence":"次日清晨，灰衣助教竟拦住了去路"},

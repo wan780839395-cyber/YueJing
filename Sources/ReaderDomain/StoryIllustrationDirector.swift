@@ -394,7 +394,7 @@ public enum StoryIllustrationDirector {
         """
 
     static let chineseDirectorFormat = """
-        仅返回纯 JSON array，每项格式：{"anchor":"从所选段落逐字摘录的短句","shotType":"character|scenery|object","characters":["入画角色原名"],"prompt":"独立完整的中文单帧画面描述"}。也可用段落号 "paragraph" 代替 "anchor"。不要输出 [img:] 标签、Markdown 代码块或任何解释。
+        仅返回纯 JSON array，每项格式：{"anchor":"从所选段落逐字摘录的短句","shotType":"character|scenery|object","characters":["入画角色原名"],"prompt":"独立完整的中文单帧画面描述"}。也可用段落号 "paragraph" 代替 "anchor"。不要输出图片标签、Markdown 代码块或任何解释。
         """
 
     static let directorInstruction = """

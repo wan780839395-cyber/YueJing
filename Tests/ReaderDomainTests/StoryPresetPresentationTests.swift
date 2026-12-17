@@ -313,7 +313,7 @@ extension StoryPresetPresentationTests {
         var tavern = StoryTavernConfiguration(); tavern.illustrationMode = .inline
         let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: nil, action: "Go", configuration: config, tavern: tavern)
         let note = try #require(draft.messages.dropLast().last)
-        #expect(note.role == "system" && note.content.contains("[img: 英文画面描述]") && note.content.contains("<game>"))
+        #expect(note.role == "system" && note.content.contains("[img: 中文画面描述]") && note.content.contains("<game>"))
         #expect(draft.messages.last?.content == "Go" && !draft.sceneBrief.history.contains { $0.content.contains("[img:") })
         #expect(StoryInlineImageGuidance.shouldInject(enabled: true, definitions: ["<img src='avatar.png'>"]))
         #expect(!StoryInlineImageGuidance.shouldInject(enabled: true, definitions: ["Use <image_prompt> for output"]))

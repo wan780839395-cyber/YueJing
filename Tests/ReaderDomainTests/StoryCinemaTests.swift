@@ -1302,10 +1302,11 @@ struct StoryCinemaTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let portraitURL = tempDir.appendingPathComponent("fangying.png")
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: portraitURL)
-        var fang = StoryCharacterVisualSheet(name: "方盈", appearanceTokens: "古铜肤色，高马尾",
-                                             outfitTokens: "旧青色宗门长袍", weaponAndPropsTokens: "玄铁长枪")
-        fang.activatePortrait(.init(path: portraitURL.path, bodyID: nil, turn: 1, method: .upload))
+        let pngBytes = try #require(Data(base64Encoded: Self.tiny))
+        try pngBytes.write(to: portraitURL)
+        let fang = StoryCharacterVisualSheet(name: "方盈", appearanceTokens: "古铜肤色，高马尾",
+                                             outfitTokens: "旧青色宗门长袍", weaponAndPropsTokens: "玄铁长枪",
+                                             referenceImagePath: portraitURL.path)
         let matchedEN = StoryCharacterVisualStore.matchedSheets(for: "Fang Ying smiles beneath the sunset", in: [fang])
         #expect(matchedEN.map(\.name) == ["方盈"])
 
