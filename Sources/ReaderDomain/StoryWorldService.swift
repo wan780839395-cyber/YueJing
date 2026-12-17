@@ -260,11 +260,7 @@ extension LibraryStore {
         var frame = try editableWorld(id)
         let delta: StorySceneCast.Delta
         if request.reviewCast {
-            let outcome = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: projected)
-            delta = outcome.delta
-            if request.automatic, !outcome.applied.isEmpty {
-                frame.assists.formUnion(outcome.applied)
-            }
+            delta = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: projected).delta
         } else {
             delta = try StoryWorldInference.merge(StoryWorldReply.decode(reply), for: request, frame: &frame, current: projected)
         }
