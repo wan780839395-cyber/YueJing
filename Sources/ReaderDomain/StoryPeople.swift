@@ -398,7 +398,7 @@ public enum StoryPeople {
         if target.roleTag.isEmpty { target.roleTag = source.roleTag }
         if target.notes.isEmpty { target.notes = source.notes }
         if target.portraitDisplayPath == nil && source.portraitDisplayPath != nil {
-            target.portraitImagePath = source.portraitImagePath
+            target.referenceImagePath = source.referenceImagePath
             target.portrait = source.portrait
         }
         target.dossier.merge(from: source.dossier, excludingSelf: target.id)
