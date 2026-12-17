@@ -8,7 +8,7 @@ struct StoryPersonIdentityFields: View {
     @Binding var dossier: StoryPersonDossier
 
     var body: some View {
-        StoryPersonFields(dossier: $dossier, fields: [.gender, .age, .apparentAge, .species, .birthday])
+        StoryPersonFields(dossier: $dossier, fields: [.gender, .age, .apparentAge, .identity, .faction, .realm])
     }
 }
 
@@ -17,24 +17,50 @@ struct StoryPersonDossierEditor: View {
     @Binding var dossier: StoryPersonDossier
     let appearance: LibraryAppearance
 
+    private static let primaryFields: Set<StoryPersonField> = [
+        .gender, .age, .apparentAge, .identity, .faction, .realm,
+        .personality, .past, .goal,
+        .location, .mood, .injuries, .condition
+    ]
+
+    private static let coreTraitFields: [StoryPersonField] = [.personality, .past, .goal]
+    private static let coreStatusFields: [StoryPersonField] = [.location, .mood, .injuries, .condition]
+
+    private static let extraSections: [(title: String, fields: [StoryPersonField])] = StoryPersonField.sections.compactMap { section in
+        let remaining = section.fields.filter { !primaryFields.contains($0) }
+        return remaining.isEmpty ? nil : (section.title, remaining)
+    }
+
+    private var filledExtraCount: Int {
+        Self.extraSections.flatMap(\.fields).filter { !dossier[$0].isEmpty }.count
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("人物档案")
                 .font(.headline)
                 .foregroundStyle(appearance.foreground)
-            Text("留白的资料可以随剧情补齐。点锁可固定设定，锁住空白也会保留。")
+            Text("留白的资料会随剧情自动补全并持续更新。点锁可固定设定，锁住空白也会保留。")
                 .font(.footnote)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             StoryPersonIdentityFields(dossier: $dossier)
-            ForEach(StoryPersonField.sections.indices.dropFirst(), id: \.self) { index in
-                let section = StoryPersonField.sections[index]
-                DisclosureGroup(section.title) {
-                    StoryPersonFields(dossier: $dossier, fields: section.fields)
-                        .padding(.top, 8)
+            StoryPersonFields(dossier: $dossier, fields: Self.coreTraitFields)
+            StoryPersonFields(dossier: $dossier, fields: Self.coreStatusFields)
+            DisclosureGroup(filledExtraCount > 0 ? "更多细项档案（已填 \(filledExtraCount) 项 · 选填）" : "更多细项档案（选填）") {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Self.extraSections.indices, id: \.self) { index in
+                        let section = Self.extraSections[index]
+                        Text(section.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appearance.secondary)
+                            .padding(.top, index == 0 ? 6 : 2)
+                        StoryPersonFields(dossier: $dossier, fields: section.fields)
+                    }
                 }
-                .frame(minHeight: 44)
+                .padding(.top, 4)
             }
+            .frame(minHeight: 44)
             StoryPersonExtraFields(dossier: $dossier)
             DisclosureGroup("私人笔记") {
                 TextField("不参与剧情提示或定妆", text: $dossier.privateNotes, axis: .vertical)

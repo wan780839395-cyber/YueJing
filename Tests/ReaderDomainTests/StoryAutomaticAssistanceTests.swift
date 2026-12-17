@@ -1097,4 +1097,46 @@ struct StoryAutomaticAssistanceTests {
             #expect(!source.text.contains("不应出现在摘要") && source.text.contains("灯亮了"))
         }
     }
+
+    @Test func prologueCastIndexingRunsOncePerDigestAndRespectsPureTavern() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await emptyFerry(f), id = session.id
+        defer { clearFixtures(id) }
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        var config = StoryModelConfiguration(endpoint: endpoint, model: "offline")
+        config.directStorySend = true
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+        let scheduler = StoryTaskScheduler(policy: policy(1))
+        let opening = "细雨落入青石巷，青衣姑娘沈晚星停步回眸，她手中提着一盏竹骨纸灯。"
+        actor Counter {
+            var count = 0
+            func bump() { count += 1 }
+        }
+        let counter = Counter()
+        let fakeCompletion: StoryCompletion = { _, _ in
+            await counter.bump()
+            return """
+            {"cast":[{"name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
+              "evidence":"青衣姑娘沈晚星停步回眸，她手中提着一盏竹骨纸灯。",
+              "fields":{"gender":"女","appearance":"青衣执灯的清秀姑娘","weapon":"竹骨纸灯"}}],
+             "scene":{"location":"青石巷","weather":"细雨"}}
+            """
+        }
+        await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                  settings: settings, scheduler: scheduler, completion: fakeCompletion)
+        #expect(await counter.count == 1)
+        let savedAfterFirst = StoryCharacterVisualStore.load(sessionID: id)
+        let shen = try #require(savedAfterFirst.first(where: { $0.name == "沈晚星" }))
+        #expect(shen.dossier.gender == "女" && shen.hasPortraitBasics())
+        #expect(shen.appearanceTokens.contains("青衣执灯"))
+
+        // Calling again with the exact same opening digest must be a no-op (zero extra requests).
+        await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                  settings: settings, scheduler: scheduler, completion: fakeCompletion)
+        #expect(await counter.count == 1)
+    }
 }

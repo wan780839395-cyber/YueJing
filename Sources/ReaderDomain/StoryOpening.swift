@@ -402,6 +402,32 @@ public enum StoryWorldGenre: String, CaseIterable, Codable, Equatable, Sendable 
         }
     }
 
+    public var chineseImageWorldAnchorTokens: String {
+        switch self {
+        case .xianxia:
+            return "中式修仙玄幻世界观，默认东亚中式面孔与乌发（另有异族设定除外），传统汉服与道袍广袖，飞檐古建与云雾灵山、青石庭院、东方玉佩法器质感，避免西幻城堡或欧美面孔"
+        case .wuxiaHistorical:
+            return "中式古代武侠历史世界观，默认东亚中式面孔与古装发髻，传统中式长衫劲装，古典木构阁楼、青瓦灯笼与竹林山水，避免西方中世纪风格"
+        case .urbanModern:
+            return "当代东亚现代都市背景，默认东亚现代面孔与日常现代衣着，写实当代城市与室内环境，避免古装或奇幻元素"
+        case .westernFantasy:
+            return "西方奇幻世界观，中世纪奇幻风格服饰与建筑，魔幻秘境氛围"
+        case .scifiCyber:
+            return "未来科幻赛博世界观，高科技装备与流线型未来建筑环境"
+        case .mysterySuspense:
+            return "写实克制的悬疑推理背景，富有张力的电影光影与贴合时代的室内外细节"
+        case .general:
+            return ""
+        }
+    }
+
+    public func imageWorldAnchorTokens(for language: StoryIllustrationPromptLanguage) -> String {
+        switch language {
+        case .chinese: chineseImageWorldAnchorTokens
+        case .english: imageWorldAnchorTokens
+        }
+    }
+
     /// Concise guidance injected into text generation prompts solely for crafting `[img: ...]` tags.
     public var imageWritingGuidance: String {
         switch self {

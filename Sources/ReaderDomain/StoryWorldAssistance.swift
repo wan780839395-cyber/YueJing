@@ -113,9 +113,15 @@ enum StoryWorldInference {
 
     /// The planner, wire projection and reply merger must agree on which gaps are real.
     private static let enrichable: [StoryPersonField] = [
-        .personality,.likes,.dislikes,.habits,.speech,.goal,.ambition,.strengths,
-        .flaws,.values,.skills,.gender,.age,.apparentAge,.species,.face,.body,.skin,.marks,.hairColor,.eyeColor,.hairstyle
+        .identity, .faction, .occupation, .realm, .personality, .likes, .dislikes, .habits, .speech,
+        .past, .goal, .ambition, .strengths, .flaws, .values, .skills,
+        .gender, .age, .apparentAge, .species, .face, .body, .skin, .marks, .hairColor, .eyeColor, .hairstyle
     ]
+
+    /// Identity facts (age/apparentAge/gender/species) can still be backfilled from later story
+    /// revelations even after a portrait already exists; only speculative cosmetic traits remain
+    /// gated once a portrait is fixed.
+    private static let postPortraitBackfillAllowed: Set<StoryPersonField> = [.gender, .age, .apparentAge, .species]
 
     static func gaps(_ actor: StoryCharacterVisualSheet) -> [StoryPersonField] {
         guard actor.dossier.isKnown, !actor.dossier.isArchived, actor.dossier.life != .deceased else { return [] }
@@ -124,19 +130,28 @@ enum StoryWorldInference {
             (actor.portrait.firstRequest == .attempted && actor.portraitFailure == nil && actor.hasPortraitBasics())
         return enrichable.filter { field in
             actor.dossier[field].isEmpty && !actor.dossier.isLocked(field) && existing[field.rawValue] == nil &&
-            (!fixed || !StorySceneCast.appearanceFields.contains(field))
+            (!fixed || !StorySceneCast.appearanceFields.contains(field) || postPortraitBackfillAllowed.contains(field))
         }
     }
 
     private static func needsIntroduction(_ actor: StoryCharacterVisualSheet) -> Bool {
         let dossier = actor.dossier
-        guard !actor.isProtagonist, dossier.isKnown, !dossier.isArchived, dossier.life != .deceased else { return false }
+        guard dossier.isKnown, !dossier.isArchived, dossier.life != .deceased else { return false }
         // A verified enrichment already stored in the dossier survives even
         // if the app exited immediately before removing its reminder.
         if let seen = dossier.firstSeenTurn, enrichable.contains(where: {
             guard let fact = dossier.fact($0) else { return false }
             return fact.origin == .inferred && fact.turn >= seen && !fact.value.isEmpty
         }) { return false }
+        if actor.isProtagonist {
+            // Allow one gentle polish pass for the protagonist when appearance or public persona is sparse.
+            let missingAppearance = actor.appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && dossier.appearanceDescription.isEmpty && !dossier.isLocked(.face)
+            let missingTraits = [StoryPersonField.personality, .habits].contains {
+                dossier[$0].isEmpty && !dossier.isLocked($0)
+            }
+            return missingAppearance || missingTraits
+        }
         // These public traits are independent of portrait/style locks. A long
         // waiting list need not parse anyone's appearance to check attendance.
         return [StoryPersonField.likes, .habits, .personality].contains {
@@ -152,6 +167,9 @@ enum StoryWorldInference {
 
     private static func canIntroduce(_ actor: StoryCharacterVisualSheet) -> Bool {
         let d = actor.dossier
+        if actor.isProtagonist {
+            return (d.life == .alive || d.life == .unknown) && needsIntroduction(actor)
+        }
         return (d.life == .alive || d.life == .unknown) &&
             (d.presence == .present || (d.presence == .unknown && d.companionship == .travelling)) &&
             needsIntroduction(actor)
@@ -261,7 +279,7 @@ enum StoryWorldInference {
                      deferredWorld: Bool = false) -> [Work] {
         guard settings.enabled, settings.strategy != .lean else { return [] }
         let arrivals = Set(people.filter {
-            ($0.dossier.firstSeenTurn == frame.cursor.turn || deferredPeople.contains($0.id)) && canIntroduce($0)
+            (($0.dossier.firstSeenTurn ?? ($0.isProtagonist ? 0 : -1)) == frame.cursor.turn || deferredPeople.contains($0.id)) && canIntroduce($0)
         }.map(\.id))
         let review = needsCastReview(frame, settings: settings, people: people)
         let needsPeople = settings.people && settings.automaticPeople && (!arrivals.isEmpty || review) && !frame.assists.contains(.people)
@@ -325,7 +343,7 @@ enum StoryWorldInference {
         let shareable = automatic && publicPrompts(settings, purposes: work.purposes) &&
             frame.map { canShare($0, purposes: work.purposes) } == true
         if automatic {
-            guard let frame, turn?.sequence == frame.cursor.turn, settings.strategy != .lean,
+            guard let frame, (turn?.sequence ?? 0) == frame.cursor.turn, settings.strategy != .lean,
                   work.purposes.contains(work.kind), work.purposes.isSubset(of: [.people, .world]),
                   work.purposes.isDisjoint(with: frame.assists),
                   (wantsPeople ? (settings.automaticPeople && (!work.targets.isEmpty || work.reviewCast)) : work.targets.isEmpty),
@@ -450,11 +468,11 @@ enum StoryWorldInference {
         """]
         if wantsPeople {
             instructions.append("""
-            只给 mayFill=true 的人补充 missing 列表里的公开资料。可创作鲜明而自然的生活细节，不推翻已有身份，不从名称和职业猜测性别、年龄或种族。不补秘密、生死、在场、关系结论或玩家决定。
-            返回 people 数组，每项含 id、fields 和简短 evidence。fields 可用 personality, likes, dislikes, habits, speech, goal, ambition, strengths, flaws, values, skills, face, body, skin, marks, hairColor, eyeColor, hairstyle。使用字符串。
+            给 mayFill=true 的角色（含主角与配角）补充空白资料，也可对原本过于简略或不够清晰的外貌与资料做温和润色，使描述更鲜活完整，但不要大幅偏离原意，严禁推翻玩家或原文已确立的身份与设定。不补秘密、生死、在场或玩家决定。
+            返回 people 数组，每项含 id、fields 和简短 evidence。优先使用整段自然中文填写核心板块，不必机械拆碎为大量空白细项：fields 可用 appearance（整段整体外貌描写，含气度与辨识特征）、outfit（常驻服饰）、identity、faction、occupation、realm、personality、habits、speech、likes、dislikes、past、goal、ambition、strengths、flaws、values、skills、gender、age、apparentAge、species，以及正文有明确特征时可选填的 face、body、skin、marks、hairColor、eyeColor、hairstyle。使用字符串。
             """)
             if !evidence.isEmpty {
-                instructions.append("若 missing 允许补全 gender、age、apparentAge、species，必须在 evidence 逐字引用 castEvidence 中同时包含人物称呼和字段值的原句。未知留空。")
+                instructions.append("关于 gender、age、apparentAge、species：若正文有明显代词、称谓或性别/外貌年龄特征（如她/他、少女/少年、师姐/师兄、老者等），可结合 castEvidence 自然判断 gender 与 apparentAge；具体岁数 age 与种族 species 请以 castEvidence 明确依据为准并在 evidence 中引用原句，毫无依据则留空。")
             }
             if work.reviewCast { instructions.append(reviewInstructions) }
             instructions.append(settings.peoplePrompt)
@@ -482,7 +500,8 @@ enum StoryWorldInference {
         return .init(kind: work.kind, sessionID: sessionID, turn: turn?.sequence ?? 0,
                      instructions: instructions.filter { !$0.isEmpty }.joined(separator: "\n"),
                      input: input, configuration: configuration, purposes: work.purposes,
-                     cursor: frame?.cursor, revision: revision, source: turn.map { .init(turn:$0) },
+                     cursor: frame?.cursor, revision: revision,
+                     source: turn.map { .init(turn:$0) } ?? (frame?.cursor.turn == 0 ? frame?.source : nil),
                      settings: settings, actors: actors, targets: work.targets, origin: origin,
                      automatic: automatic, planParticipants: schedule.participants, canShare: safeToShare, retry:retry,
                      reviewCast:work.reviewCast, publicEvidence:evidence, knownCast:known)
@@ -589,24 +608,78 @@ enum StoryWorldInference {
         }
         if request.includesPeople {
             for record in response.people ?? [] where request.targets.contains(record.id) {
-                guard let actor = people.sheets.first(where: { $0.id == record.id }),
-                      actor.dossier.isKnown, !actor.dossier.isArchived, actor.dossier.life != .deceased else { continue }
+                guard let actorIndex = people.sheets.firstIndex(where: { $0.id == record.id }) else { continue }
+                let actor = people.sheets[actorIndex]
+                guard actor.dossier.isKnown, !actor.dossier.isArchived, actor.dossier.life != .deceased else { continue }
                 var eligible = Set(gaps(actor))
                 if automatic {
                     guard let requested = request.actors[actor.id], canIntroduce(requested), canIntroduce(actor),
                           actor.bodyIdentity == requested.bodyIdentity else { continue }
                     eligible.formIntersection(gaps(requested))
                 }
-                var fields = [String:String]()
-                for (key,value) in record.fields {
-                    guard let field = StoryPersonField.resolve(key), eligible.contains(field),
-                          !identityEvidence.contains(field) || supported(value, for: actor, evidence: record.evidence,
-                                                                       sources: request.publicEvidence) else { continue }
-                    fields[field.rawValue] = value
+                var inferredFields = [String: String]()
+                var storyFields = [String: String]()
+                var updatedTokens = false
+                for (key, rawValue) in record.fields {
+                    let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !value.isEmpty, !StoryPersonDossier.unknownValues.contains(value.lowercased()),
+                          publicText(value) else { continue }
+                    switch trimmedKey.lowercased() {
+                    case "appearance", "外貌", "外貌描写", "形象":
+                        if !actor.dossier.isLocked(.face), !actor.portraitLocked,
+                           people.sheets[actorIndex].appearanceTokens != value {
+                            people.sheets[actorIndex].appearanceTokens = value
+                            updatedTokens = true
+                        }
+                        continue
+                    case "outfit", "服饰", "衣着", "常驻服饰":
+                        if people.sheets[actorIndex].outfitTokens != value {
+                            people.sheets[actorIndex].outfitTokens = value
+                            updatedTokens = true
+                        }
+                        continue
+                    default:
+                        break
+                    }
+                    guard let field = StoryPersonField.resolve(trimmedKey),
+                          !actor.dossier.isLocked(field) else { continue }
+                    if identityEvidence.contains(field) {
+                        if supported(value, for: actor, evidence: record.evidence, sources: request.publicEvidence) {
+                            storyFields[field.rawValue] = value
+                        } else if contextualIdentityFields.contains(field), eligible.contains(field),
+                                  isValidContextualValue(value, for: field, actor: actor, evidence: record.evidence, sources: request.publicEvidence) {
+                            inferredFields[field.rawValue] = value
+                        }
+                    } else if eligible.contains(field) {
+                        inferredFields[field.rawValue] = value
+                    } else if !StorySceneCast.appearanceFields.contains(field) || !actor.portraitLocked {
+                        // Gentle polishing of existing sparse non-locked dossier fields.
+                        // Uses `.story` only when the existing fact is inferred (or same/later turn non-player)
+                        // so player-locked / established identity fields stay protected.
+                        if let existingFact = actor.dossier.fact(field), existingFact.origin == .inferred,
+                           existingFact.value != value {
+                            storyFields[field.rawValue] = value
+                        }
+                    }
                 }
-                let event = StoryPersonEvent(personID: record.id, name: actor.name, turn: request.turn, fields: fields,
-                                             origin: .inferred, evidence: "基于已知资料补全")
-                if StoryPeople.apply(event, to: &people.sheets) {
+                var appliedAny = updatedTokens
+                if !inferredFields.isEmpty {
+                    let event = StoryPersonEvent(personID: record.id, name: actor.name, turn: request.turn,
+                                                 fields: inferredFields, origin: .inferred, evidence: "基于已知资料补全与润色")
+                    if StoryPeople.apply(event, to: &people.sheets) { appliedAny = true }
+                }
+                if !storyFields.isEmpty {
+                    let event = StoryPersonEvent(personID: record.id, name: actor.name, turn: request.turn,
+                                                 fields: storyFields, origin: .story,
+                                                 evidence: record.evidence?.isEmpty == false ? (record.evidence ?? "剧情资料更新") : "基于已知资料补全与润色")
+                    if StoryPeople.apply(event, to: &people.sheets) { appliedAny = true }
+                }
+                if updatedTokens {
+                    people.sheets[actorIndex].effectiveTurnIndex = max(people.sheets[actorIndex].effectiveTurnIndex, request.turn)
+                    people.sheets[actorIndex].automaticTurn = request.turn
+                }
+                if appliedAny {
                     people.ids.insert(actor.id)
                     filled.insert(actor.id)
                     if let index = people.sheets.firstIndex(where: { $0.id == actor.id }),

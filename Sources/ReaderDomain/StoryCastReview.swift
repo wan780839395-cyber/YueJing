@@ -4,6 +4,10 @@ import Foundation
 /// player-owned identities are resolved locally before this projection.
 extension StoryWorldInference {
     static let identityEvidence: Set<StoryPersonField> = [.gender, .age, .apparentAge, .species]
+    /// Gender and apparentAge can be naturally judged from pronouns/honorifics/cues
+    /// in Chinese prose (e.g. "她", "少女", "师兄") as `.inferred`, while remaining
+    /// seamlessly overridable by explicit `.story` revelations or `.player` edits.
+    static let contextualIdentityFields: Set<StoryPersonField> = [.gender, .apparentAge]
 
     static func needsCastReview(_ frame: StoryWorldFrame, settings: StoryWorldSettings,
                                 people: [StoryCharacterVisualSheet]) -> Bool {
@@ -16,8 +20,11 @@ extension StoryWorldInference {
                 return true
             }
         }
-        // The first public scene may only have an event summary and no
-        // character IDs. Do not schedule a fresh census on every message when perTurnCastReview is off.
+        // Prologue (turn 0) or first public scene with visible text should index characters once.
+        if frame.cursor.turn == 0 && stage.castWithheld != true {
+            return stage.paragraphs.contains(where: { !$0.isEmpty && publicText($0) })
+                || (!stage.summary.isEmpty && publicText(stage.summary))
+        }
         return frame.cursor.turn == 1 && stage.present == nil && stage.castWithheld != true
             && !stage.summary.isEmpty && publicText(stage.summary)
             && !people.contains { !$0.isProtagonist && $0.dossier.isKnown && $0.dossier.presence == .present }
@@ -42,18 +49,66 @@ extension StoryWorldInference {
 
     static func supported(_ value: String, for actor: StoryCharacterVisualSheet, evidence: String?,
                           sources: [String]) -> Bool {
-        guard !value.isEmpty, let evidence, evidence.contains(value),
-              ([actor.name] + actor.aliases).contains(where: { !$0.isEmpty && evidence.contains($0) }) else { return false }
-        return sources.contains { $0.contains(evidence) }
+        guard !value.isEmpty, let evidence, !evidence.isEmpty else { return false }
+        let normSources = sources.map(normalizedEvidence)
+        let joined = normSources.joined(separator: " ")
+        guard evidenceMatches(evidence, in: sources, normalizedSources: normSources, joinedNormalized: joined) else { return false }
+        let normEvidence = normalizedEvidence(evidence)
+        let normValue = normalizedEvidence(value)
+        guard evidence.contains(value) || normEvidence.contains(normValue) else { return false }
+        return ([actor.name] + actor.aliases).contains(where: { term in
+            !term.isEmpty && (evidence.contains(term) || termSharesAnchor(term, with: evidence))
+        })
+    }
+
+    private static let recognizedGenders: Set<String> = [
+        "男", "女", "男性", "女性", "男子", "女子", "双性", "无性", "中性", "非二元",
+        "male", "female", "man", "woman", "non-binary", "nonbinary", "androgynous", "intersex", "agender"
+    ]
+
+    /// Validates contextual AI judgment for `.gender` and `.apparentAge` when the literal value
+    /// isn't verbatim in the quote (e.g. "她/少女/师兄" in Chinese prose), while rejecting
+    /// nonsensical placeholders or unsupported fabrications.
+    static func isValidContextualValue(_ value: String, for field: StoryPersonField,
+                                       actor: StoryCharacterVisualSheet, evidence: String?,
+                                       sources: [String]) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !StoryPersonDossier.unknownValues.contains(trimmed.lowercased()),
+              publicText(trimmed), !sources.isEmpty else { return false }
+        let normSources = sources.map(normalizedEvidence)
+        let joined = normSources.joined(separator: " ")
+        if let evidence, !evidence.isEmpty {
+            guard evidenceMatches(evidence, in: sources, normalizedSources: normSources, joinedNormalized: joined) else {
+                return false
+            }
+        } else {
+            let terms = [actor.name] + actor.aliases
+            guard terms.contains(where: { term in
+                !term.isEmpty && sources.contains(where: { $0.contains(term) || termSharesAnchor(term, with: $0) })
+            }) else { return false }
+        }
+        switch field {
+        case .gender:
+            return recognizedGenders.contains(trimmed.lowercased())
+        case .apparentAge:
+            return trimmed.count <= 24
+        default:
+            return false
+        }
     }
 
     static let reviewInstructions = """
-    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物。按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、谈及或已经离场的人都不是新人物。不要把方位和连接词当成人名。
+    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物（也包含已有资料发生更新或新披露的已知角色，包括主角），按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、仅顺口谈及或已经离场的人不要新建为新人物，不要把方位和连接词当成人名。
     严格区分人物重要度，每项增加 importance 字段：
     - "major"（重要/主要/可互动角色）：有名有姓的角色、与主角直接对话/交易/冲突/同行的角色、带有鲜明剧情伏笔或明显还会再登场的角色——绝对不要遗漏。
     - "minor"（暂记路人）：仅一句带过、无姓名、无实质剧情推进的一次性背景工具人（如普通门卫、店小二、背景助教、围观甲乙）。
-    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 只写原文中的姓名或稳定称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。若某已知代称角色（如「白衣女祭司」）在本幕揭示真名，请填入其在 knownCast 中的 id，name 填新真名，named 填 true，并把旧代称放入 aliases，原地升级不要新建重复角色。evidence 必须从 castEvidence 中摘录包含该人及相关别称的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并，不要返回玩家。
-    在同一项的 fields 补充该人的公开资料，沿用 people 的字段规则。性别、年龄、外貌年龄和种族仅在 evidence 原文明示时摘录原词，缺少依据留空。
+    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 只写原文中的姓名或稳定称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。若某已知角色（含主角或代称角色）在 knownCast 中已有记录，请填入其 id；代称角色若在本幕揭示真名，name 填新真名、named 填 true 并把旧代称放入 aliases，原地升级不要新建重复角色。evidence 必须从 castEvidence 中摘录包含该人的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并；不要新建第二个主角。
+    在同一项的 fields 中补充并随剧情持续更新该人的完整公开档案，优先精炼填写核心大块（不必机械拆碎为大量空白细项）：
+    - 基础身份：gender、age、apparentAge、species、identity、faction、occupation、realm、mentor
+    - 外貌与装扮：优先用整段自然鲜活的中文写 appearance（整体外貌描写，含五官发色气度与辨识特征）、outfit（常驻服饰）、weapon（随身器物）
+    - 性情与经历：personality、habits、speech、likes、past、goal、skills
+    - 当前近况：location、mood、injuries、condition、action
+    关于性别与外貌年龄：正文虽未直接写“男/女”或具体岁数，但若出现明显代词、称谓或性别/年龄特征（如她/他、少女/少年、师姐/师兄、姑娘/公子、老翁/老妪等），请结合语境自然判断并填写；完全看不出线索时留空。若原文已有描写但过于简略，可温和润色使其更清晰生动，但勿大幅改动原意或推翻玩家与原文已确立的设定。已有角色在本幕新披露的年龄、外貌、身份、境界、性情、过往或近况变化，也请直接写入 fields 以便持续更新档案。
     若输入中的时间、地点、天气或本幕摘要缺失，可在顶层附加可选 scene 对象 {"time":"...","location":"...","weather":"...","summary":"一句话公开摘要"}，仅填原文明确写到的公开信息，没写到的留空。
     """
 
@@ -109,7 +164,7 @@ extension StoryWorldInference {
     static func applyCast(_ rows: [Any], request: StoryWorldRequest, frame: inout StoryWorldFrame,
                           people: inout StorySceneCast.Delta, filled: inout Set<UUID>) -> Bool {
         let reserved = Set(people.sheets.lazy.filter {
-            !$0.dossier.isKnown || ($0.dossier.isArchived && !$0.dossier.isMinorTransient) || $0.isProtagonist
+            !$0.dossier.isKnown || ($0.dossier.isArchived && !$0.dossier.isMinorTransient)
         }.flatMap { [$0.name] + $0.aliases }.map(StoryPeople.key))
         let stated = frame.stage.changes.filter { $0.fields["presence"] != nil }
         var accepted = rows.isEmpty
@@ -151,6 +206,28 @@ extension StoryWorldInference {
             if let claimed = data["id"], !(claimed is NSNull) {
                 guard let key = claimed as? String, let id = UUID(uuidString: key),
                       request.knownCast[id] != nil, previous?.id == id else { continue }
+            }
+            // Existing protagonist rows can receive public dossier updates and gentle
+            // polishing, but cast review never renames the protagonist or creates a duplicate.
+            if let previous, previous.isProtagonist {
+                guard previous.dossier.isKnown, !previous.dossier.isArchived,
+                      previous.dossier.life != .deceased, previous.effectiveTurnIndex <= request.turn,
+                      request.knownCast[previous.id] != nil || people.ids.contains(previous.id) else { continue }
+                if let index = people.sheets.firstIndex(where: { $0.id == previous.id }),
+                   let rawFields = data["fields"] as? [String: Any], StoryStagePrivacy.visible(rawFields) {
+                    let updated = applyCastFields(rawFields, to: previous, at: index, quote: quote,
+                                                  request: request, people: &people)
+                    if updated {
+                        filled.insert(previous.id)
+                        people.ids.insert(previous.id)
+                        let latest = people.sheets[index]
+                        if latest.canStartFirstPortrait && latest.hasPortraitBasics() && !previous.hasPortraitBasics() {
+                            people.portraitIDs.insert(previous.id)
+                        }
+                    }
+                }
+                accepted = true
+                continue
             }
             if let previous {
                 guard previous.dossier.isKnown, !previous.isProtagonist,
@@ -215,17 +292,10 @@ extension StoryWorldInference {
             }
             people.sheets[index] = actor
             if let rawFields = data["fields"] as? [String: Any], StoryStagePrivacy.visible(rawFields) {
-                let missing = Set(gaps(actor))
-                var facts = [String: String]()
-                for (key, raw) in rawFields {
-                    guard let field = StoryPersonField.resolve(key), missing.contains(field),
-                          let value = raw as? String, publicText(value),
-                          !identityEvidence.contains(field) || supported(value, for: actor, evidence: quote, sources: request.publicEvidence)
-                    else { continue }
-                    facts[field.rawValue] = value
+                if applyCastFields(rawFields, to: actor, at: index, quote: quote,
+                                   request: request, people: &people) {
+                    filled.insert(id)
                 }
-                if StoryPeople.apply(.init(personID: id, name: actor.name, turn: request.turn, fields: facts,
-                                        origin: .inferred, evidence: quote), to: &people.sheets) { filled.insert(id) }
             }
             let person = people.sheets[index]
             if previous != person {
@@ -246,5 +316,99 @@ extension StoryWorldInference {
             frame.state.present = present
         }
         return accepted
+    }
+
+    /// Applies public dossier updates extracted from the current turn's prose.
+    /// - Supports all dossier fields (identity, background, appearance, personality, history, status)
+    ///   plus holistic `appearance` / `outfit` / `weapon` / `roleTag` tokens.
+    /// - Does NOT block later-turn fact revelations (e.g. age or eye color) after a portrait exists.
+    /// - Allows contextual AI judgment for `.gender` and `.apparentAge` as `.inferred` when the
+    ///   literal token isn't verbatim in the quote, so later `.story` or `.player` facts can override it.
+    private static func applyCastFields(_ rawFields: [String: Any], to actor: StoryCharacterVisualSheet,
+                                        at index: Int, quote: String, request: StoryWorldRequest,
+                                        people: inout StorySceneCast.Delta) -> Bool {
+        var storyFacts = [String: String]()
+        var inferredFacts = [String: String]()
+        var updatedTokens = false
+
+        for (key, raw) in rawFields {
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let rawValue = raw as? String else { continue }
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, !StoryPersonDossier.unknownValues.contains(value.lowercased()),
+                  publicText(value) else { continue }
+
+            switch trimmedKey.lowercased() {
+            case "appearance", "外貌", "外貌描写", "形象":
+                if !actor.dossier.isLocked(.face), people.sheets[index].appearanceTokens != value {
+                    // Allow filling empty appearance or gently polishing/expanding existing prose
+                    // without overwriting locked records.
+                    if people.sheets[index].appearanceTokens.isEmpty || !actor.portraitLocked {
+                        people.sheets[index].appearanceTokens = value
+                        updatedTokens = true
+                    }
+                }
+                continue
+            case "outfit", "服饰", "衣着", "常驻服饰":
+                if people.sheets[index].outfitTokens != value {
+                    people.sheets[index].outfitTokens = value
+                    updatedTokens = true
+                }
+                continue
+            case "weapon", "武器", "随身器物", "法宝":
+                if people.sheets[index].weaponAndPropsTokens != value {
+                    people.sheets[index].weaponAndPropsTokens = value
+                    updatedTokens = true
+                }
+                continue
+            case "roletag", "角色定位", "身份定位":
+                if !actor.isProtagonist, people.sheets[index].roleTag != value {
+                    people.sheets[index].roleTag = value
+                    updatedTokens = true
+                }
+                continue
+            default:
+                break
+            }
+
+            guard let field = StoryPersonField.resolve(trimmedKey),
+                  !actor.dossier.isLocked(field) else { continue }
+
+            if identityEvidence.contains(field) {
+                if supported(value, for: actor, evidence: quote, sources: request.publicEvidence) {
+                    storyFacts[field.rawValue] = value
+                } else if contextualIdentityFields.contains(field), actor.dossier[field].isEmpty,
+                          isValidContextualValue(value, for: field, actor: actor, evidence: quote, sources: request.publicEvidence) {
+                    // Natural contextual judgment (e.g. "她/少女/师兄" -> gender/apparentAge)
+                    // stored as `.inferred` so later explicit revelations can seamlessly refine it.
+                    inferredFacts[field.rawValue] = value
+                }
+            } else {
+                // Non-identity fields (background, appearance, personality, past, status, etc.)
+                // evolve continuously with the story while respecting field locks and turn order.
+                storyFacts[field.rawValue] = value
+            }
+        }
+
+        var changed = updatedTokens
+        if !inferredFacts.isEmpty {
+            if StoryPeople.apply(.init(personID: actor.id, name: actor.name, turn: request.turn,
+                                       fields: inferredFacts, origin: .inferred, evidence: quote),
+                                 to: &people.sheets) {
+                changed = true
+            }
+        }
+        if !storyFacts.isEmpty {
+            if StoryPeople.apply(.init(personID: actor.id, name: actor.name, turn: request.turn,
+                                       fields: storyFacts, origin: .story, evidence: quote),
+                                 to: &people.sheets) {
+                changed = true
+            }
+        }
+        if updatedTokens {
+            people.sheets[index].effectiveTurnIndex = max(people.sheets[index].effectiveTurnIndex, request.turn)
+            people.sheets[index].automaticTurn = request.turn
+        }
+        return changed
     }
 }

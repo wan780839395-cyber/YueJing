@@ -63,6 +63,8 @@ private final class StoryPortraitStudio: ObservableObject {
     }
 
     var missing: [String] { person.missingPortraitDetails(profile: profile) }
+    var canDrawManually: Bool { person.canManuallyDrawPortrait(profile: profile) }
+    var suggestedDetails: [String] { person.suggestedPortraitDetails(profile: profile) }
 
     private var revision = 0
     func reload() async {
@@ -288,7 +290,7 @@ struct StoryPortraitStudioSheet: View {
             Text("新身体尚未定妆").font(.headline)
             Text("旧身份照不会作为参考。直接绘制只发一次请求，成功即采用。也可以先选图或生成候选照。")
                 .font(.callout).foregroundStyle(appearance.secondary)
-            if studio.configured && studio.missing.isEmpty {
+            if studio.configured && studio.canDrawManually {
                 StoryPortraitPrompt(title: "预览新身份与描述", prompt: studio.preview)
                 Button("为新身体绘制一张") { studio.approveAndDraw() }
                     .buttonStyle(.borderedProminent)
@@ -351,9 +353,15 @@ private struct StoryPortraitComposer: View {
     @AppStorage(StoryInlineImageGuidance.sendReferenceImagesKey) private var sendReferences = true
 
     private var ready: Bool {
-        guard studio.configured, studio.missing.isEmpty else { return false }
+        guard studio.configured, studio.canDrawManually else { return false }
         if studio.method.usesReference && (!studio.hasReference || !sendReferences) { return false }
         return studio.method != .restyle || !studio.styling.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var generateButtonTitle: String {
+        let base = studio.hasReference ? "生成候选照" : "绘制定妆候选照"
+        let suffix = (studio.allowFallback && !studio.person.isFirstPortraitForNewBody) ? "最多两次请求" : "一次请求"
+        return "\(base) · \(suffix)"
     }
 
     var body: some View {
@@ -391,9 +399,12 @@ private struct StoryPortraitComposer: View {
                     .textFieldStyle(.roundedBorder)
             }
             StoryPortraitPrompt(title: "预览本次人物资料与描述", prompt: studio.preview)
-            if !studio.missing.isEmpty {
-                Text("请先补充" + studio.missing.joined(separator: "、") + "。")
+            if !studio.canDrawManually {
+                Text("请先在人物资料中填写姓名。")
                     .font(.footnote).foregroundStyle(studio.appearance.sealAccent)
+            } else if !studio.suggestedDetails.isEmpty {
+                Text("可选补充：" + studio.suggestedDetails.joined(separator: "、") + "（留空也可直接绘制，后续剧情披露后会自动补全）。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if !studio.configured {
                 Text("尚未配置生图模型，仍可从本机选图。").font(.footnote).foregroundStyle(.secondary)
@@ -404,11 +415,14 @@ private struct StoryPortraitComposer: View {
                         .font(.footnote)
                 }
             }
-            Button(studio.allowFallback && !studio.person.isFirstPortraitForNewBody ?
-                   "生成候选照 · 最多两次请求" : "生成候选照 · 一次请求") { studio.generate() }
+            Button(generateButtonTitle) { studio.generate() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!ready)
                 .accessibilityIdentifier("story.portraits.generate")
+            if !studio.hasReference {
+                Text("生成后可先预览效果，点击「采用这张照片」即设为正式定妆照。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
         .onChange(of: sendReferences) { enabled in
             if !enabled {

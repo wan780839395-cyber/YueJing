@@ -321,24 +321,60 @@ extension StoryCharacterVisualSheet {
         }.joined(separator: "; ")
     }
 
+    /// Manual studio generation only requires a known record with a valid name.
+    /// Missing gender/age/appearance stays an optional suggestion instead of disabling the button.
+    public func canManuallyDrawPortrait(profile: StoryCharacterProfile? = nil) -> Bool {
+        guard dossier.isKnown else { return false }
+        return !Self.isUnspecifiedPortraitValue(name)
+    }
+
+    private static func isUnspecifiedPortraitValue(_ value: String) -> Bool {
+        StoryPersonDossier.unknownValues.contains(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static let genericRoleTags: Set<String> = ["主角", "配角", "角色卡", "角色", "人物", "路人", "npc"]
+
+    /// Automatic first-portrait gate (Scheme A): requires a valid name plus either gender
+    /// or at least one recognizable appearance/clothing/identity cue. Age is never a hard blocker.
     public func missingPortraitDetails(profile: StoryCharacterProfile? = nil) -> [String] {
         let identity = portraitDossier(profile: profile)
-        func unspecified(_ value: String) -> Bool {
-            StoryPersonDossier.unknownValues.contains(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        }
+        func unspecified(_ value: String) -> Bool { Self.isUnspecifiedPortraitValue(value) }
         var missing: [String] = []
         if unspecified(name) { missing.append("姓名") }
-        if unspecified(identity.gender) { missing.append("性别") }
-        if unspecified(identity.age) && unspecified(dossier.apparentAge) { missing.append("年龄或外貌年龄") }
+        let hasGender = !unspecified(identity.gender)
         let physicalTraits = [dossier.face, dossier.body, dossier.skin, dossier.hairColor,
-                              dossier.eyeColor, dossier.marks, dossier.hairstyle]
-        if (!isProtagonist || bodyIdentity != nil) && physicalTraits.allSatisfy(unspecified) {
-            let appearance = StoryAppearance.identityTraits(appearanceTokens, dossier: identity, separateOutfit: true)
-            if unspecified(appearance) || appearance == roleTag || appearance == outfitTokens {
-                missing.append("可辨认的外貌")
-            }
+                              dossier.eyeColor, dossier.marks, dossier.hairstyle,
+                              identity.species, identity.age, dossier.apparentAge]
+        let hasPhysical = physicalTraits.contains { !unspecified($0) }
+        let appearance = StoryAppearance.identityTraits(appearanceTokens, dossier: identity, separateOutfit: true)
+        let hasAppearanceText = !unspecified(appearance) && appearance != roleTag
+        let hero = portraitProfile(profile)
+        let hasHeroNote = !unspecified(hero?.appearanceNote ?? "") || !unspecified(hero?.identity ?? "")
+        let trimmedRole = roleTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSpecificRole = !unspecified(trimmedRole) && !Self.genericRoleTags.contains(trimmedRole.lowercased())
+        let hasIdentityCue = hasSpecificRole || !unspecified(dossier.identity) || !unspecified(dossier.occupation)
+            || !unspecified(dossier.faction) || !unspecified(outfitTokens) || hasHeroNote
+        if !hasGender && !hasPhysical && !hasAppearanceText && !hasIdentityCue {
+            missing.append("性别或外貌特征")
         }
         return missing
+    }
+
+    /// Optional suggestions displayed in the portrait studio without blocking manual generation.
+    public func suggestedPortraitDetails(profile: StoryCharacterProfile? = nil) -> [String] {
+        let identity = portraitDossier(profile: profile)
+        func unspecified(_ value: String) -> Bool { Self.isUnspecifiedPortraitValue(value) }
+        var suggestions: [String] = []
+        if unspecified(identity.gender) { suggestions.append("性别") }
+        if unspecified(identity.age) && unspecified(dossier.apparentAge) { suggestions.append("年龄或外貌年龄") }
+        let physicalTraits = [dossier.face, dossier.body, dossier.skin, dossier.hairColor,
+                              dossier.eyeColor, dossier.marks, dossier.hairstyle]
+        let appearance = StoryAppearance.identityTraits(appearanceTokens, dossier: identity, separateOutfit: true)
+        let heroNote = portraitProfile(profile)?.appearanceNote ?? ""
+        if physicalTraits.allSatisfy(unspecified) && unspecified(appearance) && unspecified(heroNote) {
+            suggestions.append("外貌描写")
+        }
+        return suggestions
     }
 
     mutating func activatePortrait(_ version: StoryPortraitVersion) {

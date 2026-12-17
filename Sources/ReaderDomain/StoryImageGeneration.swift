@@ -381,39 +381,82 @@ public enum StoryImageGenerator {
     public static func characterPortraitPrompt(for sheet: StoryCharacterVisualSheet, stylePrompt: String,
                                               profile: StoryCharacterProfile? = nil, stylePreset: StoryImageStylePreset? = nil,
                                               method: StoryPortraitMethod = .redesign, styling: String = "",
-                                              direction: String = "") -> String {
+                                              direction: String = "",
+                                              language: StoryIllustrationPromptLanguage? = nil,
+                                              defaults: UserDefaults = .standard) -> String {
         guard sheet.dossier.isKnown else { return "" }
+        let effectiveLanguage = language ?? StoryInlineImageGuidance.promptLanguage(defaults: defaults)
         let identity = sheet.portraitIdentity(profile: profile, restyling: method == .restyle)
         let custom = direction.trimmingCharacters(in: .whitespacesAndNewlines)
-        var parts: [String]
-        if custom.isEmpty {
-            parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
-                         "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
-                         "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
-        } else {
-            parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable.",
-                     "Use this direction only for framing, expression, pose, background and lighting. \(custom)"]
+        let roleContext = sheet.portraitRoleContext(profile: profile, restyling: method == .restyle)
+        let styleTokens = (stylePreset != nil && stylePreset?.id != "style-reference")
+            ? (stylePreset?.effectiveTokens(for: effectiveLanguage) ?? "") : ""
+        switch effectiveLanguage {
+        case .chinese:
+            var parts: [String]
+            if custom.isEmpty {
+                parts = [
+                    "85mm 平视半身定妆照，人物为「\(sheet.name)」，微侧身四分之三角度，面部清晰无遮挡，双手自然放松。",
+                    "竖构图 3:4 人物定妆卡（画幅比例 3:4）。",
+                    "柔和主光塑造面部立体感，肩侧一缕轻柔轮廓光，衣褶连贯自然、高光克制，主体轮廓清晰可辨。"
+                ]
+            } else {
+                parts = [
+                    "竖构图 3:4 人物身份定妆照，人物为「\(sheet.name)」，保持主体形象鲜明可辨。",
+                    "以下自定义指导仅用于构图、神态、姿势、背景与光影：\(custom)"
+                ]
+            }
+            func add(_ label: String, _ value: String) {
+                let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(label + "：" + text) }
+            }
+            parts.append("画面仅绘单人主体。以下已确认的人物资料优先于职业、备注、画风和服饰推测。")
+            add("性别", identity.gender)
+            add("年龄", identity.age)
+            add("外貌年龄", sheet.dossier.apparentAge)
+            add("种族", identity.species)
+            add("外貌与发饰", identity.appearance)
+            if method == .restyle {
+                add("本次限定换装/发型/妆容", styling)
+            } else {
+                add("常驻服饰", sheet.outfitTokens)
+            }
+            add("随身器物", sheet.weaponAndPropsTokens)
+            add("世界观背景", stylePrompt)
+            add("画风表现", styleTokens)
+            add("角色气质与身份参考", roleContext)
+            return parts.joined(separator: "\n")
+        case .english:
+            var parts: [String]
+            if custom.isEmpty {
+                parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
+                             "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
+                             "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
+            } else {
+                parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable.",
+                         "Use this direction only for framing, expression, pose, background and lighting. \(custom)"]
+            }
+            func add(_ label: String, _ value: String) {
+                let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { parts.append(label + ": " + text) }
+            }
+            parts.append("One subject. Treat the following declared identity as authoritative over occupation, notes, style and clothing.")
+            add("Gender", identity.gender)
+            add("Age", identity.age)
+            add("Apparent age", sheet.dossier.apparentAge)
+            add("Species", identity.species)
+            add("Face and hair", identity.appearance)
+            if method == .restyle {
+                add("New outfit, hair or makeup for this portrait only", styling)
+            } else {
+                add("Clothing", sheet.outfitTokens)
+            }
+            add("Visible prop", sheet.weaponAndPropsTokens)
+            add("Setting", stylePrompt)
+            add("Rendering", styleTokens)
+            add("Profile role context", roleContext)
+            return parts.joined(separator: " ")
         }
-        func add(_ label: String, _ value: String) {
-            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { parts.append(label + ": " + text) }
-        }
-        parts.append("One subject. Treat the following declared identity as authoritative over occupation, notes, style and clothing.")
-        add("Gender", identity.gender)
-        add("Age", identity.age)
-        add("Apparent age", sheet.dossier.apparentAge)
-        add("Species", identity.species)
-        add("Face and hair", identity.appearance)
-        if method == .restyle {
-            add("New outfit, hair or makeup for this portrait only", styling)
-        } else {
-            add("Clothing", sheet.outfitTokens)
-        }
-        add("Visible prop", sheet.weaponAndPropsTokens)
-        add("Setting", stylePrompt)
-        if let stylePreset, stylePreset.id != "style-reference" { add("Rendering", stylePreset.promptTokens) }
-        add("Profile role context", sheet.portraitRoleContext(profile: profile, restyling: method == .restyle))
-        return parts.joined(separator: " ")
     }
 
     // UserDefaults is documented as thread-safe but not Sendable. This handle is read only
@@ -439,9 +482,11 @@ public enum StoryImageGenerator {
         guard method != .legacy, method != .upload, sheet.portraitCandidate == nil else { throw StoryPortraitIssue.stale }
         let wasStored = try StoryCharacterVisualStore.beginPortrait(sheet, sessionID: sessionID, profile: profile, stylePreset: stylePreset, automatic: automatic, defaults: defaults)
         defer { StoryCharacterVisualStore.endPortrait(sheet, sessionID: sessionID) }
+        let language = StoryInlineImageGuidance.promptLanguage(defaults: defaults)
         let prompt = characterPortraitPrompt(for: sheet, stylePrompt: stylePrompt, profile: profile,
                                              stylePreset: stylePreset, method: method, styling: styling,
-                                             direction: StoryWorldSettings.load(defaults: defaults).portraitPrompt)
+                                             direction: StoryWorldSettings.load(defaults: defaults).portraitPrompt,
+                                             language: language, defaults: defaults)
         let portrait = portraitConfiguration(for: configuration)
         let preferences = PortraitPreferences(value: defaults)
         let checkReferences: @Sendable () throws -> Void = {
@@ -458,7 +503,9 @@ public enum StoryImageGenerator {
             }
             let useOldSize = !automatic && allowSizeFallback && !sheet.isFirstPortraitForNewBody &&
                 paths.isEmpty && portrait.size != configuration.size
-            let label = "Preserve \(sheet.name)'s facial identity and proportions only. Follow the written design for the current look."
+            let label = language == .chinese
+                ? "仅保持「\(sheet.name)」的面部五官特征与神韵比例，其余妆造、服饰与构图严格服从本次文字描述。"
+                : "Preserve \(sheet.name)'s facial identity and proportions only. Follow the written design for the current look."
             return try await perform(prompt: prompt, configuration: portrait, fetch: fetch, referenceImagePaths: paths,
                                      fallbackSize: useOldSize ? configuration.size : nil, labels: paths.isEmpty ? [] : [label],
                                      allowTextFallback: !automatic && allowTextFallback, automatic: automatic,

@@ -209,6 +209,10 @@ extension LibraryStore {
                 guard let frame, frame.source?.contentDigest == source.contentDigest,
                       StoryWorldJournal.positions(current, frame:frame, sessionID:id) != nil else { throw StoryTaskProblem.changed }
             }
+        } else if tip == nil, let source = request.source {
+            guard let frame, frame.cursor.turn == 0, frame.source?.contentDigest == source.contentDigest else {
+                throw StoryTaskProblem.changed
+            }
         }
         let saved = StoryCharacterVisualStore.load(sessionID:id)
         let people = StoryPeople.project(session:session, sheets:saved)
@@ -256,13 +260,34 @@ extension LibraryStore {
         var frame = try editableWorld(id)
         let delta: StorySceneCast.Delta
         if request.reviewCast {
-            delta = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: projected).delta
+            let outcome = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: projected)
+            delta = outcome.delta
+            if request.automatic, !outcome.applied.isEmpty {
+                frame.assists.formUnion(outcome.applied)
+            }
         } else {
             delta = try StoryWorldInference.merge(StoryWorldReply.decode(reply), for: request, frame: &frame, current: projected)
         }
         try persistWorldResult(request, frame:frame, delta:delta, old:old)
         try? retireAutomaticScene(request, changed:delta.ids)
         return nil
+    }
+
+    func preparePrologueCastRequest(sessionID id: UUID, openingText: String,
+                                    settings: StoryWorldSettings,
+                                    fallback: StoryModelConfiguration? = nil) throws -> StoryWorldRequest? {
+        let (session, tip, _, _) = try currentWorld(id)
+        guard tip == nil, !session.isPureTavern, settings.enabled else { return nil }
+        guard let frame = try StoryWorldProcessor.recordOpening(session: session, openingText: openingText, settings: settings) else {
+            return nil
+        }
+        guard settings.people, settings.automaticPeople, settings.strategy != .lean,
+              frame.cursor.turn == 0, !frame.assists.contains(.people) else { return nil }
+        let sheets = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: id))
+        let jobs = StoryWorldInference.jobs(settings: settings, frame: frame, people: sheets)
+        guard let job = jobs.first(where: { $0.purposes.contains(.people) }) else { return nil }
+        let config = try StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
+        return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: true)
     }
 
     func finishAutomaticWorld(_ request: StoryWorldRequest, reply: String,
@@ -370,6 +395,35 @@ extension LibraryService {
         guard !request.automatic, !request.isAssistanceRetry else { throw StoryTaskProblem.changed }
         return try await runWorldRequest(request) { configuration, data in
             try await StoryModelTransport.complete(configuration:configuration, body:data) { _ in }
+        }
+    }
+
+    /// Idempotently indexes the prologue (turn 0) cast, setting cues, and protagonist/companion dossiers.
+    /// Safe to invoke when a new session opens or after saving a revised prologue; never repeats once
+    /// the same prologue digest has already been indexed.
+    public func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,
+                                          fallback: StoryModelConfiguration? = nil) async {
+        await indexPrologueCastIfNeeded(sessionID: id, openingText: openingText, fallback: fallback,
+                                        settings: StoryWorldSettings.load(), scheduler: .shared) { configuration, data in
+            try await StoryModelTransport.complete(configuration: configuration, body: data) { _ in }
+        }
+    }
+
+    func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,
+                                   fallback: StoryModelConfiguration? = nil,
+                                   settings: StoryWorldSettings,
+                                   scheduler: StoryTaskScheduler,
+                                   completion: @escaping StoryCompletion) async {
+        let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, settings.enabled else { return }
+        do {
+            guard let request = try await store.preparePrologueCastRequest(
+                sessionID: id, openingText: openingText, settings: settings, fallback: fallback
+            ) else { return }
+            guard await scheduler.automaticTextAvailability(sessionID: id, turn: 0) != .textDisabled else { return }
+            _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
+        } catch {
+            // Prologue indexing is a non-blocking enhancement; never disrupt prologue reading or turn 1.
         }
     }
 

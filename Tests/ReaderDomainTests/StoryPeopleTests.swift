@@ -342,7 +342,8 @@ struct StoryPeopleTests {
         let cleared = try JSONDecoder().decode(Sheet.self, from: JSONEncoder().encode(edited))
         let reopened = try #require(StoryPeople.project(session: branch, sheets: [cleared]).first)
         #expect(reopened.dossier.gender.isEmpty && reopened.dossier.fact(.gender) == nil)
-        #expect(reopened.missingPortraitDetails(profile: branch.profile).contains("性别"))
+        #expect(reopened.suggestedPortraitDetails(profile: branch.profile).contains("性别"))
+        #expect(reopened.hasPortraitBasics(profile: branch.profile))
     }
 
     @Test func referenceTargetsPersistAcrossForkAndStaleEditsCannotEraseNewPhotosOrFacts() throws {

@@ -413,32 +413,53 @@ extension StoryPresetPresentationTests {
         let style = try #require(StoryImageStylePreset.builtInPresets.first { $0.id == "guofeng-ink" })
         let profile = StoryCharacterProfile(gender: "女", identity: "信使", personality: "沉静", traits: ["习惯":"挽袖"])
         var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true, appearanceTokens: "乌发", outfitTokens: "青袍", weaponAndPropsTokens: "铜铃", roleTag: "访客", notes: "利落", favorabilityImpression: "从容")
-        func prompt() -> String { StoryImageGenerator.characterPortraitPrompt(for: sheet, stylePrompt: "临江古城", profile: profile, stylePreset: style) }
-        let hero = prompt()
-        #expect(hero.hasPrefix("85mm") && hero.range(of: "Face and hair")!.lowerBound < hero.range(of: "Profile role context")!.lowerBound)
-        for text in [style.promptTokens, "乌发", "青袍", "铜铃", "信使", "挽袖", "waist-up", "rim light", "临江古城"] { #expect(hero.contains(text)) }
+        func prompt(_ language: StoryIllustrationPromptLanguage? = nil) -> String {
+            StoryImageGenerator.characterPortraitPrompt(for: sheet, stylePrompt: "临江古城", profile: profile, stylePreset: style, language: language)
+        }
+        // Default Chinese portrait prompt follows Chinese director & Chinese style tokens.
+        let heroChinese = prompt(.chinese)
+        #expect(heroChinese.hasPrefix("85mm 平视半身定妆照") && heroChinese.range(of: "外貌与发饰")!.lowerBound < heroChinese.range(of: "角色气质与身份参考")!.lowerBound)
+        for text in [style.effectiveTokens(for: .chinese), "性别：女", "乌发", "青袍", "铜铃", "信使", "挽袖", "临江古城"] {
+            #expect(heroChinese.contains(text))
+        }
+        // English portrait prompt remains intact when English prompt language is selected.
+        let heroEnglish = prompt(.english)
+        #expect(heroEnglish.hasPrefix("85mm") && heroEnglish.range(of: "Face and hair")!.lowerBound < heroEnglish.range(of: "Profile role context")!.lowerBound)
+        for text in [style.promptTokens, "Gender: 女", "乌发", "青袍", "铜铃", "信使", "挽袖", "waist-up", "rim light", "临江古城"] {
+            #expect(heroEnglish.contains(text))
+        }
         sheet.isProtagonist = false
-        let supporting = prompt()
-        #expect(supporting.contains(style.promptTokens) && supporting.contains("利落") && supporting.contains("从容") && !supporting.contains("信使"))
+        let supportingChinese = prompt(.chinese)
+        #expect(supportingChinese.contains(style.effectiveTokens(for: .chinese)) && supportingChinese.contains("利落") && supportingChinese.contains("从容") && !supportingChinese.contains("信使"))
+        let supportingEnglish = prompt(.english)
+        #expect(supportingEnglish.contains(style.promptTokens) && supportingEnglish.contains("利落") && supportingEnglish.contains("从容") && !supportingEnglish.contains("信使"))
     }
 
     @Test func portraitReadinessRequiresDrawableInformationNotJustAName() {
         var sheet = StoryCharacterVisualSheet(name: "林", isProtagonist: true)
-        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女")) == false)
-        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", background: "山城")) == false)
+        // Scheme A: valid name + gender (without age) or valid name + recognizable cue unlocks automatic portrait.
+        #expect(!sheet.hasPortraitBasics())
+        #expect(sheet.canManuallyDrawPortrait())
+        #expect(sheet.suggestedPortraitDetails().contains("年龄或外貌年龄"))
+        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女")))
         #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", age: "二十岁")))
-        sheet.isProtagonist = false; sheet.outfitTokens = "青袍"
-        #expect(sheet.hasPortraitBasics(profile: StoryCharacterProfile(gender: "女", identity: "信使")) == false)
-        sheet.roleTag = "配角"; #expect(!sheet.hasPortraitBasics())
-        sheet.dossier.gender = "女"; sheet.dossier.apparentAge = "二十岁"
+        sheet.isProtagonist = false
+        sheet.roleTag = "配角"
         #expect(!sheet.hasPortraitBasics())
-        sheet.appearanceTokens = "身穿青袍"
-        #expect(!sheet.hasPortraitBasics())
-        sheet.roleTag = ""; sheet.outfitTokens = ""; sheet.appearanceTokens = "乌发"
-        #expect(sheet.hasPortraitBasics())
-        sheet.dossier.gender = "未知"; #expect(!sheet.hasPortraitBasics())
+        #expect(sheet.canManuallyDrawPortrait())
         sheet.dossier.gender = "女"
-        sheet.name = "  "; #expect(sheet.hasPortraitBasics() == false)
+        #expect(sheet.hasPortraitBasics())
+        sheet.dossier.gender = "未知"
+        #expect(!sheet.hasPortraitBasics())
+        sheet.outfitTokens = "青袍"
+        #expect(sheet.hasPortraitBasics())
+        sheet.outfitTokens = ""; sheet.roleTag = ""; sheet.appearanceTokens = "乌发"
+        #expect(sheet.hasPortraitBasics())
+        sheet.appearanceTokens = ""; sheet.dossier.identity = "剑宗弟子"
+        #expect(sheet.hasPortraitBasics())
+        sheet.name = "  "
+        #expect(!sheet.hasPortraitBasics())
+        #expect(!sheet.canManuallyDrawPortrait())
     }
 
     @Test func portraitFingerprintIgnoresRelationshipUpdatesAndRejectsConcurrentWork() throws {

@@ -543,4 +543,78 @@ struct StoryWorldInferenceAutomaticTests {
         let jobsManualOnly = StoryWorldInference.jobs(settings: settings, frame: frame5, people: [turn5Newcomer, offstage])
         #expect(!jobsManualOnly.contains(where: { $0.purposes.contains(.world) }))
     }
+
+    @Test func castReviewInfersContextualGenderUpdatesFullDossierPostPortraitAndIndexesPrologueIdempotently() throws {
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+
+        // 1. Prologue (turn 0): indexes opening characters, allows contextual gender from "她/少女",
+        //    and polishes sparse protagonist appearance without overwriting player-locked identity.
+        var hero = StoryCharacterVisualSheet(name: "陆尘", isProtagonist: true)
+        hero.dossier.firstSeenTurn = 0
+        hero.dossier.gender = "男"
+        hero.dossier.setLocked(true, for: .gender)
+        let prologueText = "暮春细雨里，陆尘独立石阶。青衣姑娘苏青瓷撑伞而来，她眉目清冷，腰悬一柄青竹折扇。"
+        let stage0 = try StorySceneRecorder.parse(text: prologueText, sheets: [hero], settings: settings)
+        let source0 = StoryIllustrationSource(opening: prologueText)
+        var frame0 = StoryWorldFrame(turn: 0, prior: nil, stage: stage0, source: source0, settings: settings)
+        #expect(StoryWorldInference.needsCastReview(frame0, settings: settings, people: [hero]))
+        let jobs0 = StoryWorldInference.jobs(settings: settings, frame: frame0, people: [hero])
+        let job0 = try #require(jobs0.first(where: { $0.kind == .people }))
+        #expect(job0.reviewCast && job0.targets.contains(hero.id))
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        let req0 = try StoryWorldInference.prepare(
+            work: job0, sessionID: UUID(), configuration: .init(endpoint: endpoint, model: "offline"),
+            settings: settings, automatic: true, frame: frame0, turn: nil, revision: 0, sheets: [hero]
+        )
+        let reply0 = """
+        {"cast":[
+            {"id":"\(hero.id.uuidString)","name":"陆尘","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"暮春细雨里，陆尘独立石阶。",
+             "fields":{"gender":"女","appearance":"身姿挺拔的年轻剑客，雨丝轻落黑发肩头","location":"石阶"}},
+            {"name":"苏青瓷","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"青衣姑娘苏青瓷撑伞而来，她眉目清冷，腰悬一柄青竹折扇。",
+             "fields":{"gender":"女","apparentAge":"豆蔻少女","appearance":"眉目清冷的青衣撑伞姑娘，气度从容","weapon":"青竹折扇","mood":"沉静"}}
+        ]}
+        """
+        let res0 = try StoryWorldInference.mergeAutomatic(reply0, for: req0, frame: &frame0, current: [hero])
+        let heroAfter0 = try #require(res0.delta.sheets.first(where: { $0.id == hero.id }))
+        #expect(heroAfter0.dossier.gender == "男") // Player-locked gender is strictly preserved.
+        #expect(heroAfter0.appearanceTokens.contains("年轻剑客"))
+        #expect(heroAfter0.dossier.location == "石阶")
+
+        var su = try #require(res0.delta.sheets.first(where: { $0.name == "苏青瓷" }))
+        // Neither "姑娘" nor "她" contains literal "女", yet contextual judgment succeeds as `.inferred`.
+        #expect(su.dossier.gender == "女" && su.dossier.fact(.gender)?.origin == .inferred)
+        #expect(su.dossier.apparentAge == "豆蔻少女" && su.dossier.fact(.apparentAge)?.origin == .inferred)
+        #expect(su.hasPortraitBasics()) // Scheme A: ready for automatic first portrait without explicit age.
+        #expect(res0.delta.portraitIDs.contains(su.id))
+
+        // 2. Simulate portrait already drawn for 苏青瓷, then turn 2 reveals exact age, faction, realm, and injury.
+        su.referenceImagePath = "portrait-su.jpg"
+        su.portrait.acceptedBodyID = nil
+        let sheetsBeforeTurn2 = [heroAfter0, su]
+        let turn2Text = "苏青瓷轻叹道：“我今年十九岁，出身青云宗，已是筑基初期。”她左臂仍带着剑伤。"
+        let stage2 = try StorySceneRecorder.parse(text: turn2Text, sheets: sheetsBeforeTurn2, settings: settings)
+        var frame2 = StoryWorldFrame(turn: 2, prior: frame0, stage: stage2, source: nil, settings: settings)
+        let req2 = try prepare(frame2, sheetsBeforeTurn2, using: settings)
+        let reply2 = """
+        {"cast":[
+            {"id":"\(su.id.uuidString)","name":"苏青瓷","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"苏青瓷轻叹道：“我今年十九岁，出身青云宗，已是筑基初期。”她左臂仍带着剑伤。",
+             "fields":{"age":"十九岁","faction":"青云宗","realm":"筑基初期","injuries":"左臂剑伤","mood":"略显疲惫"}}
+        ]}
+        """
+        let res2 = try StoryWorldInference.mergeAutomatic(reply2, for: req2, frame: &frame2, current: sheetsBeforeTurn2)
+        let suAfter2 = try #require(res2.delta.sheets.first(where: { $0.id == su.id }))
+        // Backfills missing age AND updates full dossier (faction/realm/injuries/mood) even after portrait is drawn.
+        #expect(suAfter2.dossier.age == "十九岁" && suAfter2.dossier.fact(.age)?.origin == .story)
+        #expect(suAfter2.dossier.faction == "青云宗" && suAfter2.dossier.realm == "筑基初期")
+        #expect(suAfter2.dossier.injuries == "左臂剑伤" && suAfter2.dossier.mood == "略显疲惫")
+        // Existing portrait is preserved and never re-queued for automatic redraw.
+        #expect(suAfter2.referenceImagePath == "portrait-su.jpg")
+        #expect(!res2.delta.portraitIDs.contains(su.id))
+    }
 }

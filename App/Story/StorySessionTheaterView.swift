@@ -740,6 +740,7 @@ struct StorySessionTheaterView: View {
                         StoryHaptics.success()
                         if let opening = Self.normalizedOptionalText(updatedSession.displayOpening) {
                             triggerAutoIllustrateOpeningIfNeeded(opening)
+                            triggerPrologueCastIndexingIfNeeded(opening)
                         }
                     },
                     onSkip: {
@@ -1460,6 +1461,9 @@ struct StorySessionTheaterView: View {
                         isOpeningExpanded = true
                     }
                     refreshActionSuggestions()
+                    if turns.isEmpty, let normalized {
+                        triggerPrologueCastIndexingIfNeeded(normalized)
+                    }
                     submitBannerMessage = normalized == nil
                         ? "已清空自定义序幕，本局将沿用原著开篇。"
                         : "已更新并保存本局沉浸开场白。"
@@ -3102,6 +3106,17 @@ struct StorySessionTheaterView: View {
               StoryInlineImageGuidance.mode().usesPostProcessing, StoryInlineImageGuidance.autoIllustrate(),
               StoryImageRuntimeSettings.autoGenerateEnabled() else { return }
         runOpeningIllustration(openingText, automatic: true, checkingSetup: true)
+    }
+
+    private func triggerPrologueCastIndexingIfNeeded(_ openingText: String) {
+        let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !effectiveSession.isPureTavern, turns.isEmpty,
+              let service = model.service else { return }
+        let targetSessionID = session.id
+        let fallbackConfig = modelConfig
+        Task {
+            await service.indexPrologueCastIfNeeded(sessionID: targetSessionID, openingText: openingText, fallback: fallbackConfig)
+        }
     }
 
     private func refreshOpeningAdvice() {
@@ -5929,6 +5944,7 @@ struct StorySessionTheaterView: View {
                 }
                 if initial && entry == .created, turns.isEmpty, let customOpening = displayedCustomOpening {
                     triggerAutoIllustrateOpeningIfNeeded(customOpening)
+                    triggerPrologueCastIndexingIfNeeded(customOpening)
                 }
             } catch {
                 guard !Task.isCancelled,

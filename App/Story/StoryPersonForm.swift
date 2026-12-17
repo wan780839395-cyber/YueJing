@@ -42,13 +42,13 @@ struct StoryPersonForm: View {
                 status("在场", $draft.sheet.dossier.presence)
                 if !page.sheet.isProtagonist { status("同行", $draft.sheet.dossier.companionship) }
             }
+            Section("外貌与装扮") {
+                TextField("整体外貌描写（无需逐项拆分五官发色，直接写整段即可）", text: $draft.sheet.appearanceTokens, axis: .vertical)
+                TextField("常驻服饰", text: $draft.sheet.outfitTokens, axis: .vertical)
+                TextField("武器与随身物品", text: $draft.sheet.weaponAndPropsTokens, axis: .vertical)
+            }
             Section {
                 StoryPersonDossierEditor(dossier: $draft.sheet.dossier, appearance: model.appearance)
-            }
-            Section("形象") {
-                TextField("外貌描述", text: $draft.sheet.appearanceTokens, axis: .vertical)
-                TextField("服装", text: $draft.sheet.outfitTokens, axis: .vertical)
-                TextField("武器与随身物品", text: $draft.sheet.weaponAndPropsTokens, axis: .vertical)
             }
             Section("经历") {
                 TextField("公开记录这次变化的原因（选填）", text: $draft.reason, axis: .vertical)

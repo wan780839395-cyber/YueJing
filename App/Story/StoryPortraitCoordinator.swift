@@ -92,7 +92,7 @@ enum StoryPortraitWork {
 
     static func availableRetry(for person: Sheet, profile: StoryCharacterProfile?) async -> StoryPortraitRetry? {
         guard let retry = person.portraitRetry, person.isActivePortraitOwner(profile: profile),
-              person.hasPortraitBasics(profile: profile), (try? StoryImageModelVault.load()) != nil else { return nil }
+              person.canManuallyDrawPortrait(profile: profile), (try? StoryImageModelVault.load()) != nil else { return nil }
         if person.portrait.failedMethod?.usesReference == true,
            !StoryInlineImageGuidance.sendReferenceImages() || person.portraitReferencePath == nil { return nil }
         return retry
@@ -125,14 +125,19 @@ enum StoryPortraitWork {
     }
 
     static func worldPrompt(_ sessionID: UUID, genre: StoryWorldGenre) -> String {
-        StoryWorldVisualStore.resolvedAnchorTokens(sessionGenre: genre, profile: StoryWorldVisualStore.load(sessionID: sessionID))
+        let language = StoryInlineImageGuidance.promptLanguage()
+        return StoryWorldVisualStore.resolvedAnchorTokens(sessionGenre: genre, profile: StoryWorldVisualStore.load(sessionID: sessionID), language: language)
     }
 
     static func draw(sessionID: UUID, sheet: Sheet, profile: StoryCharacterProfile?, genre: StoryWorldGenre,
                      method: StoryPortraitMethod, styling: String, automatic: Bool, asCandidate: Bool,
                      allowFallback: Bool, trace: StoryRequestTrace, onSubmission: @escaping @Sendable () async -> Void) async throws -> Sheet {
         try Task.checkCancellation()
-        guard sheet.hasPortraitBasics(profile: profile) else { throw StoryPortraitIssue.incomplete }
+        if automatic {
+            guard sheet.hasPortraitBasics(profile: profile) else { throw StoryPortraitIssue.incomplete }
+        } else {
+            guard sheet.canManuallyDrawPortrait(profile: profile) else { throw StoryPortraitIssue.incomplete }
+        }
         guard let configuration = try StoryImageModelVault.load() else { throw StoryPortraitIssue.unconfigured }
         let currentTurn = try await turn(sessionID, sheet: sheet)
         let store = await StoryCharacterAutoPortraitCoordinator.shared.store(for: sessionID)

@@ -61,19 +61,21 @@ public enum StoryWorldVisualStore {
 
     public static func resolvedAnchorTokens(
         sessionGenre: StoryWorldGenre,
-        profile: StoryWorldVisualProfile?
+        profile: StoryWorldVisualProfile?,
+        language: StoryIllustrationPromptLanguage = .english
     ) -> String {
         if profile?.enabled == false { return "" }
         let genre = effectiveGenre(sessionGenre: sessionGenre, profile: profile)
-        let base = genre.imageWorldAnchorTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = genre.imageWorldAnchorTokens(for: language).trimmingCharacters(in: .whitespacesAndNewlines)
         let custom = profile?.customWorldTokens.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let separator = language == .chinese ? "，" : ", "
         switch (base.isEmpty, custom.isEmpty) {
         case (true, true): return ""
         case (false, true): return base
         case (true, false): return custom
         case (false, false):
             if base.range(of: custom, options: .caseInsensitive) != nil { return base }
-            return "\(base), \(custom)"
+            return "\(base)\(separator)\(custom)"
         }
     }
 

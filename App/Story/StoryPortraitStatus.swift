@@ -52,7 +52,8 @@ struct StoryPortraitStatusLine: View {
     }
 
     private var retry: StoryPortraitRetry? {
-        guard progress == nil, configured == true, missing.isEmpty else { return nil }
+        let profile = sheet.isProtagonist ? coordinator.profile(sessionID: sessionID) : nil
+        guard progress == nil, configured == true, sheet.canManuallyDrawPortrait(profile: profile) else { return nil }
         if sheet.portrait.failedMethod?.usesReference == true && (missingFile || !StoryInlineImageGuidance.sendReferenceImages()) {
             return nil
         }
@@ -76,7 +77,7 @@ struct StoryPortraitStatusLine: View {
         if !StoryImageRuntimeSettings.autoPortraitAllowed(sessionID: sessionID) { return "纯酒馆模式仅手动定妆" }
         if !sheet.locked { return "角色形象管理已关闭" }
         if !sheet.canStartFirstPortrait { return "可在定妆室手动选图或绘制" }
-        if !missing.isEmpty { return "待补资料 · " + missing.joined(separator: "、") }
+        if !missing.isEmpty { return "待补资料 · " + missing.joined(separator: "、") + "（也可在定妆室直接绘制）" }
         if configured == false { return "请先配置生图模型" }
         if sheet.portrait.firstRequest == .pending { return "待定妆 · 同时就绪的人物按初次登场顺序排队" }
         return "尚无定妆照，可在定妆室单独绘制"
@@ -175,7 +176,7 @@ struct StoryPortraitBodyNotice: View {
 
     private func content(_ person: StoryCharacterVisualSheet) -> some View {
         let drawing = coordinator.progress(sessionID: sessionID, id: person.id) != nil
-        let ready = configured && person.hasPortraitBasics() && !drawing
+        let ready = configured && person.canManuallyDrawPortrait() && !drawing
         return VStack(alignment: .leading, spacing: 6) {
             Label("「\(person.name)」换了身体，要另行定妆吗？", systemImage: "person.crop.rectangle")
                 .font(.subheadline.weight(.semibold))

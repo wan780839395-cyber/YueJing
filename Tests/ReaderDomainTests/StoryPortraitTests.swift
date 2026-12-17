@@ -175,7 +175,8 @@ struct StoryPortraitTests {
         #expect(hero.portraitIdentityDescription(profile: profile).contains("十九岁"))
         hero.dossier.gender = "女"
         hero.dossier.setLocked(true, for: .gender)
-        #expect(Generator.characterPortraitPrompt(for: hero, stylePrompt: "", profile: profile).contains("Gender: 女"))
+        #expect(Generator.characterPortraitPrompt(for: hero, stylePrompt: "", profile: profile, language: .chinese).contains("性别：女"))
+        #expect(Generator.characterPortraitPrompt(for: hero, stylePrompt: "", profile: profile, language: .english).contains("Gender: 女"))
         hero.bodyIdentity = UUID()
         #expect(!hero.portraitIdentityDescription(profile: profile).contains("十九岁"))
         var cast = StoryCast(session: session)
@@ -244,7 +245,7 @@ struct StoryPortraitTests {
         let payload = try #require(try JSONSerialization.jsonObject(with: sent[0]) as? [String: Any])
         let prompt = try #require(payload["prompt"] as? String)
         #expect(prompt.contains(settings.portraitPrompt) && !prompt.contains("85mm"))
-        for value in ["Gender: 女", "Age: 二十二岁", "Species: 人族", "左颊梨涡", "红衣", "青色玉佩", "乌发"] {
+        for value in ["性别：女", "年龄：二十二岁", "种族：人族", "左颊梨涡", "红衣", "青色玉佩", "乌发"] {
             #expect(prompt.contains(value))
         }
         #expect(prompt.contains("爱笑") && prompt.contains("女扮男装"))

@@ -74,6 +74,59 @@ enum StoryWorldProcessor {
         return frame
     }
 
+    /// Records the prologue (turn 0) into the world journal idempotently so opening characters,
+    /// initial setting cues, and protagonist/companion dossiers can be indexed before turn 1.
+    @discardableResult
+    static func recordOpening(session: StorySession, openingText: String, settings: StoryWorldSettings,
+                              armPortraits: Bool = true, defaults: UserDefaults = .standard,
+                              root: URL? = nil) throws -> StoryWorldFrame? {
+        let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard settings.enabled, !session.isPureTavern, !trimmed.isEmpty else { return nil }
+        let id = session.id
+        let source = StoryIllustrationSource(opening: openingText, chapterTitle: session.profile?.cast?.openingChapter?.title)
+        let cursor = StoryWorldJournal.head(id, defaults: defaults)
+        let latest = StoryWorldJournal.read(cursor, sessionID: id, root: root)
+        guard cursor == nil || latest != nil else { throw StoryTaskProblem.changed }
+        if let latest {
+            if latest.cursor.turn > 0 { return nil }
+            if latest.cursor.turn == 0 && latest.source?.contentDigest == source.contentDigest {
+                return latest
+            }
+        }
+        let sheets = StoryCharacterVisualStore.load(sessionID: id, defaults: defaults)
+        let cast = StoryPeople.project(session: session, sheets: sheets)
+        let anchor = StoryContinuityLedgerStore.loadStateAnchor(sessionID: id, defaults: defaults)
+        let manual = anchor.manuallyEditedFields
+        var stage = try StorySceneRecorder.parse(text: openingText, raw: nil, sheets: cast, variables: [:],
+                                                 excluding: [], settings: settings, previousTime: "")
+        if manual.contains("currentTime") { stage.time = anchor.currentTime }
+        if manual.contains("currentLocation") { stage.location = anchor.currentLocation }
+        if manual.contains("keyItems") { stage.items = anchor.keyItems }
+        if manual.contains("presentCharacters") {
+            stage.present = anchor.presentCharacters
+            stage.castHints = nil
+            stage.castWithheld = true
+        }
+        let delta = StorySceneCast.apply(stage, to: sheets, turn: 0, settings: settings, session: session)
+        var frame = StoryWorldFrame(turn: 0, prior: latest, stage: stage, source: source, settings: settings)
+        frame.playerID = cast.first(where: \.isProtagonist)?.id
+        frame.looks = delta.looks
+        try StoryWorldJournal.stage(frame, sessionID: id, expected: cursor, defaults: defaults, root: root)
+        try StoryCharacterVisualStore.commitScene(delta, replacing: sheets, sessionID: id, defaults: defaults)
+        if settings.world || settings.people {
+            let time: String? = !stage.time.isEmpty ? stage.time : nil
+            let update = StoryContinuityLedgerDelta(currentTime: settings.world ? time : nil,
+                                                    currentLocation: settings.world && !stage.location.isEmpty ? stage.location : nil,
+                                                    presentCharacters: settings.people ? stage.present : nil,
+                                                    keyItems: settings.world ? stage.items : nil)
+            StoryContinuityLedgerStore.applyScene(update, sessionID: id, turn: 0, defaults: defaults)
+        }
+        StoryWorldJournal.publish(frame.cursor, sessionID: id, defaults: defaults)
+        StoryCharacterVisualStore.notifyChanges(sessionID: id, ids: delta.ids, portraitIDs: armPortraits ? delta.portraitIDs : [],
+                                               defaults: defaults)
+        return frame
+    }
+
     /// Scope the prompt to what this speaker may know. Do not narrate a background character's
     /// private plan or turn a rumor into a fact. Local scene anchors already carry place/time/props.
     static func guidance(sessionID: UUID, cursor: StoryWorldCursor?, sheets: [StoryCharacterVisualSheet],

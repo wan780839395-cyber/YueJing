@@ -325,29 +325,57 @@ private struct StoryPersonSummary: View {
 private struct StoryPersonFacts: View {
     let page: StoryPersonPage
 
+    private static let identityFields: [StoryPersonField] = [.gender, .age, .apparentAge, .species, .birthday]
+    private static let backgroundFields: [StoryPersonField] = [.identity, .faction, .occupation, .realm, .mentor]
+    private static let appearanceDetailFields: [StoryPersonField] = [.face, .body, .skin, .hairColor, .eyeColor, .marks, .hairstyle, .accessories, .belongings]
+    private static let personalityFields: [StoryPersonField] = [.personality, .innerSelf, .habits, .speech, .likes, .dislikes, .strengths, .flaws]
+    private static let historyFields: [StoryPersonField] = [.past, .goal, .ambition, .obsession, .attachment, .values, .skills, .regret, .memories]
+
     var body: some View {
         let sheet = page.sheet
+        let d = sheet.dossier
         if !sheet.aliases.isEmpty { StoryPersonLine(title: "已知别名", text: sheet.aliases.joined(separator: "、")) }
-        if !sheet.dossier.groups.isEmpty { StoryPersonLine(title: "分组", text: sheet.dossier.groups.joined(separator: "、")) }
-        ForEach(StoryPersonField.sections.indices.dropLast(), id: \.self) { index in
-            let section = StoryPersonField.sections[index]
-            let filled = section.fields.filter { !sheet.dossier[$0].isEmpty }
-            if !filled.isEmpty {
-                DisclosureGroup(section.title) {
-                    ForEach(filled, id: \.self) { field in
-                        if let fact = sheet.dossier.fact(field) {
-                            let badge = sheet.dossier.isLocked(field) ? " · 已锁定" : ""
-                            StoryPersonLine(title: field.title + " · " + fact.origin.title + badge, text: fact.value)
-                        }
-                    }
-                }
-            }
+        if !d.groups.isEmpty { StoryPersonLine(title: "分组", text: d.groups.joined(separator: "、")) }
+        compactBlock(title: "基本身份", fields: Self.identityFields, in: d)
+        appearanceBlock(sheet: sheet)
+        compactBlock(title: "来历与身份", fields: Self.backgroundFields, in: d)
+        compactBlock(title: "性情与言行", fields: Self.personalityFields, in: d)
+        compactBlock(title: "经历与志向", fields: Self.historyFields, in: d)
+        ForEach(d.customFields.keys.sorted(), id: \.self) { key in
+            StoryPersonLine(title: key, text: d.customFields[key] ?? "")
         }
-        ForEach(sheet.dossier.customFields.keys.sorted(), id: \.self) { key in
-            StoryPersonLine(title: key, text: sheet.dossier.customFields[key] ?? "")
-        }
-        StoryPersonLine(title: "形象", text: sheet.appearanceTokens)
         if sheet.bodyIdentity == nil { StoryPersonLine(title: "备注", text: sheet.notes) }
+    }
+
+    @ViewBuilder
+    private func appearanceBlock(sheet: StoryCharacterVisualSheet) -> some View {
+        let holistic = sheet.appearanceTokens.trimmingCharacters(in: .whitespacesAndNewlines)
+        let details = Self.appearanceDetailFields.compactMap { field -> String? in
+            guard let fact = sheet.dossier.fact(field), !fact.value.isEmpty else { return nil }
+            let lockMark = sheet.dossier.isLocked(field) ? "🔒" : ""
+            return "\(field.title)\(lockMark)：\(fact.value)"
+        }
+        if !holistic.isEmpty {
+            StoryPersonLine(title: "外貌形象", text: holistic)
+        }
+        if !details.isEmpty {
+            StoryPersonLine(title: holistic.isEmpty ? "外貌形象" : "外貌细节", text: details.joined(separator: " · "))
+        }
+    }
+
+    @ViewBuilder
+    private func compactBlock(title: String, fields: [StoryPersonField], in dossier: StoryPersonDossier) -> some View {
+        let filled = fields.compactMap { field -> (StoryPersonField, StoryPersonFact)? in
+            guard let fact = dossier.fact(field), !fact.value.isEmpty else { return nil }
+            return (field, fact)
+        }
+        if !filled.isEmpty {
+            let lines = filled.map { field, fact in
+                let badge = dossier.isLocked(field) ? "（已锁定）" : ""
+                return "\(field.title)：\(fact.value)\(badge)"
+            }
+            StoryPersonLine(title: title, text: lines.joined(separator: "\n"))
+        }
     }
 }
 
