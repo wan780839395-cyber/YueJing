@@ -167,6 +167,12 @@ struct StoryTavernPackageReview: View {
                         .font(.footnote).foregroundStyle(.orange)
                 }
             }
+            if let note = item.serverDependencyNote {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("story.tavern.package.serverDependencyNote")
+            }
             list("仍需核对的接口", plugin.unmappedFeatures)
         }
     }

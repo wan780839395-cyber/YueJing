@@ -2,7 +2,7 @@ import Foundation
 import ZIPFoundation
 
 public enum StoryTavernPackageError: LocalizedError, Equatable {
-    case invalidArchive, missingManifest, duplicatePath, unknownManifest, changed, outside, missing(String), damaged(String), invalidEntry, tooLarge
+    case invalidArchive, missingManifest, duplicatePath, unknownManifest, changed, outside, missing(String), damaged(String), invalidEntry, tooLarge, serverPluginUnsupported(String?)
 
     public var errorDescription: String? {
         switch self {
@@ -16,6 +16,9 @@ public enum StoryTavernPackageError: LocalizedError, Equatable {
         case .damaged(let path): return "无法校验「\(path)」的解压结果。请换一份完整的 ZIP。"
         case .invalidEntry: return "这份清单没有可用的 JavaScript 入口。请确认它是酒馆前端扩展。"
         case .tooLarge: return "所选扩展解压后超过当前插件宿主的资源预算。请减少附加资源或改用精简发布版。"
+        case .serverPluginUnsupported(let name):
+            let label = name.map { "「\($0)」" } ?? "该压缩包"
+            return "检测到\(label)是 SillyTavern 桌面端 Node 后端插件（Server Plugin）。iOS 离线环境无法运行 Node.js / Express 服务端，暂不支持直接导入；可在电脑端运行并通过局域网接入，或改用纯前端扩展版本。"
         }
     }
 }
@@ -37,6 +40,7 @@ public struct StoryTavernLocalPackage: Identifiable, Sendable {
         public let included: [String]
         public let bytes: Int
         public let selected: Set<String>
+        public let serverDependencyNote: String?
     }
 
     public let id = UUID()
@@ -60,9 +64,19 @@ public struct StoryTavernLocalPackage: Identifiable, Sendable {
         let candidates = index.keys.filter {
             ($0 as NSString).lastPathComponent.lowercased() == "manifest.json"
         }.sorted()
-        guard !candidates.isEmpty else { throw StoryTavernPackageError.missingManifest }
+        guard !candidates.isEmpty else {
+            if let detected = await reader.detectServerPlugin() {
+                throw StoryTavernPackageError.serverPluginUnsupported(detected.isEmpty ? nil : detected)
+            }
+            throw StoryTavernPackageError.missingManifest
+        }
         let manifests = try await reader.manifests(in: candidates)
-        guard !manifests.isEmpty else { throw StoryTavernPackageError.invalidEntry }
+        guard !manifests.isEmpty else {
+            if let detected = await reader.detectServerPlugin() {
+                throw StoryTavernPackageError.serverPluginUnsupported(detected.isEmpty ? nil : detected)
+            }
+            throw StoryTavernPackageError.invalidEntry
+        }
         return .init(url: url, index: index, manifests: manifests)
     }
 
@@ -121,8 +135,22 @@ public struct StoryTavernLocalPackage: Identifiable, Sendable {
         }
         try Task.checkCancellation()
         guard selected.isSubset(of: paths) else { throw StoryTavernPackageError.invalidEntry }
+        let hasServerFolder = index.keys.contains { path in
+            let lower = path.lowercased()
+            return lower.contains("/server/") || lower.hasPrefix("server/")
+                || lower.contains("/server-plugins/") || lower.hasPrefix("server-plugins/")
+        }
+        let callsServerPluginAPI = bundle.files.contains { path, data in
+            let ext = (path as NSString).pathExtension.lowercased()
+            guard ["js", "mjs", "cjs", "ts"].contains(ext), data.count <= 2_000_000 else { return false }
+            let text = String(decoding: data, as: UTF8.self)
+            return text.contains("/api/plugins/")
+        }
+        let serverNote: String? = (hasServerFolder || callsServerPluginAPI)
+            ? "检测到该扩展引用了酒馆桌面后端插件接口（/api/plugins/）或附带服务端目录。前端界面可正常加载，但依赖桌面 Node 后端的部分功能在 iOS 离线环境下不会生效，需搭配电脑端或局域网服务使用。"
+            : nil
         return Preview(manifestPath: manifest, result: result, additional: available.sorted { $0.path < $1.path },
-                       included: paths.sorted(), bytes: size, selected: selected)
+                       included: paths.sorted(), bytes: size, selected: selected, serverDependencyNote: serverNote)
     }
 }
 
@@ -240,6 +268,57 @@ private actor PackageReader {
     }
 
     func lastFailure() -> StoryTavernPackageError? { failure }
+
+    /// Detect SillyTavern desktop Node.js Server Plugins (Express router plugins) without evaluating code.
+    func detectServerPlugin() -> String? {
+        var packageName: String?
+        var hasServerCue = entries.keys.contains { path in
+            let lower = path.lowercased()
+            return lower.hasPrefix("server-plugins/") || lower.contains("/server-plugins/")
+        }
+        let packagePaths = entries.keys.filter {
+            ($0 as NSString).lastPathComponent.lowercased() == "package.json"
+        }.sorted { $0.count < $1.count }
+        for path in packagePaths.prefix(2) {
+            guard let entry = entries[path], entry.uncompressedSize <= 128_000,
+                  let data = try? unpack(entry, path: path, capacity: 128_000),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            if packageName == nil, let name = obj["name"] as? String {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { packageName = trimmed }
+            }
+            let deps = (obj["dependencies"] as? [String: Any])?.keys.map { $0.lowercased() } ?? []
+            let keywords = (obj["keywords"] as? [String])?.map { $0.lowercased() } ?? []
+            let desc = (obj["description"] as? String ?? "").lowercased()
+            if deps.contains("express") || deps.contains("fastify") || deps.contains("koa")
+                || keywords.contains(where: { $0.contains("server-plugin") || $0.contains("server plugin") })
+                || desc.contains("server plugin") {
+                hasServerCue = true
+            }
+        }
+        if !hasServerCue {
+            let entryCandidates = entries.keys.filter { path in
+                let lower = (path as NSString).lastPathComponent.lowercased()
+                return lower == "index.js" || lower == "index.mjs" || lower == "index.cjs" || lower == "plugin.js"
+            }.sorted { $0.count < $1.count }
+            let markers = [
+                "module.exports", "exports.init", "export async function init(", "export function init(",
+                "require('express')", "require(\"express\")", "router.post(", "router.get(", "router.use("
+            ]
+            for path in entryCandidates.prefix(3) {
+                guard let entry = entries[path], entry.uncompressedSize <= 256_000,
+                      let data = try? unpack(entry, path: path, capacity: 256_000) else { continue }
+                let text = String(decoding: data, as: UTF8.self)
+                let hits = markers.filter { text.contains($0) }.count
+                if hits >= 2 || (text.contains("init(") && text.contains("router.")) {
+                    hasServerCue = true
+                    break
+                }
+            }
+        }
+        self.failure = nil
+        return hasServerCue ? (packageName ?? "") : nil
+    }
 
     func read(_ path: String, in location: PackageLocation) throws -> Data {
         try Task.checkCancellation()

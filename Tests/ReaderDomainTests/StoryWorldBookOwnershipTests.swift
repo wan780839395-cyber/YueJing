@@ -427,4 +427,46 @@ struct StoryWorldBookOwnershipTests {
         #expect(remainingA.map(\.id) == [survivorA.id])
         #expect(remainingB.map(\.id) == [survivorB.id])
     }
+
+    @Test func batchWorldBookScopeMoveTransfersOrdinaryEntriesAndProtectsIdentityBoundRows() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(characterName: "灵儿")
+        let branchA = try await f.service.startStory(book: nil, roleKind: .original, roleName: "甲",
+                                                     premise: "", profile: cast.applying(to: .init()))
+        let branchB = try await f.service.startStory(book: nil, roleKind: .original, roleName: "乙", premise: "")
+        var localEntry = StoryWorldBookRecord(sessionID: branchA.id, keywords: ["山门"], content: "山门规矩",
+                                              enabled: true, groupName: "宗门册")
+        var triggers = StoryWorldBook.Triggers()
+        triggers.label = "山门"
+        localEntry.triggers = triggers
+        let globalEntry = StoryWorldBookRecord(sessionID: nil, keywords: ["通宝"], content: "灵石汇率",
+                                               enabled: false, groupName: "天下通志")
+        let privateSpeaker = record("私密档案", .speaker(cast.members[0].id), branchA)
+        try await f.service.saveStoryWorldBookEntry(localEntry)
+        try await f.service.saveStoryWorldBookEntry(globalEntry)
+        try await f.service.saveOwnedStoryWorldBookEntry(privateSpeaker, replacing: nil, in: branchA.id)
+
+        // Moving to global transfers ordinary branch entry with a fresh ID while leaving speaker-bound private entry untouched.
+        let movedToGlobal = try await f.service.moveStoryWorldBookEntriesScope(
+            ids: [localEntry.id, privateSpeaker.id, globalEntry.id],
+            sessionID: nil
+        )
+        #expect(movedToGlobal == 1)
+        let globalsAfter = try await f.service.storyWorldBookEntries()
+        let movedLocal = try #require(globalsAfter.first { $0.content == "山门规矩" })
+        #expect(movedLocal.id != localEntry.id && movedLocal.sessionID == nil && movedLocal.groupName == "宗门册" && movedLocal.triggers?.label == "山门")
+        #expect(!globalsAfter.contains { $0.id == localEntry.id })
+        #expect(!globalsAfter.contains { $0.id == privateSpeaker.id })
+
+        // Moving global entry into branchB assigns a fresh ID, keeps it out of branchA, and preserves enabled=false & groupName.
+        let movedToB = try await f.service.moveStoryWorldBookEntriesScope(ids: [globalEntry.id], sessionID: branchB.id)
+        #expect(movedToB == 1)
+        let branchBRows = try await f.service.storyWorldBookEntries(sessionID: branchB.id)
+        let movedGlobal = try #require(branchBRows.first { $0.content == "灵石汇率" })
+        #expect(movedGlobal.id != globalEntry.id && movedGlobal.sessionID == branchB.id.uuidString && !movedGlobal.enabled && movedGlobal.groupName == "天下通志")
+        let branchARows = try await f.service.storyWorldBookEntries(sessionID: branchA.id)
+        #expect(!branchARows.contains { $0.content == "灵石汇率" })
+        #expect(branchARows.contains { $0.id == privateSpeaker.id && $0.worldBookOwner == .speaker(cast.members[0].id) })
+    }
 }

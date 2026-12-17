@@ -2739,6 +2739,7 @@ struct StoryHTMLBlockWebView: View {
     @State private var failedLayout: StoryHTMLHeightCache.Layout?
     @Environment(\.storyCurrentSessionID) private var storySessionID
     @Environment(\.storyWebChat) private var webChat
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
 
     init(
         html: String,
@@ -2830,6 +2831,11 @@ struct StoryHTMLBlockWebView: View {
                     maxHeight: maxHeight,
                     onHeightChange: { newHeight in
                         if let measurement, measurement.layout == layout, abs(measurement.height - newHeight) < 2 { return }
+                        if measurement?.layout == layout {
+                            // A rendered HTML panel changed height (e.g. tapping an in-card disclosure/tab):
+                            // release bottom-pin so StoryTheaterScroll never yanks the reader to the end.
+                            onWillMutateInlineLayout()
+                        }
                         let updated = StoryHTMLHeightCache.Measurement(layout: layout, height: newHeight)
                         measurement = updated
                         webChat?.access.heights.store(updated)
@@ -3152,6 +3158,7 @@ extension StoryTurnNarrationContentView {
     @ViewBuilder let panel: () -> Panel
     @State private var expanded = false
     @State private var showSource = false
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3162,7 +3169,10 @@ extension StoryTurnNarrationContentView {
                 .font(.footnote).foregroundStyle(style.secondary)
             StoryFittingRow {
                 if renderingEnabled {
-                    Button { expanded.toggle() } label: {
+                    Button {
+                        onWillMutateInlineLayout()
+                        expanded.toggle()
+                    } label: {
                         Text(expanded ? "收起交互视图" : "展开交互视图")
                             .frame(minWidth: 44, minHeight: 44)
                     }
@@ -3191,6 +3201,7 @@ struct StoryDetailsDisclosureCard: View {
 
     @State private var isExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
 
     private var titleText: String {
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3205,11 +3216,12 @@ struct StoryDetailsDisclosureCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 StoryHaptics.selection()
+                onWillMutateInlineLayout()
                 let next = !isExpanded
                 if reduceMotion {
                     isExpanded = next
                 } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         isExpanded = next
                     }
                 }
@@ -3324,6 +3336,7 @@ struct StoryThinkingChainCard: View {
 
     @State private var localExpandedOverride: Bool?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
 
     private var isExpanded: Bool {
         localExpandedOverride ?? defaultExpanded
@@ -3344,11 +3357,12 @@ struct StoryThinkingChainCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 StoryHaptics.selection()
+                onWillMutateInlineLayout()
                 let next = !isExpanded
                 if reduceMotion {
                     localExpandedOverride = next
                 } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    withAnimation(.easeOut(duration: 0.18)) {
                         localExpandedOverride = next
                     }
                 }
@@ -3975,6 +3989,7 @@ struct StoryInlineImageCard: View {
     @Environment(\.storyCurrentSessionID) private var sessionID
     @Environment(\.storyWorldGenre) private var sessionWorldGenre
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
     @ObservedObject private var styleStore = StoryImageStyleObservableStore.shared
     @State private var customPrompt: String?
     @State private var draftPrompt: String = ""
@@ -4104,11 +4119,12 @@ struct StoryInlineImageCard: View {
 
                 Button {
                     StoryHaptics.selection()
+                    onWillMutateInlineLayout()
                     let toggle = { isStyleStripExpanded.toggle() }
                     if reduceMotion {
                         toggle()
                     } else {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88), toggle)
+                        withAnimation(.easeOut(duration: 0.18), toggle)
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -4275,6 +4291,12 @@ struct StoryInlineImageCard: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
                 .allowsHitTesting(false)
+        }
+        .onChange(of: generatedImage != nil) { hasImage in
+            if hasImage { onWillMutateInlineLayout() }
+        }
+        .onChange(of: isEditingPrompt) { _ in
+            onWillMutateInlineLayout()
         }
         .sheet(isPresented: $isPresentingStyleManager) {
             StoryImageStylePickerSheet(

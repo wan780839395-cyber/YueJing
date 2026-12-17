@@ -264,6 +264,10 @@ struct StoryMemoryEvidence: Sendable {
             guard !visible.isStreamingThinking else { throw StoryMemoryRepairProblem.responseFormat }
             answer = visible.prose.trimmingCharacters(in:.whitespacesAndNewlines)
         }
+        if answer.hasPrefix("```"), let fenced = StoryModelJSONSanitizer.fencedBody(in: answer) {
+            answer = fenced
+        }
+        answer = StoryModelJSONSanitizer.escapeControlCharactersInStrings(answer)
         let bytes = Array(answer.utf8)
         guard bytes.first == 91, bytes.last == 93,
               let decoded = (try? JSONSerialization.jsonObject(with:Data(bytes))) as? [Any] else {

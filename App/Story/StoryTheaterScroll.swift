@@ -4,6 +4,49 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
+enum StoryNewProseScrollPolicy {
+    enum Mode: String, CaseIterable, Sendable {
+        case proseStart
+        case followTail
+
+        var displayName: String {
+            switch self {
+            case .proseStart: return "停在新正文开头"
+            case .followTail: return "跟随流式末尾"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .proseStart: return "新回复落盘后停在该幕开头，长篇小说无需手动上翻；可随时点底栏回到底部。"
+            case .followTail: return "新回复落盘后停在对话最底部，适合短对话快节奏来回。"
+            }
+        }
+    }
+
+    static let storageKey = "story.theater.newProseLanding"
+    static let defaultMode: Mode = .proseStart
+
+    static func resolved(from raw: String?) -> Mode {
+        guard let raw, let mode = Mode(rawValue: raw) else { return defaultMode }
+        return mode
+    }
+}
+
+private struct StoryTheaterWillMutateInlineLayoutKey: EnvironmentKey {
+    static let defaultValue: @MainActor @Sendable () -> Void = {}
+}
+
+extension EnvironmentValues {
+    /// Invoked right before an inline disclosure card (e.g. `<details>` 心声, opening text,
+    /// historical HTML panel) expands or collapses so `StoryTheaterScroll` releases bottom-pin
+    /// and never teleports the reader to the end on `contentSize` growth.
+    var storyTheaterWillMutateInlineLayout: @MainActor @Sendable () -> Void {
+        get { self[StoryTheaterWillMutateInlineLayoutKey.self] }
+        set { self[StoryTheaterWillMutateInlineLayoutKey.self] = newValue }
+    }
+}
+
 enum StoryLiveReplySlot {
     static func replacement(type: StoryGenerationType, target: UUID?, latest: UUID?) -> UUID? {
         guard let target, target == latest else { return nil }

@@ -181,6 +181,11 @@ public actor LibraryService {
         try await store.setStoryWorldBookEntriesEnabled(ids: ids, enabled: enabled)
     }
 
+    @discardableResult
+    public func moveStoryWorldBookEntriesScope(ids: [String], sessionID: UUID?) async throws -> Int {
+        try await store.moveStoryWorldBookEntriesScope(ids: ids, sessionID: sessionID)
+    }
+
     public func storyRegexRules(sessionID: UUID? = nil) async throws -> [StoryRegexRecord] {
         try await store.storyRegexRules(sessionID: sessionID)
     }

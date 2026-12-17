@@ -216,14 +216,11 @@ public enum StoryWorldDeconstructor {
         try Task.checkCancellation()
         let raw = try await completion(draft.configuration, draft.body)
         try Task.checkCancellation()
-        var text = StoryThinkingExtractor.extract(from: raw).prose
-        if let fence = text.range(of: #"(?is)```(?:json)?\s*(\{.*?\})\s*```"#, options: .regularExpression) {
-            text = String(text[fence])
-        }
-        guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else {
+        let text = StoryThinkingExtractor.extract(from: raw).prose
+        guard let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: text, open: "{", close: "}") else {
             throw StoryModelTransportError.malformed
         }
-        var parsed = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(text[first...last].utf8))
+        var parsed = try JSONDecoder().decode(StoryWorldDeconstructionResult.self, from: Data(sanitized.utf8))
         if parsed.worldSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.worldSummary = draft.fallback.worldSummary }
         if parsed.powerSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parsed.powerSystem = draft.fallback.powerSystem }
         if parsed.ageSuggestions.isEmpty { parsed.ageSuggestions = draft.fallback.ageSuggestions }

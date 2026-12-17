@@ -413,4 +413,32 @@ struct StoryTavernPackageTests {
                                          defaults: defaults, directory: root, bundleDirectory: bundles, restoring: previous.revision)
         #expect(!restored.enabled && StoryPluginBundleStorage.load(forPluginID: saved.id, directory: bundles) == first.bundle)
     }
+
+    @Test func serverPluginArchiveReportsUnsupportedAndFrontendApiCallsSurfaceDependencyNote() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let serverZip = root.appendingPathComponent("st-voice-server.zip")
+        try zip([
+            ("st-voice-server/package.json", #"{"name":"st-voice-server","dependencies":{"express":"^4.19.0"}}"#),
+            ("st-voice-server/index.js", #"async function init(router) { router.post('/speak', () => {}); } module.exports = { init };"#),
+        ], at: serverZip)
+        do {
+            _ = try await StoryTavernLocalPackage.inspect(serverZip)
+            Issue.record("Expected serverPluginUnsupported error")
+        } catch let error as StoryTavernPackageError {
+            #expect(error == .serverPluginUnsupported("st-voice-server"))
+            #expect(error.localizedDescription.contains("Node 后端插件"))
+        }
+
+        let hybridZip = root.appendingPathComponent("hybrid-frontend.zip")
+        try zip([
+            ("hybrid-frontend/manifest.json", #"{"display_name":"混合扩展","js":"index.js"}"#),
+            ("hybrid-frontend/index.js", #"async function ping() { return fetch('/api/plugins/custom-helper/ping'); }"#),
+        ], at: hybridZip)
+        let opened = try await StoryTavernLocalPackage.inspect(hybridZip)
+        let manifest = try #require(opened.manifests.first)
+        let preview = try await opened.prepare(manifest: manifest)
+        #expect(preview.serverDependencyNote?.contains("/api/plugins/") == true)
+    }
 }

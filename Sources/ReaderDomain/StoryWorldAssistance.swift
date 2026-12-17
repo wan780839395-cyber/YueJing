@@ -85,10 +85,11 @@ struct StoryWorldReply: Decodable, Sendable {
 
     static func decode(_ raw: String) throws -> Self {
         guard raw.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-        guard let first = raw.firstIndex(of: "{"), let last = raw.lastIndex(of: "}"), first < last else {
+        let stripped = StoryThinkingExtractor.extract(from: raw).prose
+        guard let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: stripped, open: "{", close: "}") else {
             throw StoryTaskProblem.noEvidence
         }
-        return try JSONDecoder().decode(Self.self, from: Data(raw[first...last].utf8))
+        return try JSONDecoder().decode(Self.self, from: Data(sanitized.utf8))
     }
 }
 

@@ -180,7 +180,8 @@ enum StorySceneRecorder {
         return v;
     };
     const protectedTags = new Set(["think","thinking","analysis","reasoning","scratchpad","script","style","iframe",
-        "private","secret","hidden","thought","cot","details","html","code","pre","选项","options","choices",
+        "private","secret","hidden","thought","thought_process","think_nya","think_nya~","report_nya","report_nya~",
+        "background","comment","character_dossier","cot","details","html","code","pre","选项","options","choices",
         "updatevariable","variables","mvu","yj_memory_v1","yj_recall_v1","tool_call","tool_result"]);
     const configured = new Set(input.tags.map(key));
     const excluded = new Set(input.excluded.map(key));
@@ -250,7 +251,7 @@ enum StorySceneRecorder {
         }
     }
     const who = name => cast.get(aliases.get(key(name)));
-    const validName = s => s && !unknown.test(s) && !/^(?:无|无人|暂无|无人在场|未出现|不在场|空|其他人|其余人|等人|所有人|众人|我|你|她|他|它|none|nobody|null)$/i.test(s) &&
+    const validName = s => s && !unknown.test(s) && !/^(?:无|无人|暂无|无人在场|未出现|不在场|空|其他人|其余人|等人|所有人|众人|人群|围观学子|围观群众|围观人群|旁观者|路人|观众|看客|我|你|她|他|它|none|nobody|null)$/i.test(s) &&
         !/[。！？!?;；:：<>{}[\]\n]/.test(s) && !privateCue.test(s);
     const fields = {姓名:"name",人名:"name",角色名:"name",别名:"aliases",性别:"gender",生日:"birthday",年龄:"age",实际年龄:"age",外貌年龄:"apparentAge",
         种族:"species",势力:"faction",职业:"occupation",境界:"realm",身份:"identity",师承:"mentor",五官:"face",体型:"body",肤色:"skin",

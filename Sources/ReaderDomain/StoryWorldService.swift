@@ -242,8 +242,8 @@ extension LibraryStore {
         if request.kind == .worldBook {
             struct Proposal: Decodable { let keywords: [String], content: String, evidence: String }
             guard let target = request.origin, let cursor = request.cursor, let frame = StoryWorldJournal.read(cursor,sessionID:id),
-                  let start = reply.firstIndex(of:"{"), let end = reply.lastIndex(of:"}"), start < end,
-                  let result = try? JSONDecoder().decode(Proposal.self, from:Data(reply[start...end].utf8)),
+                  let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: StoryThinkingExtractor.extract(from: reply).prose, open: "{", close: "}"),
+                  let result = try? JSONDecoder().decode(Proposal.self, from:Data(sanitized.utf8)),
                   !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !result.evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   frame.stage.summary.contains(result.evidence) || frame.stage.paragraphs.contains(where: { $0.contains(result.evidence) })

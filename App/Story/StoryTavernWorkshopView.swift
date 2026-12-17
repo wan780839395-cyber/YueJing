@@ -385,6 +385,7 @@ struct StoryTavernWorkshopView: View {
     @State private var isSelectingWorldBooks = false
     @State private var selectedWorldBookIDs: Set<String> = []
     @State private var pendingWorldBookDeletion: PendingWorldBookDeletion?
+    @State private var exportingWorldBookGroup: String?
     @State private var errorMessage: String?
     @State private var feedbackMessage: String?
 
@@ -588,6 +589,18 @@ struct StoryTavernWorkshopView: View {
             }
         } message: {
             Text(pendingWorldBookDeletion?.message ?? "删除后无法撤销。")
+        }
+        .sheet(isPresented: Binding(
+            get: { exportingWorldBookGroup != nil },
+            set: { if !$0 { exportingWorldBookGroup = nil } }
+        )) {
+            if let service = model.service {
+                StoryWorldBookExportSheet(
+                    store: service.store,
+                    sessionID: sessionID,
+                    initialGroup: exportingWorldBookGroup
+                )
+            }
         }
         .onAppear {
             localDefaultsTask?.cancel()
@@ -935,6 +948,40 @@ struct StoryTavernWorkshopView: View {
                     .disabled(busy || selected.isEmpty)
                     .accessibilityIdentifier("story.tavern.worldbook.batchDelete")
                 }
+
+                if let activeSession = sessionID {
+                    let movableToGlobal = selected.filter { !$0.isIdentityBound && $0.sessionID != nil }
+                    let movableToSession = selected.filter { !$0.isIdentityBound && $0.sessionID == nil }
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await moveSelectedWorldBooksScope(movableToGlobal, targetSessionID: nil) }
+                        } label: {
+                            Label("移至全局 (\(movableToGlobal.count))", systemImage: "globe")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.foreground,
+                            surface: appearance.subtleSurface,
+                            cornerRadius: 10
+                        ))
+                        .disabled(busy || movableToGlobal.isEmpty)
+
+                        Button {
+                            Task { await moveSelectedWorldBooksScope(movableToSession, targetSessionID: activeSession) }
+                        } label: {
+                            Label("移至本局 (\(movableToSession.count))", systemImage: "bookmark")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.foreground,
+                            surface: appearance.subtleSurface,
+                            cornerRadius: 10
+                        ))
+                        .disabled(busy || movableToSession.isEmpty)
+                    }
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -1082,6 +1129,12 @@ struct StoryTavernWorkshopView: View {
                 Label("停用整本（\(group.totalCount) 条）", systemImage: "pause.circle")
             }
             .disabled(!group.hasAnyEnabled)
+            Button {
+                exportingWorldBookGroup = group.name
+            } label: {
+                Label("导出此本世界书", systemImage: "square.and.arrow.up")
+            }
+            .disabled(model.service == nil)
             Button(role: .destructive) {
                 pendingWorldBookDeletion = PendingWorldBookDeletion(
                     title: "删除整本世界书「\(group.name)」？",
@@ -1789,6 +1842,25 @@ struct StoryTavernWorkshopView: View {
             StoryHaptics.selection()
         } catch {
             errorMessage = "批量更新世界书失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func moveSelectedWorldBooksScope(_ targets: [StoryWorldBookRecord], targetSessionID: UUID?) async {
+        guard let service = model.service, !targets.isEmpty, !isBatchMutatingWorldBook else { return }
+        isBatchMutatingWorldBook = true
+        defer { isBatchMutatingWorldBook = false }
+        do {
+            let ids = targets.map(\.id)
+            let moved = try await service.moveStoryWorldBookEntriesScope(ids: ids, sessionID: targetSessionID)
+            selectedWorldBookIDs.subtract(ids)
+            worldBookEntries = try await service.storyWorldBookEntries(sessionID: sessionID)
+            feedbackMessage = targetSessionID == nil
+                ? "已将 \(moved) 条世界书移至全局。"
+                : "已将 \(moved) 条世界书移至本局。"
+            errorMessage = nil
+            StoryHaptics.selection()
+        } catch {
+            errorMessage = "批量调整世界书归属失败：\(error.localizedDescription)"
         }
     }
 

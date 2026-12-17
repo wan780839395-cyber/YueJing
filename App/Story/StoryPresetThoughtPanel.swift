@@ -34,6 +34,7 @@ struct StoryPresetThoughtPanel: View {
     @State private var loaded: Key?
     @State private var panels = [String]()
     @State private var expanded = false
+    @Environment(\.storyTheaterWillMutateInlineLayout) private var onWillMutateInlineLayout
 
     init?(source: String, pipeline: StoryRegexPipeline, depth: Int, messageDepth: Int?, sequence: Int,
           latestFloor: Int, floorLimit: Int, style: StoryResolvedStyle, enabled: Bool,
@@ -77,6 +78,7 @@ struct StoryPresetThoughtPanel: View {
                 .tint(style.accent)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
+                .onChange(of: expanded) { _ in onWillMutateInlineLayout() }
             }
         }
         .task(id: key) {

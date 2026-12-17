@@ -556,15 +556,11 @@ public enum StoryImmersiveOpeningGenerator {
         try Task.checkCancellation()
         let raw = try await completion(draft.configuration, draft.body)
         try Task.checkCancellation()
-        var json = raw.replacingOccurrences(of: #"(?is)<(thought|thinking)>.*?</\1>"#, with: "", options: .regularExpression)
-        // Prefer the fenced array: explanatory prose on either side can contain brackets too.
-        if let fence = json.range(of: #"(?is)```(?:json)?\s*\[.*?\]\s*```"#, options: .regularExpression) {
-            json = String(json[fence])
-        }
-        guard let first = json.firstIndex(of: "["), let last = json.lastIndex(of: "]"), first < last else {
+        let stripped = raw.replacingOccurrences(of: #"(?is)<(thought|thinking)>.*?</\1>"#, with: "", options: .regularExpression)
+        guard let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: stripped, open: "[", close: "]") else {
             throw StoryModelTransportError.malformed
         }
-        let questions = try JSONDecoder().decode([Question].self, from: Data(json[first...last].utf8))
+        let questions = try JSONDecoder().decode([Question].self, from: Data(sanitized.utf8))
         let valid = questions.filter { !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.placeholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if draft.foundation {
             // Any 3-4 complete situation questions are usable; labels are model-authored.
@@ -885,10 +881,11 @@ public extension StoryImmersiveOpeningGenerator {
         let result = try await completion(draft.configuration, draft.body)
         try Task.checkCancellation()
         guard result.utf8.count <= 16_384 else { throw AdvisorError.invalidReply }
-        var text = StoryThinkingExtractor.extract(from: result).prose
-        if let fence = text.range(of: #"(?is)```(?:json)?\s*(\{.*?\})\s*```"#, options: .regularExpression) { text = String(text[fence]) }
-        guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else { throw AdvisorError.invalidReply }
-        let parsed = try JSONDecoder().decode(AdvisorSuggestion.self, from: Data(text[first...last].utf8))
+        let text = StoryThinkingExtractor.extract(from: result).prose
+        guard let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: text, open: "{", close: "}") else {
+            throw AdvisorError.invalidReply
+        }
+        let parsed = try JSONDecoder().decode(AdvisorSuggestion.self, from: Data(sanitized.utf8))
         let answer = parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines)
         let alternatives = parsed.alternatives.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !answer.isEmpty, alternatives.count == 2, !alternatives.contains(""), Set([answer] + alternatives).count == 3 else { throw AdvisorError.invalidReply }

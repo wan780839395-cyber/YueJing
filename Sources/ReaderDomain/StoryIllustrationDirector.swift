@@ -179,10 +179,11 @@ public enum StoryIllustrationDirector {
 
     /// Reasoning blocks and Markdown fences are removed before the JSON array is decoded.
     static func json(_ reply: String) -> String {
-        var text = StoryThinkingExtractor.extract(from: reply).prose
-        if let fence = text.range(of: #"(?is)```(?:json)?\s*(\[.*?\])\s*```"#, options: .regularExpression) { text = String(text[fence]) }
-        guard let first = text.firstIndex(of: "["), let last = text.lastIndex(of: "]"), first < last else { return text }
-        return String(text[first...last])
+        let text = StoryThinkingExtractor.extract(from: reply).prose
+        if let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: text, open: "[", close: "]") {
+            return sanitized
+        }
+        return StoryModelJSONSanitizer.escapeControlCharactersInStrings(text)
     }
 
     // Custom scene ledgers can use names such as <场记>, <小总结> and <_记事-1>.

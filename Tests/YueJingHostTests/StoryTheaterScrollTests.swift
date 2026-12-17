@@ -217,4 +217,42 @@ struct StoryTheaterScrollTests {
         let first = StoryTurnReview(session: room, target: acts[0], turns: acts, intent: .remove)
         #expect(first.explanation(.deleteThroughLatest).contains("故事开场"))
     }
+
+    @Test func newProseScrollPolicyDefaultsToProseStartAndRoundTripsStoredChoice() {
+        #expect(StoryNewProseScrollPolicy.resolved(from: nil) == .proseStart)
+        #expect(StoryNewProseScrollPolicy.resolved(from: "unknown") == .proseStart)
+        #expect(StoryNewProseScrollPolicy.resolved(from: StoryNewProseScrollPolicy.Mode.proseStart.rawValue) == .proseStart)
+        #expect(StoryNewProseScrollPolicy.resolved(from: StoryNewProseScrollPolicy.Mode.followTail.rawValue) == .followTail)
+    }
+
+    @Test func inlineDisclosureLayoutMutationReleasesBottomPinAndKeepsUnfoldedRecentActsMeasured() async {
+        let view = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 600))
+        view.contentSize = CGSize(width: 320, height: 3000)
+        let tail = StoryTheaterScroll()
+        let marker = UIView()
+        tail.install(view, marker: marker)
+        _ = tail.jumpToEnd()
+        await afterLayout()
+        #expect(view.contentOffset.y == 2400 && tail.follow.pinned)
+
+        // Expanding a `<details>` card (心声) calls readEarlier() before mutating height,
+        // so contentSize growth must keep the reader anchored in place instead of yanking to bottom.
+        tail.readEarlier()
+        view.contentSize.height += 480
+        await afterLayout()
+        #expect(view.contentOffset.y == 2400 && !tail.follow.pinned)
+        tail.uninstall(marker: marker)
+
+        // Recent unfolded turns stay measured outside LazyVStack while folded history stays lazy.
+        let three = (1...3).map { StoryTurn(id: UUID(), sequence: $0, action: "行", narration: "文\($0)") }
+        let threeSplit = StoryIndexedTurns(turns: three).splitForLayout(foldedPrefixCount: 0)
+        #expect(threeSplit.lazy.isEmpty && threeSplit.measured.map(\.offset) == [0, 1, 2])
+
+        let seven = (1...7).map { StoryTurn(id: UUID(), sequence: $0, action: "行", narration: "文\($0)") }
+        let sevenSplit = StoryIndexedTurns(turns: seven).splitForLayout(foldedPrefixCount: 2)
+        #expect(sevenSplit.lazy.map(\.offset) == [0, 1] && sevenSplit.measured.map(\.offset) == [2, 3, 4, 5, 6])
+
+        let clamped = StoryIndexedTurns(turns: seven).splitForLayout(foldedPrefixCount: 99)
+        #expect(clamped.lazy.map(\.offset) == [0, 1, 2, 3, 4] && clamped.measured.map(\.offset) == [5, 6])
+    }
 }

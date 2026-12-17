@@ -333,4 +333,84 @@ struct StoryWorldInferenceAutomaticTests {
         #expect(result.applied == [.people] && result.completedPeople == [visitor.id])
         #expect(!result.worldComplete && frame.state.lastInferredMinute == nil)
     }
+
+    @Test func castReviewExcludesBackgroundAsidesAndAcceptsNormalizedMultiClauseEvidence() throws {
+        let narration = """
+        <game>
+        擂台正中，方盈抬起右手指向树荫，古铜色脸颊带笑。
+        东侧石柱旁，金发紫瞳的占星师轻轻颔首，不远处那名白衣如雪的年轻女祭司静静旁观。
+        </game>
+        <background>
+        西侧观礼台二楼，一名东洲导师低声对身旁的助教交代了一句。
+        </background>
+        <summary>
+        - 【时空与在场】：初秋午后；演武场；在场人物：方盈（擂台上）、金发紫瞳占星师、白衣女祭司、围观学子。
+        - 【本轮事件链】：方盈邀战，占星师与白衣女祭司旁观。
+        </summary>
+        <comment>喵呼呼，写完啦！</comment>
+        """
+        let parsed = try StorySceneRecorder.parse(text: narration, sheets: [], settings: settings)
+        #expect(!parsed.paragraphs.joined(separator: "\n").contains("东洲导师"))
+        #expect(!parsed.paragraphs.joined(separator: "\n").contains("助教"))
+        #expect(!parsed.paragraphs.joined(separator: "\n").contains("喵呼呼"))
+        #expect(parsed.castHints?.contains { $0.contains("围观学子") } != true)
+        #expect(parsed.castHints?.contains { $0.contains("方盈") } == true)
+
+        var frame = StoryWorldFrame(turn: 1, prior: nil, stage: parsed, source: nil, settings: settings)
+        let request = try prepare(frame, [])
+        #expect(!request.input.contains("东洲导师") && !request.input.contains("助教"))
+
+        let answer = """
+        {"cast":[
+            {"name":"方盈","named":true,"present":true,"kind":"person","evidence":"擂台正中，方盈抬起右手...古铜色脸颊带笑。"},
+            {"name":"金发紫瞳占星师","named":false,"present":true,"kind":"person","evidence":"东侧石柱旁，金发紫瞳的占星师轻轻颔首"},
+            {"name":"白衣女祭司","named":false,"present":true,"kind":"person","evidence":"不远处那名白衣如雪的年轻女祭司静静旁观。"},
+            {"name":"伪造路人","named":true,"present":true,"kind":"person","evidence":"这段原文根本不存在"}
+        ]}
+        """
+        let merged = try StoryWorldInference.mergeAutomatic(answer, for: request, frame: &frame, current: [])
+        let names = Set(merged.delta.sheets.map(\.name))
+        #expect(names == ["方盈", "金发紫瞳占星师", "白衣女祭司"])
+        #expect(!names.contains("伪造路人"))
+    }
+
+    @Test func modelJSONSanitizerRecoversUnescapedNewlinesAndTrailingProseAcrossDirectorDiceAndSummary() throws {
+        // Real 3.8-flash director failure: raw unescaped newlines inside a JSON string literal.
+        let prose = "石阶旁梧桐树影斑驳，方盈拽着袖子向前走去。"
+        let plan = try #require(try StoryIllustrationDirector.plan(prose, limit: 2))
+        let directorReply = "[{\"anchor\":\"石阶旁梧桐树影斑驳\",\"prompt\":\"\n\nAt the base of the granite stairs, dappled sunlight falls across flagstones.\"}]"
+        let applied = try plan.applying(directorReply)
+        #expect(applied.prompts == ["At the base of the granite stairs, dappled sunlight falls across flagstones."])
+
+        // Real 3.8-flash dice reply: valid fenced JSON with raw newline + hallucinated trailing prose.
+        let diceReply = """
+        ```json
+        {
+          "needsCheck": false,
+          "reason": "切磋胜负已分，
+        属于日常交际。"
+        }
+        ```扣在腕脉上的指尖微微一松，方盈收了拳架。
+        """
+        let decision = try StoryFateDiceJudge.decision(from: diceReply)
+        #expect(!decision.needsCheck && decision.reason?.contains("切磋胜负已分") == true)
+
+        // Summary / automatic sections: accept fenced JSON with raw newline & trailing prose,
+        // while still rejecting malformed envelopes like arrays or concatenated objects.
+        let summaryReply = "```json\n{\"stage\":{\"summary\":\"雨后天晴，\n众人散去\"},\"events\":[]}\n```附注说明"
+        let sections = try StoryAutomaticSections(summaryReply, stage: true, scene: true, publicInput: "雨")
+        #expect(sections.stage != nil)
+        #expect(throws: StoryTaskProblem.noEvidence) {
+            _ = try StoryAutomaticSections(#"[{"events":[]}]"#, stage: true, scene: true)
+        }
+        #expect(throws: StoryTaskProblem.noEvidence) {
+            _ = try StoryAutomaticSections(#"{"events":[]}{"stage":{}}"#, stage: true, scene: true)
+        }
+
+        // World reply decoder tolerates raw newline inside string values.
+        let moveID = UUID().uuidString
+        let worldRaw = "{\"people\":[],\"events\":[{\"id\":\"\(moveID)\",\"cause\":\"雨\",\"outcome\":\"停步\n避雨\"}]}"
+        let worldReply = try StoryWorldReply.decode(worldRaw)
+        #expect(worldReply.events?.first?.outcome == "停步\n避雨")
+    }
 }

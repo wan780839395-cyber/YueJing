@@ -506,6 +506,7 @@ struct StoryReadingDisplaySubpage: View {
     var themeLabel: String = "调整"
 
     @AppStorage(StoryTurnFoldPolicy.storageKey) private var foldRecentTurns = StoryTurnFoldPolicy.defaultLimit
+    @AppStorage(StoryNewProseScrollPolicy.storageKey) private var newProseLandingRaw = StoryNewProseScrollPolicy.defaultMode.rawValue
     @AppStorage(StoryReadingDensity.storageKey) private var readingDensityRaw = StoryReadingDensity.comfortable.rawValue
     @AppStorage("story.reading.dialogueLayering") private var dialogueLayeringEnabled = true
     @AppStorage("story.showThinkingChain") private var showThinkingChain = false
@@ -581,6 +582,28 @@ struct StoryReadingDisplaySubpage: View {
                         }
                         .padding(14)
 
+                        StoryConfigRowDivider(appearance: appearance)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("新正文生成后定位").font(.subheadline.weight(.semibold))
+                            let landing = StoryNewProseScrollPolicy.resolved(from: newProseLandingRaw)
+                            StoryFittingRow(spacing: 6) {
+                                ForEach(StoryNewProseScrollPolicy.Mode.allCases, id: \.rawValue) { mode in
+                                    StorySettingChoice(title: mode.displayName, selected: landing == mode, appearance: appearance) {
+                                        StoryHaptics.selection()
+                                        newProseLandingRaw = mode.rawValue
+                                    }
+                                    .accessibilityIdentifier("story.settings.newProseLanding.\(mode.rawValue)")
+                                }
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel("新正文生成后定位")
+                            .accessibilityIdentifier("story.settings.newProseLanding")
+                            Text(landing.subtitle)
+                                .font(.caption).foregroundStyle(appearance.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(14)
                         StoryConfigRowDivider(appearance: appearance)
 
                         VStack(alignment: .leading, spacing: 8) {

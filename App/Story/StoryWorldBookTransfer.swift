@@ -37,10 +37,11 @@ struct StoryWorldBookExportButton: View {
 }
 
 @MainActor
-private struct StoryWorldBookExportSheet: View {
+struct StoryWorldBookExportSheet: View {
     typealias Group = StoryWorldBookExportSource.Group
     let store: LibraryStore
     let sessionID: UUID?
+    var initialGroup: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var source: StoryWorldBookExportSource?
@@ -173,9 +174,18 @@ private struct StoryWorldBookExportSheet: View {
             let fresh = try await store.storyWorldBookExportSource(sessionID: sessionID, legacyGroups: StoryWorldBookGroupSettings.loadMap())
             try Task.checkCancellation()
             source = fresh
-            owner = sessionID == nil ? .global : .session
-            group = .all
-            selectOrdinary(fresh.matching(owner: owner))
+            if let initialGroup, !initialGroup.isEmpty {
+                let preferredOwners: [StoryWorldBook.Owner] = sessionID == nil ? [.global] : [.session, .global]
+                let matchedOwner = preferredOwners.first { candidate in
+                    fresh.groups(for: candidate).contains(.named(initialGroup))
+                }
+                owner = matchedOwner ?? (sessionID == nil ? .global : .session)
+                group = fresh.groups(for: owner).contains(.named(initialGroup)) ? .named(initialGroup) : .all
+            } else {
+                owner = sessionID == nil ? .global : .session
+                group = .all
+            }
+            selectOrdinary(fresh.matching(owner: owner, group: group))
             message = nil
         } catch is CancellationError {} catch {
             source = nil

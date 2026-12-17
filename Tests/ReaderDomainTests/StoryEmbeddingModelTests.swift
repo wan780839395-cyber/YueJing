@@ -220,4 +220,41 @@ struct StoryEmbeddingModelTests {
         }
         #expect(try await cancelled.value)
     }
+
+    @Test func bigramLocalEmbeddingRanksExactChineseCompoundNamesAndGenerationDeduplicatesRecalledSummaries() async throws {
+        let provider = LocalStoryEmbedding()
+        let vecs = try await provider.embeddings(for: [
+            "调查无字镇魂印的来历",
+            "他在演武场摸出贴身的无字镇魂印稳住心神。",
+            "无数文字留在印泥之上，小镇魂魄飘散。",
+        ])
+        let q = try #require(StoryVectorMemory.unit(vecs[0]))
+        let exact = try #require(StoryVectorMemory.unit(vecs[1]))
+        let scattered = try #require(StoryVectorMemory.unit(vecs[2]))
+        let exactScore = zip(q, exact).reduce(0.0) { $0 + $1.0 * $1.1 }
+        let scatteredScore = zip(q, scattered).reduce(0.0) { $0 + $1.0 * $1.1 }
+        #expect(exactScore > scatteredScore)
+
+        let session = StorySession(
+            id: UUID(), bookID: "novel-mem", versionID: "v1", bookTitle: "问道录",
+            roleKind: .original, roleName: "月", premise: "东洲学子", opening: "开篇。",
+            presetID: nil, createdAt: Date()
+        )
+        let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid/v1")), model: "test")
+        var tavern = StoryTavernConfiguration()
+        tavern.illustrationMode = .off
+        let draft = try StoryGenerationBuilder.prepare(
+            session: session, turns: [], preset: nil, action: "查看印记",
+            configuration: config, memory: .empty, tavern: tavern,
+            vectorReferences: [
+                "第1幕（正文）：月在演武场击败了陈少并护住了金发占星师。",
+                "第2幕（正文）：月从师姐处得知无字镇魂印出自古剑宗遗迹。",
+            ],
+            tavernSummary: "前情：月在演武场击败了陈少并护住了金发占星师。"
+        )
+        let joined = draft.messages.map(\.content).joined(separator: "\n")
+        #expect(joined.contains("无字镇魂印出自古剑宗遗迹"))
+        // The already-summarized turn should not be duplicated into vector references.
+        #expect(joined.components(separatedBy: "月在演武场击败了陈少并护住了金发占星师。").count == 2)
+    }
 }

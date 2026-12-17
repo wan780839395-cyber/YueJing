@@ -207,12 +207,14 @@ struct StoryAutomaticSections: Sendable {
             }
             text = suffix
         }
-        if text.hasPrefix("```"), text.hasSuffix("```"), let newline = text.firstIndex(of:"\n"),
-           ["```", "```json"].contains(text[..<newline].trimmingCharacters(in:.whitespacesAndNewlines).lowercased()) {
-            text = text[text.index(after:newline)...].dropLast(3).trimmingCharacters(in:.whitespacesAndNewlines)
+        if text.hasPrefix("```"), let fenced = StoryModelJSONSanitizer.fencedBody(in: text) {
+            text = fenced
         }
-        guard text.first == "{", text.last == "}",
-              let value = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any] else {
+        guard text.first == "{", text.last == "}" else {
+            throw StoryTaskProblem.noEvidence
+        }
+        let sanitized = StoryModelJSONSanitizer.escapeControlCharactersInStrings(text)
+        guard let value = try? JSONSerialization.jsonObject(with: Data(sanitized.utf8)) as? [String:Any] else {
             throw StoryTaskProblem.noEvidence
         }
         return value

@@ -57,6 +57,8 @@ struct StorySessionTheaterView: View {
     @State private var handledFirstEntry = false
     @State private var turns: [StoryTurn] = []
     @State private var hasLoadedTurns = false
+    @AppStorage(StoryNewProseScrollPolicy.storageKey) private var newProseLandingRaw = StoryNewProseScrollPolicy.defaultMode.rawValue
+    @State private var pendingProseStartTurnID: UUID?
     @StateObject private var scrollAnchorHolder = StoryScrollAnchorHolder()
     @State private var hasRestoredInitialAnchor = false
     @State private var anchorSettleTask: Task<Void, Never>?
@@ -794,15 +796,23 @@ struct StorySessionTheaterView: View {
         .padding(.bottom, theaterBottomInset)
     }
 
+    private var scrollContentTopInset: CGFloat {
+        dynamicType.isAccessibilitySize ? 108 : 84
+    }
+
     private func theaterScrollColumn(style: StoryResolvedStyle) -> some View {
         let bottomSpacerHeight = theaterBottomInset
+        let tailScroll = scrollAnchorHolder.tail
         return ScrollViewReader { proxy in
             ScrollView {
                 StoryTheaterRenderPreferences { prefs in
                     AnyView(theaterTimeline(prefs, style: style, bottomInset: bottomSpacerHeight))
                 }
+                .environment(\.storyTheaterWillMutateInlineLayout, { @MainActor in
+                    tailScroll.readEarlier()
+                })
                 .padding(.horizontal, style.proseHorizontalInset)
-                .padding(.top, theaterTopInset)
+                .padding(.top, scrollContentTopInset)
                 .padding(.bottom, 16)
                 .background(StoryTheaterScrollMarker(owner: scrollAnchorHolder.tail))
             }
@@ -815,6 +825,9 @@ struct StorySessionTheaterView: View {
                     return
                 }
                 let toggleChrome = {
+                    if !isBusyWithTurn {
+                        scrollAnchorHolder.tail.readEarlier()
+                    }
                     if isImmersiveReading {
                         isImmersiveChromeVisible.toggle()
                     } else if !turns.isEmpty && !isChromeForcedVisible {
@@ -849,11 +862,19 @@ struct StorySessionTheaterView: View {
                 jumpToRecap(target, proxy: proxy)
             }
             .onChange(of: turns.last?.id) { replyID in
-                // Align the measured footer once when a new reply takes its place.
-                // Never reclaim the end from a reader who has already scrolled up.
-                guard replyID != nil, hasRestoredInitialAnchor, locatedTurnID == nil,
+                let shouldStartAtProse = replyID != nil && pendingProseStartTurnID == replyID
+                pendingProseStartTurnID = nil
+                // Align once when a new reply takes its place. Never reclaim the viewport
+                // from a reader who has already scrolled away during generation.
+                guard let replyID, hasRestoredInitialAnchor, locatedTurnID == nil,
                       scrollAnchorHolder.tail.canAlignCommittedReply else { return }
-                locateTimelineEnd(proxy: proxy)
+                if shouldStartAtProse,
+                   StoryNewProseScrollPolicy.resolved(from: newProseLandingRaw) == .proseStart,
+                   let turn = turns.last, turn.id == replyID {
+                    scrollToReplyStart(turn, proxy: proxy)
+                } else {
+                    locateTimelineEnd(proxy: proxy)
+                }
             }
             .onChange(of: turns.count) { _ in
                 // A restoration, edit or completed turn can already be loading the very
@@ -2411,6 +2432,7 @@ struct StorySessionTheaterView: View {
                 Spacer(minLength: 8)
                 if !turns.isEmpty || !isOpeningExpanded || hasCustomOpening {
                     Button {
+                        scrollAnchorHolder.tail.readEarlier()
                         if reduceMotion {
                             isOpeningExpanded.toggle()
                         } else {
@@ -2500,7 +2522,7 @@ struct StorySessionTheaterView: View {
         let pending = pendingMemoryTurnIDs
         return StoryTheaterTurnsSectionView(
             turns: turns, appearance: appearance, expanded: $expandedTurnIDs,
-            topInset: isFloatingStatusBarVisible ? (dynamicType.isAccessibilitySize ? 108 : 84) : 12,
+            topInset: scrollContentTopInset,
             header: { AnyView(timelineOpening(prefs, style: style)) },
             footer: { AnyView(timelineEnd(prefs, style: style, bottomInset: bottomInset)) },
             onRowAppear: { turn in
@@ -2508,6 +2530,8 @@ struct StorySessionTheaterView: View {
                     !scrollAnchorHolder.tail.follow.pinned {
                     persistLastAnchor(turn.id.uuidString)
                 }
+            }, onWillMutateLayout: {
+                scrollAnchorHolder.tail.readEarlier()
             }, allowReview: canReviewTurn, review: reviewTurn, foldedAction: { turn in
                 displayRegexPipeline.foldedPlayerText(turn,
                     depth: max(0, (turns.last?.sequence ?? turn.sequence) - turn.sequence),
@@ -2807,6 +2831,7 @@ struct StorySessionTheaterView: View {
     }
 
     private func toggleBranchVariablesInspector() {
+        scrollAnchorHolder.tail.readEarlier()
         let apply = {
             if !isBranchVariablesExpanded {
                 isBranchVariablesExpanded = true
@@ -3043,6 +3068,7 @@ struct StorySessionTheaterView: View {
                 StoryGeneratedImageGalleryStore.shared.allowAutomaticImages(
                     for: StoryIllustrationSource(turn: updated), sessionID: job.sessionID,
                     creator: directorMode == .directorAPI && StoryInlineImageGuidance.mode() == directorMode ? .directorAPI : nil)
+                scrollAnchorHolder.tail.readEarlier()
                 applyHookUpdatedTurns([updated], basedOn: [turn])
                 hostLiveState.publish(sessionID: job.sessionID, original: turn, updated: updated)
                 if job.draft == nil {
@@ -4261,6 +4287,25 @@ struct StorySessionTheaterView: View {
         }
     }
 
+    private func scrollToReplyStart(_ turn: StoryTurn, proxy: ScrollViewProxy) {
+        let tail = scrollAnchorHolder.tail
+        guard isRouteActive, !tail.follow.dragging else { return }
+        anchorSettleTask?.cancel()
+        tail.readEarlier()
+        scrollAnchorHolder.store.setWithoutPersisting(turn.id.uuidString)
+        proxy.scrollTo(turn.theaterRowID, anchor: .top)
+        persistLastAnchor(turn.id.uuidString)
+        let targetID = turn.id
+        let rowID = turn.theaterRowID
+        anchorSettleTask = Task { @MainActor in
+            defer { if !Task.isCancelled { anchorSettleTask = nil } }
+            await Task.yield()
+            guard !Task.isCancelled, isRouteActive, !tail.follow.dragging, !tail.follow.pinned,
+                  turns.last?.id == targetID else { return }
+            proxy.scrollTo(rowID, anchor: .top)
+        }
+    }
+
     private func scrollToBottom(proxy: ScrollViewProxy) {
         anchorSettleTask?.cancel()
         anchorSettleTask = nil
@@ -4317,6 +4362,7 @@ struct StorySessionTheaterView: View {
         hasLoadedTurns = false
         hasRestoredInitialAnchor = false
         handledFirstEntry = false
+        pendingProseStartTurnID = nil
         pendingRecap = nil
         recapJump = nil
         locatedTurnID = nil
@@ -5732,6 +5778,7 @@ struct StorySessionTheaterView: View {
                 if let idx = turns.firstIndex(where: { $0.sequence == newTurn.sequence || $0.id == effectiveDraft.replacingTurnID || $0.id == newTurn.id }) {
                     turns[idx] = newTurn
                 } else {
+                    pendingProseStartTurnID = newTurn.id
                     turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
@@ -6329,6 +6376,7 @@ struct StorySessionTheaterView: View {
             HStack(spacing: 8) {
                 Button {
                     StoryHaptics.selection()
+                    scrollAnchorHolder.tail.readEarlier()
                     if reduceMotion {
                         isStateAnchorExpanded.toggle()
                     } else {
@@ -6610,6 +6658,7 @@ struct StorySessionTheaterView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Button {
                     StoryHaptics.selection()
+                    scrollAnchorHolder.tail.readEarlier()
                     if reduceMotion {
                         isVariablesExpanded.toggle()
                     } else {
@@ -9054,6 +9103,13 @@ struct StoryIndexedTurns: RandomAccessCollection {
     // Earlier acts stay lazy, including when the reader expands all history.
     var history: Slice<Self> { dropLast(2) }
     var tail: Slice<Self> { suffix(2) }
+    /// Keep all recent unfolded turns measured in an eager VStack and place only the
+    /// folded historical prefix inside `LazyVStack`, so multi-thousand-character acts
+    /// above the viewport never revert to small lazy height estimates while scrolling.
+    func splitForLayout(foldedPrefixCount: Int) -> (lazy: Slice<Self>, measured: Slice<Self>) {
+        let split = Swift.max(0, Swift.min(foldedPrefixCount, Swift.max(0, count - 2)))
+        return (prefix(split), dropFirst(split))
+    }
     var startIndex: Int { turns.startIndex }
     var endIndex: Int { turns.endIndex }
     subscript(index: Int) -> (offset: Int, element: StoryTurn) { (index, turns[index]) }
@@ -9064,6 +9120,7 @@ struct StoryIndexedTurns: RandomAccessCollection {
     let header: () -> AnyView
     let footer: () -> AnyView
     let onRowAppear: (StoryTurn) -> Void
+    let onWillMutateLayout: () -> Void
     let allowReview: Bool
     let review: (StoryTurn, StoryTurnReview.Intent) -> Void
     let foldedAction: (StoryTurn) -> String?
@@ -9076,11 +9133,13 @@ struct StoryIndexedTurns: RandomAccessCollection {
     init(turns: [StoryTurn], appearance: LibraryAppearance, expanded: Binding<Set<UUID>>, topInset: CGFloat,
          header: @escaping () -> AnyView, footer: @escaping () -> AnyView,
          onRowAppear: @escaping (StoryTurn) -> Void,
+         onWillMutateLayout: @escaping () -> Void = {},
          allowReview: Bool, review: @escaping (StoryTurn, StoryTurnReview.Intent) -> Void,
          foldedAction: @escaping (StoryTurn) -> String?, @ViewBuilder row: @escaping (StoryTurn) -> Row) {
         self.turns = turns; self.appearance = appearance; self.onRowAppear = onRowAppear; self.row = row
         self.header = header
         self.footer = footer
+        self.onWillMutateLayout = onWillMutateLayout
         self.allowReview = allowReview
         self.review = review
         self.foldedAction = foldedAction
@@ -9090,7 +9149,10 @@ struct StoryIndexedTurns: RandomAccessCollection {
 
     private func foldedRow(_ turn: StoryTurn) -> some View {
         HStack(spacing: 4) {
-            Button { manuallyExpandedTurnIDs.insert(turn.id) } label: {
+            Button {
+                onWillMutateLayout()
+                manuallyExpandedTurnIDs.insert(turn.id)
+            } label: {
                 HStack {
                     Text("第 \(turn.sequence) 幕").font(.caption.weight(.semibold))
                     if let text = foldedAction(turn) { Text(text).font(.subheadline).lineLimit(1) }
@@ -9132,24 +9194,30 @@ struct StoryIndexedTurns: RandomAccessCollection {
     var body: some View {
         let limit = StoryTurnFoldPolicy.normalizedLimit(foldRecentLimit)
         let oldCount = limit == 0 ? 0 : max(0, turns.count - limit)
+        let lazyPrefixCount = limit == 0 ? max(0, turns.count - 8) : oldCount
+        let rows = StoryIndexedTurns(turns: turns)
+        let layout = rows.splitForLayout(foldedPrefixCount: lazyPrefixCount)
         VStack(alignment: .leading, spacing: 20) {
-            let rows = StoryIndexedTurns(turns: turns)
-            if rows.history.isEmpty {
-                header()
-            } else {
+            header()
+            if oldCount > 0 {
+                let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
+                    HStack {
+                        Button("全部展开") {
+                            onWillMutateLayout()
+                            manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id))
+                        }.disabled(expanded == oldCount)
+                        Button("恢复折叠") {
+                            onWillMutateLayout()
+                            manuallyExpandedTurnIDs.removeAll()
+                        }.disabled(expanded == 0)
+                    }.buttonStyle(.bordered)
+                }.font(.footnote).foregroundStyle(appearance.secondary)
+            }
+            if !layout.lazy.isEmpty {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    header()
-                    if oldCount > 0 {
-                        let expanded = turns.prefix(oldCount).reduce(0) { $0 + (manuallyExpandedTurnIDs.contains($1.id) ? 1 : 0) }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("已折叠 \(oldCount - expanded) 幕 · 自动保留最近 \(limit) 幕展开")
-                            HStack {
-                                Button("全部展开") { manuallyExpandedTurnIDs = Set(turns.prefix(oldCount).map(\.id)) }.disabled(expanded == oldCount)
-                                Button("恢复折叠") { manuallyExpandedTurnIDs.removeAll() }.disabled(expanded == 0)
-                            }.buttonStyle(.bordered)
-                        }.font(.footnote).foregroundStyle(appearance.secondary)
-                    }
-                    ForEach(rows.history, id: \.element.theaterRowID) { index, turn in
+                    ForEach(layout.lazy, id: \.element.theaterRowID) { index, turn in
                         act(turn, folded: StoryTurnFoldPolicy.shouldFold(
                             turnPosition: index, totalCount: turns.count, keepRecentCount: limit,
                             isManuallyExpanded: manuallyExpandedTurnIDs.contains(turn.id)))
@@ -9157,10 +9225,10 @@ struct StoryIndexedTurns: RandomAccessCollection {
                     }
                 }
             }
-            // Keep the transition from the previous act into the live reply
-            // measured. Losing the old row to a lazy estimate when it scrolls
-            // out of view can move the viewport by the height of an entire act.
-            ForEach(rows.tail, id: \.element.theaterRowID) { _, turn in
+            // Keep the opening prologue and all recent unfolded acts measured outside
+            // LazyVStack so off-screen height re-estimation never teleports the reader
+            // between acts while scrolling or expanding inline disclosure cards.
+            ForEach(layout.measured, id: \.element.theaterRowID) { _, turn in
                 act(turn, folded: false)
             }
             footer().id("story.theater.bottom")

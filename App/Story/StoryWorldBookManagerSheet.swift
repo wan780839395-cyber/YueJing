@@ -23,10 +23,12 @@ struct StoryWorldBookManagerSheet: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var scopeFilter: ScopeFilter = .all
+    @State private var statusFilter: StatusFilter = .all
     @State private var searchText = ""
     @State private var editingEntry: StoryWorldBookRecord?
     @State private var isPresentingNewEntry = false
     @State private var isPresentingDistillSheet = false
+    @State private var exportingGroupName: String?
     @State private var isSelectingEntries = false
     @State private var selectedEntryIDs: Set<String> = []
     @State private var isBatchMutating = false
@@ -89,9 +91,18 @@ struct StoryWorldBookManagerSheet: View {
         var id: String { rawValue }
     }
 
+    enum StatusFilter: String, CaseIterable, Identifiable {
+        case all = "全部状态"
+        case enabled = "已启用"
+        case disabled = "已停用"
+        case constant = "常驻"
+
+        var id: String { rawValue }
+    }
+
     private var filteredEntries: [StoryWorldBookRecord] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if query.isEmpty && scopeFilter == .all { return entries }
+        if query.isEmpty && scopeFilter == .all && statusFilter == .all { return entries }
         return entries.filter { entry in
             switch scopeFilter {
             case .all:
@@ -102,6 +113,16 @@ struct StoryWorldBookManagerSheet: View {
                 guard entry.sessionID != nil else { return false }
             case .applicable:
                 guard let session, entry.applies(to: session) else { return false }
+            }
+            switch statusFilter {
+            case .all:
+                break
+            case .enabled:
+                guard entry.enabled else { return false }
+            case .disabled:
+                guard !entry.enabled else { return false }
+            case .constant:
+                guard entry.constant else { return false }
             }
             guard !query.isEmpty else { return true }
             return entry.triggers?.label?.localizedCaseInsensitiveContains(query) == true
@@ -126,6 +147,7 @@ struct StoryWorldBookManagerSheet: View {
                                                 entries: entries, groups: groupMap)
                     }
                     if sessionID != nil { scopePickerBar }
+                    if !entries.isEmpty { statusFilterBar }
                     searchBar
 
                     if let errorMessage {
@@ -203,6 +225,18 @@ struct StoryWorldBookManagerSheet: View {
                         onDidMutate?()
                     }
                 )
+            }
+            .sheet(isPresented: Binding(
+                get: { exportingGroupName != nil },
+                set: { if !$0 { exportingGroupName = nil } }
+            )) {
+                if let service {
+                    StoryWorldBookExportSheet(
+                        store: service.store,
+                        sessionID: sessionID,
+                        initialGroup: exportingGroupName
+                    )
+                }
             }
             .confirmationDialog(
                 pendingDeletion?.title ?? "确认删除这条世界书设定？",
@@ -469,6 +503,12 @@ struct StoryWorldBookManagerSheet: View {
                                 Label("停用整本（\(group.totalCount) 条）", systemImage: "pause.circle")
                             }
                             .disabled(!group.hasAnyEnabled)
+                            Button {
+                                exportingGroupName = group.name
+                            } label: {
+                                Label("导出此本世界书", systemImage: "square.and.arrow.up")
+                            }
+                            .disabled(service == nil)
                             Button(role: .destructive) {
                                 pendingDeletion = PendingDeletion(
                                     title: "删除整本世界书「\(group.name)」？",
@@ -570,10 +610,68 @@ struct StoryWorldBookManagerSheet: View {
                     .disabled(selected.isEmpty || isBatchMutating || service == nil)
                     .accessibilityIdentifier("story.worldBook.batchDelete")
                 }
+
+                if let activeSession = sessionID {
+                    let movableToGlobal = selected.filter { !$0.isIdentityBound && $0.sessionID != nil }
+                    let movableToSession = selected.filter { !$0.isIdentityBound && $0.sessionID == nil }
+                    HStack(spacing: 8) {
+                        Button {
+                            moveEntriesScope(movableToGlobal, targetSessionID: nil)
+                        } label: {
+                            Label("移至全局 (\(movableToGlobal.count))", systemImage: "globe")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.foreground,
+                            surface: appearance.subtleSurface,
+                            cornerRadius: 10
+                        ))
+                        .disabled(movableToGlobal.isEmpty || isBatchMutating || service == nil)
+                        .accessibilityIdentifier("story.worldBook.batchMoveGlobal")
+
+                        Button {
+                            moveEntriesScope(movableToSession, targetSessionID: activeSession)
+                        } label: {
+                            Label("移至本局 (\(movableToSession.count))", systemImage: "bookmark")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(AppControlButtonStyle(
+                            foreground: appearance.foreground,
+                            surface: appearance.subtleSurface,
+                            cornerRadius: 10
+                        ))
+                        .disabled(movableToSession.isEmpty || isBatchMutating || service == nil)
+                        .accessibilityIdentifier("story.worldBook.batchMoveSession")
+                    }
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .yuePaper(appearance, selected: true, radius: 14)
+        }
+    }
+
+    private var statusFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(StatusFilter.allCases) { item in
+                    let active = statusFilter == item
+                    Button {
+                        statusFilter = item
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.caption.weight(active ? .semibold : .medium))
+                            .foregroundStyle(active ? appearance.accent : appearance.secondary)
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 32)
+                            .background(active ? appearance.accentSoft : appearance.subtleSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.worldBook.status.\(item.rawValue)")
+                }
+            }
         }
     }
 
@@ -604,6 +702,7 @@ struct StoryWorldBookManagerSheet: View {
                 Button("清空搜索并查看全部") {
                     searchText = ""
                     scopeFilter = .all
+                    statusFilter = .all
                     searchFocused = false
                 }
                 .buttonStyle(.bordered)
@@ -695,6 +794,25 @@ struct StoryWorldBookManagerSheet: View {
             } catch {
                 await loadEntries()
                 errorMessage = "批量更新开关失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func moveEntriesScope(_ targets: [StoryWorldBookRecord], targetSessionID: UUID?) {
+        guard let service, !targets.isEmpty, !isBatchMutating else { return }
+        let ids = targets.map(\.id)
+        isBatchMutating = true
+        Task {
+            defer { isBatchMutating = false }
+            do {
+                _ = try await service.moveStoryWorldBookEntriesScope(ids: ids, sessionID: targetSessionID)
+                selectedEntryIDs.subtract(ids)
+                await loadEntries()
+                onDidMutate?()
+                StoryHaptics.selection()
+            } catch {
+                await loadEntries()
+                errorMessage = "批量调整归属失败：\(error.localizedDescription)"
             }
         }
     }

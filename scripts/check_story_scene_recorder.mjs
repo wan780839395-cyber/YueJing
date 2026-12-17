@@ -288,5 +288,12 @@ const names = Array.from({length:3000},(_,i)=>({id:'person-'+i,name:'访客第'+
 const before = performance.now();
 const many = sample('访客第2978位换上青衫。',{names});
 check(many.changes.map(x=>x.name),['访客第2978位']);
+const withAsides = sample(
+    '<game>方盈立在擂台中央。</game><background>二楼东洲导师低声嘱咐助教。</background><summary>- 【时空与在场】：午后；演武场；在场人物：方盈、围观学子。</summary><comment>喵呼呼</comment>',
+    {reviewCast:true}
+);
+check(withAsides.paragraphs.some(p=>p.includes('东洲导师')||p.includes('助教')||p.includes('喵呼呼')),false);
+check((withAsides.castHints||[]).includes('围观学子'),false);
+check((withAsides.castHints||[]).includes('方盈'),true);
 console.log('Synthetic cast=3000 parserMs='+Math.round(performance.now()-before));
 console.log('OFFLINE_SCENE_RECORDER checks='+checks+' native=0 network=0');

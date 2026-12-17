@@ -2313,6 +2313,63 @@ extension LibraryStore {
         }
     }
 
+    /// Move selected ordinary world book entries atomically between global scope (`sessionID == nil`)
+    /// and a specific story session, issuing fresh IDs and preserving `tavernOrder`, triggers, keywords,
+    /// content, enabled flag, and groupName (matching single-entry scope move semantics).
+    @discardableResult
+    public func moveStoryWorldBookEntriesScope(ids: [String], sessionID: UUID?) throws -> Int {
+        var seen = Set<String>()
+        let unique = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !unique.isEmpty else { return 0 }
+        let targetSession = sessionID?.uuidString
+        return try queue.write { db in
+            if let sessionID { _ = try StoryWorldBookOwnership.session(sessionID, in: db) }
+            var movedCount = 0
+            let chunkSize = 400
+            var offset = 0
+            while offset < unique.count {
+                let slice = Array(unique[offset..<min(offset + chunkSize, unique.count)])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let rows = try StoryWorldBookRecord.fetchAll(
+                    db,
+                    sql: "SELECT * FROM storyWorldBookEntries WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(slice)
+                )
+                for record in rows {
+                    guard !record.isIdentityBound, record.sessionID != targetSession else { continue }
+                    var moved = StoryWorldBookRecord(
+                        sessionID: sessionID,
+                        keywords: record.keywords,
+                        content: record.content,
+                        constant: record.constant,
+                        priority: record.priority,
+                        scanDepth: record.scanDepth,
+                        position: record.position,
+                        enabled: record.enabled,
+                        groupName: record.groupName,
+                        spoilerGuard: record.spoilerGuard
+                    )
+                    moved.triggers = record.triggers
+                    moved.triggers?.hostPrimaryBook = nil
+                    moved.analysisHistory = nil
+                    try moved.insert(db)
+                    try db.execute(
+                        sql: """
+                        UPDATE storyWorldBookEntries SET tavernOrder=(
+                            SELECT tavernOrder FROM storyWorldBookEntries WHERE id=?
+                        ) WHERE id=?
+                        """,
+                        arguments: [record.id, moved.id]
+                    )
+                    _ = try StoryWorldBookRecord.deleteOne(db, key: record.id)
+                    movedCount += 1
+                }
+                offset += chunkSize
+            }
+            return movedCount
+        }
+    }
+
     public func storyRegexRules(sessionID: UUID? = nil) throws -> [StoryRegexRecord] {
         try queue.read { try Self.applicable(StoryRegexRecord.self, to: sessionID, in: $0) }
     }

@@ -139,20 +139,10 @@ public enum StoryFateDiceJudge {
     static func decision(from raw: String) throws -> Decision {
         let text = StoryThinkingExtractor.extract(from: raw, allowUnclosed: true).prose
             .replacingOccurrences(of: #"(?is)<thought>.*?(?:</thought>|\z)"#, with: "", options: .regularExpression)
-        guard let start = text.firstIndex(of: "{") else { throw StoryModelTransportError.malformed }
-        var depth = 0, quoted = false, escaped = false
-        for i in text[start...].indices {
-            let c = text[i]
-            if quoted {
-                if escaped { escaped = false } else if c == "\\" { escaped = true } else if c == "\"" { quoted = false }
-            } else if c == "\"" { quoted = true }
-            else if c == "{" { depth += 1 }
-            else if c == "}" {
-                depth -= 1
-                if depth == 0 { return try JSONDecoder().decode(Decision.self, from: Data(text[start...i].utf8)) }
-            }
+        guard let sanitized = StoryModelJSONSanitizer.sanitizedContainer(from: text, open: "{", close: "}") else {
+            throw StoryModelTransportError.malformed
         }
-        throw StoryModelTransportError.malformed
+        return try JSONDecoder().decode(Decision.self, from: Data(sanitized.utf8))
     }
     static func inlineResult(mode: StoryFateDiceMode, luck: Int, profile: StoryCharacterProfile?) -> StoryFateDiceRollResult {
         let swing = mode == .hybrid ? min(15, max(-15, luck)) : 0

@@ -642,8 +642,28 @@ enum StoryGenerationBuilder {
             notes.append(taggedContext(StoryModelMessage(role: "system", content: block).attributed(.continuity), depth: 0))
         }
         let summaryRole = preset != nil ? "system" : "user"
-        let references: [StoryModelMessage] = pure || vectorReferences.isEmpty ? [] : [
-            taggedContext(StoryModelMessage(role: summaryRole, content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + vectorReferences).joined(separator: "\n")).attributed(.continuity), depth: 4)
+        let dedupedVectorReferences: [String] = {
+            guard !pure, !vectorReferences.isEmpty else { return [] }
+            let existingCorpus = ([tavernSummary] + memory.entries.map(\.text))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            var seen = Set<String>()
+            return vectorReferences.filter { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return false }
+                // Strip leading turn tag (e.g. "第1幕（正文）：") when checking if already covered verbatim.
+                let body: String = {
+                    if let sep = trimmed.range(of: "：") {
+                        return String(trimmed[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return trimmed
+                }()
+                guard body.count >= 12 else { return true }
+                return !existingCorpus.contains { $0.contains(body) }
+            }
+        }()
+        let references: [StoryModelMessage] = dedupedVectorReferences.isEmpty ? [] : [
+            taggedContext(StoryModelMessage(role: summaryRole, content: (["本分支历史幕次摘要（仅供参考，不是原著依据或当前状态）："] + dedupedVectorReferences).joined(separator: "\n")).attributed(.continuity), depth: 4)
         ]
         let summary: [StoryModelMessage] = pure || tavernSummary.isEmpty ? [] : [
             taggedContext(StoryModelMessage(role: summaryRole, content: "本分支阶段剧情摘要（前文已发生的进展与人物认知参考，不得无故推翻已确立的事实与因果）：\n" + tavernSummary).attributed(.continuity), depth: 4)

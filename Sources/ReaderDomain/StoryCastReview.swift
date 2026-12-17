@@ -42,10 +42,57 @@ extension StoryWorldInference {
     }
 
     static let reviewInstructions = """
-    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物。按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、谈及或已经离场的人都不是新人物。不要把方位和连接词当成人名。
-    每人一项，kind 为 "person"，present 为 true，name 只写原文中的姓名或稳定称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。evidence 必须逐字摘录包含该人及相关别称的公开原文。有对应 knownCast 时填其 id，不能发明 id。不确定同一身份时不要合并。不要返回玩家。
+    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物（重点覆盖正文和提示名单里与剧情互动的主要角色，不要遗漏已具名角色）。按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、谈及或已经离场的人都不是新人物。不要把方位和连接词当成人名。
+    每人一项，kind 为 "person"，present 为 true，name 只写原文中的姓名或稳定称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。evidence 必须从 castEvidence 中摘录包含该人及相关别称的公开原句。有对应 knownCast 时填其 id，不能发明 id。不确定同一身份时不要合并。不要返回玩家。
     在同一项的 fields 补充该人的公开资料，沿用 people 的字段规则。性别、年龄、外貌年龄和种族仅在 evidence 原文明示时摘录原词，缺少依据留空。
     """
+
+    private static func normalizedEvidence(_ text: String) -> String {
+        let folded = text.precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "“", with: "\"")
+            .replacingOccurrences(of: "”", with: "\"")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "「", with: "\"")
+            .replacingOccurrences(of: "」", with: "\"")
+        return folded.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private static func evidenceMatches(_ quote: String, in sources: [String], normalizedSources: [String], joinedNormalized: String) -> Bool {
+        if sources.contains(where: { $0.contains(quote) }) { return true }
+        let normQuote = normalizedEvidence(quote)
+        guard !normQuote.isEmpty else { return false }
+        if normalizedSources.contains(where: { $0.contains(normQuote) }) || joinedNormalized.contains(normQuote) {
+            return true
+        }
+        // Allow models to quote two verbatim clauses separated by an ellipsis without inventing text.
+        let clauses = normQuote
+            .replacingOccurrences(of: "……", with: "...")
+            .replacingOccurrences(of: "…", with: "...")
+            .components(separatedBy: "...")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard clauses.count > 1, clauses.allSatisfy({ $0.count >= 2 }) else { return false }
+        return clauses.allSatisfy { clause in
+            normalizedSources.contains(where: { $0.contains(clause) }) || joinedNormalized.contains(clause)
+        }
+    }
+
+    private static func termSharesAnchor(_ term: String, with quote: String) -> Bool {
+        let normTerm = StoryPeople.key(term)
+        let normQuote = StoryPeople.key(quote)
+        guard !normTerm.isEmpty else { return false }
+        if normQuote.contains(normTerm) { return true }
+        // Strip common Chinese modifier particles so e.g. "金发紫瞳占星师" matches "金发紫瞳的占星师"
+        // or "白衣女祭司" matches "白衣如雪的年轻女祭司".
+        let chars = Array(normTerm)
+        guard chars.count >= 3 else { return false }
+        let suffix2 = String(chars.suffix(2))
+        let suffix3 = String(chars.suffix(3))
+        if normQuote.contains(suffix3) { return true }
+        let prefix2 = String(chars.prefix(2))
+        return normQuote.contains(suffix2) && normQuote.contains(prefix2)
+    }
 
     // A response row can only attach to a unique identity in the offered
     // public scene. Missing, private and ambiguous rows do not erase siblings.
@@ -57,16 +104,24 @@ extension StoryWorldInference {
         let stated = frame.stage.changes.filter { $0.fields["presence"] != nil }
         var accepted = rows.isEmpty
         let prose = frame.stage.paragraphs.joined(separator: "\n")
+        let normalizedSources = request.publicEvidence.map(normalizedEvidence)
+        let joinedNormalized = normalizedSources.joined(separator: " ")
         var present = frame.stage.present ?? (frame.stage.castHints == nil ? frame.state.present ?? [] : [])
         for row in rows {
             guard let data = row as? [String: Any], StoryStagePrivacy.visible(data),
                   let kind = data["kind"] as? String, let quote = data["evidence"] as? String,
-                  !quote.isEmpty, request.publicEvidence.contains(where: { $0.contains(quote) }) else { continue }
+                  !quote.isEmpty,
+                  evidenceMatches(quote, in: request.publicEvidence, normalizedSources: normalizedSources, joinedNormalized: joinedNormalized)
+            else { continue }
             if kind == "group" || data["present"] as? Bool == false { accepted = true; continue }
             guard kind == "person", data["present"] as? Bool == true, let raw = data["name"] as? String else { continue }
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             func attested(_ term: String) -> Bool {
-                !term.isEmpty && quote.contains(term) && publicText(term) && StoryPeople.names(term) == [term]
+                guard !term.isEmpty, publicText(term), StoryPeople.names(term) == [term] else { return false }
+                if quote.contains(term) || termSharesAnchor(term, with: quote) { return true }
+                // Accept a literal term from the offered public evidence (e.g. castHints or summary)
+                // as long as the row's quote is attested in publicEvidence.
+                return request.publicEvidence.contains(where: { $0.contains(term) })
             }
             guard attested(name) else { continue }
             let aliases = (data["aliases"] as? [String] ?? []).filter(attested)

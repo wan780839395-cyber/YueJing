@@ -43,18 +43,30 @@ public protocol StoryEmbeddingProvider: Sendable {
 /// Remote history is deliberately narrower than on-device retrieval.
 protocol StoryRemoteEmbeddingProvider: StoryEmbeddingProvider {}
 
-/// Stable hashed character frequencies work on unsegmented Chinese and survive process restarts.
+/// Stable hashed character unigrams + adjacent bigrams work on unsegmented Chinese
+/// (preserving proper nouns and compound locations) and survive process restarts.
 struct LocalStoryEmbedding: StoryEmbeddingProvider {
-    let spaceID = "character-frequency-512-v1"
+    let spaceID = "character-ngram-512-v2"
     // The existing table has one slot per branch/turn. A preview must not evict a reviewed
     // remote index and cause a fresh upload of the entire chat on the next direct send.
     var preserveRemoteIndex = StoryEmbeddingModelVault.hasSelection()
     func embeddings(for texts: [String]) async throws -> [[Double]] {
         texts.map { text in
             var bins = Array(repeating: 0.0, count: 512)
-            for scalar in text.lowercased().unicodeScalars where CharacterSet.alphanumerics.contains(scalar) {
-                let hash = scalar.value &* 2654435761
-                bins[Int(hash >> 23)] += 1
+            var previous: UInt32?
+            for scalar in text.lowercased().unicodeScalars {
+                guard CharacterSet.alphanumerics.contains(scalar) else {
+                    previous = nil
+                    continue
+                }
+                let value = scalar.value
+                let unigram = value &* 2654435761
+                bins[Int(unigram >> 23)] += 0.5
+                if let prev = previous {
+                    let bigram = ((prev &* 16777619) ^ value) &* 2246822519
+                    bins[Int(bigram >> 23)] += 2.0
+                }
+                previous = value
             }
             return bins
         }
