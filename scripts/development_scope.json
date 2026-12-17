@@ -338,67 +338,93 @@
   ],
   "expanded_sha256": "300f8cf7fddf173225d5a8f46481c6fb08a42da39cd5b519e8c5378d0ff81218",
   "schedule": {
-    "history": [],
+    "history": [
+      {
+        "source": "916f6474916d1a9970fc1c88a9f2d69db5ea339b",
+        "run_id": "50023272062",
+        "partition": "ReaderDomain",
+        "artifact_sha256": "d4607e0d89d7075d5fa375fa2495f78062d70e8b56ff0bdddc93d5f979bb1367",
+        "evidence_sha256": "16de77e04276a0c5113b8ec9806ad67e8d6f5fac2d9cb480825c7f658497a7af",
+        "groups": {
+          "2": "a888ed68a29ff50ed149e8da6fbeb72f1a0758563527bc36da2e90006f229e04",
+          "3": "aded3170c5f1edfa70f5e91a02dc4a18b3ed049888b0617f714b21d9355e427e",
+          "4": "5458f3d6fae9e38cd21630eff3b2aeedc3cb6129e03a5e31624410769d1d9811",
+          "5": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99",
+          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
+          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
+          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
+          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
+          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
+          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
+          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
+        }
+      },
+      {
+        "source": "916f6474916d1a9970fc1c88a9f2d69db5ea339b",
+        "run_id": "50023272062",
+        "partition": "YueJingUI",
+        "artifact_sha256": "7d7fed7c764782e3cd9cdc9dc91250198285230ee3900e5ca9bdf9cf890f0e86",
+        "evidence_sha256": "526b1b1d7a2a4e0e605d4a77de2e526be054b941446bfc806306dbe63468d898",
+        "groups": {
+          "1": "5f1d4d69e2d44307b854fd9fdfeb20da4a8628c4816acf4db3e68b91b0a64b09",
+          "2": "3573b569c53fb3aac28ff3fbf21c0ae9c9efe4b7dd250f48b58ca72519d1f204",
+          "3": "f2c0a5ffa0735e8393a79c24d03e4184d5ec069afd4bc36d6aa8a3569a5a046d",
+          "4": "048295ddedd693c4f81af0fe4e3ea2c92e8f02dedbaeb4ffc8934a3363603112",
+          "5": "5fef2cd132fd435fa9f4fe15bc88c8a12da5d5f086d09cae77e755c10a5760de",
+          "6": "e50c3bc173c880e00648b0ded35f383d2accda1aee9eee735f3e62c3991661a5",
+          "7": "ac5cb9e2c3be9dddaca2de23be8e18d0b23789361d7ef2ea1db78be9d22288c1",
+          "8": "81e66f3e2e72587902b87c6bc560e312f630163e452c073e0bb9d0d4b2b29663",
+          "9": "b69ca094fe1cee24f200ad4c90b9c0019a78f3a26e4dae6a3c1e79393c2d95d6",
+          "10": "cd481289836234b1d542b56f1a86557656523575720b5d568ef7ca85de2ebcd7",
+          "11": "0397ac68d1da8fe8346f93b6d854ea0283b843f6fde9969ae159e8068cb16b5b",
+          "12": "0c24aab8c7c15230c4babce70429fd4251ef5523d7c0b04526d07eb49596dc62",
+          "13": "259417afd9229fbd7f98e6b2f3ed0f29dfaf99d9af376c2644de4272f133ae74"
+        }
+      },
+      {
+        "source": "916f6474916d1a9970fc1c88a9f2d69db5ea339b",
+        "run_id": "50023272062",
+        "partition": "YueJingUI-2",
+        "artifact_sha256": "fe011b34a90fc21d0d3a6b9ca0a3ed28c70d734a6e0dd51c29f04ed99ece9c8f",
+        "evidence_sha256": "b58b69dd65e66be79f1c972b2698b57297a91aa59181c0a71276b5fb9ec1daf9",
+        "groups": {
+          "1": "4ce2bdc744a8f9f53f706fca1baca1e527361fe2d41ca4a32a24ac4d4d01dbf2",
+          "2": "55e83157fb38d7f9d20f85264815aeb945b8b3da59a93592bf38d0919eb64abb",
+          "3": "774332945143baab74a91ecd0235972e1dc749dac63fb1e03064c99661a856e1",
+          "4": "c001e9263cf7deca44362a3e7bdfcc631c736bcfe56253c0e09975b098af2391",
+          "5": "7b2c0b1aadc0c378e5e56c953eec4a23d8bda4352606c487ae435ca5a101aeab",
+          "6": "245d15f03daab7ee9e2b04893d22afc4c79dbb43f80baa4f2dd8770c6b76b00f",
+          "7": "10d7f980438fcb9a30ed6e4c6e22d772e15f3b98e2349d9791770856ee6423c4",
+          "8": "e8a9df14b27f208c93f14bcef6503b86490f7800db492e0429f537dcefffac4e",
+          "9": "18dabd6a797ca65f50234ff18cb5d7c75c8e6d7e05e385edf7713662327726d5",
+          "10": "c71df033f8c50b8c67e159692eea33afd3a0589550b141c73bafa92fea534abd",
+          "11": "5db26c62ddb1f4d8e64debbf6d71d55933a029fd23471b35f109313959034e94",
+          "12": "ac7f3428863562faddbb188a00f498d6bc3e8132168272bb70c861fc616fef82",
+          "13": "84f395c9f87dea522f3a913212554e568abb9abf358b5e8bfee9aaf3d5d66d6a",
+          "14": "20cb405d376a5faa6b4e0f7fb82bdea8a7250d729f4e505fbf68666d36cfe0ea"
+        }
+      }
+    ],
     "jobs": {
       "ReaderDomain": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        12,
-        14,
-        15,
-        16,
-        17
+        1
       ],
       "YueJingUI": [
-        8,
-        9,
-        19,
-        22,
-        33,
-        35,
-        37,
-        40,
-        43,
-        44,
-        46,
-        47,
-        53
+        10,
+        20,
+        23,
+        30,
+        38,
+        42,
+        49
       ],
       "YueJingUI-2": [
-        13,
-        18,
-        25,
-        26,
-        27,
-        28,
-        29,
-        31,
-        32,
-        36,
-        41,
-        45,
-        50,
-        52
-      ],
-      "YueJingUI-3": [
-        10,
         11,
-        20,
         21,
-        23,
         24,
-        30,
         34,
-        38,
         39,
-        42,
         48,
-        49,
         51
       ]
     }
