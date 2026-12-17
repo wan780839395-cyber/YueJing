@@ -130,6 +130,23 @@
   "total_timeout_seconds": 3000,
   "swift_groups": [
     [
+      "ReaderDomainTests/StoryPresetDependencyTests.swift",
+      "ReaderDomainTests/StoryPresetDirectiveTests.swift",
+      "ReaderDomainTests/StoryPresetDisplayTests.swift",
+      "ReaderDomainTests/StoryPresetImportTests.swift",
+      "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "ReaderDomainTests/StoryPresetSwitchTests.swift",
+      "ReaderDomainTests/StoryPresetTemplateTests.swift",
+      "ReaderDomainTests/StoryQuickReplyGenerationTests.swift",
+      "ReaderDomainTests/StoryQuickReplySetTests.swift",
+      "ReaderDomainTests/StoryRegexSpeakerTests.swift",
+      "ReaderDomainTests/StoryWorldBookAccessTests.swift",
+      "ReaderDomainTests/StoryWorldBookExportTests.swift",
+      "ReaderDomainTests/StoryWorldBookOwnershipTests.swift",
+      "ReaderDomainTests/StoryWorldBookTimingTests.swift"
+    ],
+    [
       "ReaderDomainTests/StoryTimelineTests.swift"
     ],
     [
@@ -174,23 +191,6 @@
       "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
       "ReaderDomainTests/StoryAutomaticVariablesTests.swift",
       "ReaderDomainTests/StoryAutomaticPublicationTests.swift"
-    ],
-    [
-      "ReaderDomainTests/StoryPresetDependencyTests.swift",
-      "ReaderDomainTests/StoryPresetDirectiveTests.swift",
-      "ReaderDomainTests/StoryPresetDisplayTests.swift",
-      "ReaderDomainTests/StoryPresetImportTests.swift",
-      "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "ReaderDomainTests/StoryPresetSwitchTests.swift",
-      "ReaderDomainTests/StoryPresetTemplateTests.swift",
-      "ReaderDomainTests/StoryQuickReplyGenerationTests.swift",
-      "ReaderDomainTests/StoryQuickReplySetTests.swift",
-      "ReaderDomainTests/StoryRegexSpeakerTests.swift",
-      "ReaderDomainTests/StoryWorldBookAccessTests.swift",
-      "ReaderDomainTests/StoryWorldBookExportTests.swift",
-      "ReaderDomainTests/StoryWorldBookOwnershipTests.swift",
-      "ReaderDomainTests/StoryWorldBookTimingTests.swift"
     ],
     [
       "ReaderDomainTests/StoryBookConnectionTests.swift",
@@ -336,33 +336,23 @@
       "YueJingHostTests/EPUBFontLoadingHostTests.swift"
     ]
   ],
-  "expanded_sha256": "293a8230b928a95d276ea46c8223d09f71ddafed9f6ccdfb22a6a821ee057897",
+  "expanded_sha256": "bb99a16408d42f17d88403b7a601f2444394e2c2c11609aa51ac8df666b2fbf1",
   "schedule": {
-    "history": [
-      {
-        "source": "e9be4f54db8f51db1d00c8d34b1a77975d2df856",
-        "run_id": "49977855543",
-        "partition": "ReaderDomain",
-        "artifact_sha256": "fc2ee7923a927125bb5dd0b0c5fc399a9daa06e7ce97f8eec862ccad8a61881a",
-        "evidence_sha256": "a218bc29cedbdc5acecec49f788493e4fc41181fe41467a773848a12dfb10e93",
-        "groups": {
-          "2": "ac0045fd55283489ea7c8fa35bdf32ad44fc63006abb9524b788f5bdc4f86a6a",
-          "3": "483e0058ff16aab305dc149e2917c4f360bd58eb9c874918ab4a7deb3d36c4fd",
-          "4": "f53977391aba887c8485b32cc03744dd8ff5e53d1b9828a9cde20774f65e815c",
-          "5": "eebae7342b0333f9de927b257fb00d687974740d492ec1a3fd8b125906508e99",
-          "6": "c2f232d5295525714eb90e4428e0bc9bdafacc6235167a64fc8aaafaa888d7b5",
-          "7": "23a8a91e5cfa277ca651f35597efb991b816ed6e5b575ee9cde072f1480f4d23",
-          "8": "5e65d7517a23ace78daeca2adf100ef02f702af785bd9bcb44a71f461e1ac444",
-          "9": "d02dc3254d31651e75c380d566e54cbf9b623d5b839c78c26784f0a9c8f7e0f5",
-          "10": "41a98341bc2d75223e0eb8df65194c1a1deb954e92d580b59ce42a2bd560d7a2",
-          "11": "a9abf451f4d2a5f4f1ab4baf93a36df362a70648fb43346f6b38448f65e978d3",
-          "12": "be9b397e8546e5d0ee300b45119fc5f6317348f7411387f68492ec013d4d70b7"
-        }
-      }
-    ],
+    "history": [],
     "jobs": {
       "ReaderDomain": [
-        1
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        12,
+        14,
+        15,
+        16,
+        17
       ],
       "YueJingUI": [
         8,

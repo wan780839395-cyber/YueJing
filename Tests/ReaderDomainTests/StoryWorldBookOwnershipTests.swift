@@ -390,4 +390,41 @@ struct StoryWorldBookOwnershipTests {
         let forFirst = try await f.service.applicableStoryWorldBookEntries(sessionID: child.id)
         #expect(forFirst.isEmpty)
     }
+
+    @Test func batchWorldBookToggleAndDeletionStayScopedAndPreserveMetadata() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let branchA = try await f.service.startStory(book: nil, roleKind: .original, roleName: "甲", premise: "")
+        let branchB = try await f.service.startStory(book: nil, roleKind: .original, roleName: "乙", premise: "")
+        var batchIDs: [String] = []
+        for idx in 0..<405 {
+            var entry = StoryWorldBookRecord(sessionID: branchA.id, keywords: ["k\(idx)"], content: "条目\(idx)",
+                                             enabled: true, groupName: "大书")
+            var triggers = StoryWorldBook.Triggers()
+            triggers.label = "标签\(idx)"
+            triggers.sourceBook = "大书"
+            entry.triggers = triggers
+            try await f.service.saveStoryWorldBookEntry(entry)
+            batchIDs.append(entry.id)
+        }
+        let survivorA = StoryWorldBookRecord(sessionID: branchA.id, keywords: ["keepA"], content: "保留甲", enabled: true, groupName: "另册")
+        let survivorB = StoryWorldBookRecord(sessionID: branchB.id, keywords: ["keepB"], content: "保留乙", enabled: true, groupName: "大书")
+        try await f.service.saveStoryWorldBookEntry(survivorA)
+        try await f.service.saveStoryWorldBookEntry(survivorB)
+
+        #expect(try await f.service.setStoryWorldBookEntriesEnabled(ids: [], enabled: false) == 0)
+        let disabled = try await f.service.setStoryWorldBookEntriesEnabled(ids: batchIDs + [batchIDs[0], ""], enabled: false)
+        #expect(disabled == 405)
+        let afterToggle = try await f.service.storyWorldBookEntries(sessionID: branchA.id)
+        #expect(afterToggle.filter { batchIDs.contains($0.id) }.allSatisfy { !$0.enabled && $0.groupName == "大书" && $0.triggers?.sourceBook == "大书" })
+        #expect(afterToggle.first { $0.id == survivorA.id }?.enabled == true)
+
+        #expect(try await f.service.deleteStoryWorldBookEntries(ids: []) == 0)
+        let deleted = try await f.service.deleteStoryWorldBookEntries(ids: batchIDs + [batchIDs[0], "missing"])
+        #expect(deleted == 405)
+        let remainingA = try await f.service.storyWorldBookEntries(sessionID: branchA.id)
+        let remainingB = try await f.service.storyWorldBookEntries(sessionID: branchB.id)
+        #expect(remainingA.map(\.id) == [survivorA.id])
+        #expect(remainingB.map(\.id) == [survivorB.id])
+    }
 }

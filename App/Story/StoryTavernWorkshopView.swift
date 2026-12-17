@@ -327,6 +327,16 @@ enum StoryWorldBookGroupSettings {
         }
         return trimmed
     }
+
+    static func removeEntries(ids: [String], defaults: UserDefaults = .standard) {
+        guard !ids.isEmpty else { return }
+        var map = loadMap(defaults: defaults)
+        var changed = false
+        for id in ids where map.removeValue(forKey: id) != nil {
+            changed = true
+        }
+        if changed { saveMap(map, defaults: defaults) }
+    }
 }
 
 /// Native iOS 16.6 SwiftUI workshop for managing built-in Tavern WorldBook entries
@@ -371,8 +381,28 @@ struct StoryTavernWorkshopView: View {
     @State private var isLoading = false
     @State private var isImportingWorldBook = false
     @State private var togglingWorldBookGroup: String?
+    @State private var isBatchMutatingWorldBook = false
+    @State private var isSelectingWorldBooks = false
+    @State private var selectedWorldBookIDs: Set<String> = []
+    @State private var pendingWorldBookDeletion: PendingWorldBookDeletion?
     @State private var errorMessage: String?
     @State private var feedbackMessage: String?
+
+    private struct PendingWorldBookDeletion {
+        let title: String
+        let buttonTitle: String
+        let entries: [StoryWorldBookRecord]
+
+        var message: String {
+            let globalCount = entries.filter { $0.sessionID == nil }.count
+            let sessionCount = entries.count - globalCount
+            var parts: [String] = []
+            if globalCount > 0 { parts.append("全局 \(globalCount) 条") }
+            if sessionCount > 0 { parts.append("本局 \(sessionCount) 条") }
+            let scope = parts.isEmpty ? "共 \(entries.count) 条" : parts.joined(separator: "、")
+            return "将永久删除 \(scope)，删除后不再参与后续回合触发。原始角色卡文件与其他分支不受影响。"
+        }
+    }
 
     @State private var isPresentingWorldBookEditor = false
     @State private var editingWorldBook: StoryWorldBookRecord?
@@ -539,6 +569,26 @@ struct StoryTavernWorkshopView: View {
                 coordinator: pickerHandoff.coordinator(for: attempt)
             )
         }
+        .confirmationDialog(
+            pendingWorldBookDeletion?.title ?? "确认删除世界书条目？",
+            isPresented: Binding(
+                get: { pendingWorldBookDeletion != nil },
+                set: { if !$0 { pendingWorldBookDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingWorldBookDeletion {
+                Button(pending.buttonTitle, role: .destructive) {
+                    pendingWorldBookDeletion = nil
+                    Task { await deleteWorldBookEntries(pending.entries, description: pending.title) }
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingWorldBookDeletion = nil
+            }
+        } message: {
+            Text(pendingWorldBookDeletion?.message ?? "删除后无法撤销。")
+        }
         .onAppear {
             localDefaultsTask?.cancel()
             localDefaultsTask = Task {
@@ -604,6 +654,10 @@ struct StoryTavernWorkshopView: View {
         let isSelected = activeTab == tab
         let count = tabCount(tab)
         return Button {
+            if tab != .worldBook {
+                isSelectingWorldBooks = false
+                selectedWorldBookIDs.removeAll()
+            }
             if reduceMotion {
                 activeTab = tab
             } else {
@@ -749,10 +803,13 @@ struct StoryTavernWorkshopView: View {
 
             if let service = model.service, !worldBookEntries.isEmpty {
                 StoryWorldBookExportButton(store: service.store, sessionID: sessionID)
-                    .disabled(isImportingWorldBook || togglingWorldBookGroup != nil)
+                    .disabled(isImportingWorldBook || togglingWorldBookGroup != nil || isBatchMutatingWorldBook)
             }
             if !worldBookGroups.isEmpty {
                 worldBookGroupBar
+            }
+            if !worldBookEntries.isEmpty {
+                worldBookBatchBar
             }
 
             if worldBookEntries.isEmpty {
@@ -770,22 +827,160 @@ struct StoryTavernWorkshopView: View {
         }
     }
 
+    private var worldBookBatchBar: some View {
+        let validIDs = Set(worldBookEntries.map(\.id))
+        let selected = worldBookEntries.filter { selectedWorldBookIDs.contains($0.id) }
+        let allSelected = !validIDs.isEmpty && selected.count == validIDs.count
+        let busy = isImportingWorldBook || togglingWorldBookGroup != nil || isBatchMutatingWorldBook || model.service == nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    isSelectingWorldBooks.toggle()
+                    if !isSelectingWorldBooks { selectedWorldBookIDs.removeAll() }
+                } label: {
+                    Label(isSelectingWorldBooks ? "完成多选" : "批量管理", systemImage: isSelectingWorldBooks ? "checkmark.circle" : "checklist")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelectingWorldBooks ? primaryButtonForeground : appearance.accent)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 34)
+                        .background(
+                            isSelectingWorldBooks ? appearance.accent : appearance.accentSoft,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityIdentifier("story.tavern.worldbook.batchToggle")
+
+                if isSelectingWorldBooks {
+                    Button {
+                        if allSelected {
+                            selectedWorldBookIDs.removeAll()
+                        } else {
+                            selectedWorldBookIDs = validIDs
+                        }
+                    } label: {
+                        Text(allSelected ? "取消全选" : "全选 (\(worldBookEntries.count))")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.foreground)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(appearance.subtleSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                    .accessibilityIdentifier("story.tavern.worldbook.selectAll")
+
+                    Spacer(minLength: 4)
+
+                    Text("已选 \(selected.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(appearance.secondary)
+                } else {
+                    Spacer(minLength: 4)
+                    Text("共 \(worldBookEntries.count) 条 · 支持多选或整本删除")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if isSelectingWorldBooks {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await setSelectedWorldBooksEnabled(selected, enabled: true) }
+                    } label: {
+                        Label("批量启用", systemImage: "checkmark.circle")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.accent,
+                        surface: appearance.accentSoft,
+                        cornerRadius: 10
+                    ))
+                    .disabled(busy || selected.isEmpty)
+
+                    Button {
+                        Task { await setSelectedWorldBooksEnabled(selected, enabled: false) }
+                    } label: {
+                        Label("批量停用", systemImage: "pause.circle")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.foreground,
+                        surface: appearance.subtleSurface,
+                        cornerRadius: 10
+                    ))
+                    .disabled(busy || selected.isEmpty)
+
+                    Button(role: .destructive) {
+                        pendingWorldBookDeletion = PendingWorldBookDeletion(
+                            title: "确认删除已选的 \(selected.count) 条世界书？",
+                            buttonTitle: "删除这 \(selected.count) 条",
+                            entries: selected
+                        )
+                    } label: {
+                        Label("删除 (\(selected.count))", systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(AppControlButtonStyle(
+                        foreground: appearance.sealAccent,
+                        surface: appearance.sealSoft,
+                        cornerRadius: 10
+                    ))
+                    .disabled(busy || selected.isEmpty)
+                    .accessibilityIdentifier("story.tavern.worldbook.batchDelete")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .overlay { cardBorder(appearance.edge.opacity(0.55)) }
+    }
+
     private var worldBookGroupBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isBusy = togglingWorldBookGroup != nil || isImportingWorldBook || isBatchMutatingWorldBook || model.service == nil
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
                 Text("世界书分组")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(appearance.secondary)
 
-                Text("点击一键启停")
+                Text("轻点启停 · 长按或右侧删整本")
                     .font(.caption2)
                     .foregroundStyle(appearance.secondary.opacity(0.75))
+                    .lineLimit(1)
 
                 Spacer(minLength: 8)
 
-                Text("\(worldBookGroups.count) 组")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(appearance.secondary)
+                Menu {
+                    ForEach(worldBookGroups) { group in
+                        Button(role: .destructive) {
+                            pendingWorldBookDeletion = PendingWorldBookDeletion(
+                                title: "删除整本世界书「\(group.name)」？",
+                                buttonTitle: "删除全部 \(group.totalCount) 条",
+                                entries: group.entries
+                            )
+                        } label: {
+                            Label("删除「\(group.name)」（\(group.totalCount) 条）", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    Label("删除整本", systemImage: "trash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(appearance.sealSoft, in: Capsule())
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("story.tavern.worldbook.deleteGroupMenu")
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -874,6 +1069,29 @@ struct StoryTavernWorkshopView: View {
         .disabled(isDisabled)
         .opacity(isDisabled && !isBusy ? 0.55 : 1.0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: group.enabledCount)
+        .contextMenu {
+            Button {
+                if !group.isAllEnabled { toggleWorldBookGroup(group) }
+            } label: {
+                Label("开启整本（\(group.totalCount) 条）", systemImage: "checkmark.circle")
+            }
+            .disabled(group.isAllEnabled)
+            Button {
+                if group.hasAnyEnabled { toggleWorldBookGroup(group) }
+            } label: {
+                Label("停用整本（\(group.totalCount) 条）", systemImage: "pause.circle")
+            }
+            .disabled(!group.hasAnyEnabled)
+            Button(role: .destructive) {
+                pendingWorldBookDeletion = PendingWorldBookDeletion(
+                    title: "删除整本世界书「\(group.name)」？",
+                    buttonTitle: "删除全部 \(group.totalCount) 条",
+                    entries: group.entries
+                )
+            } label: {
+                Label("删除整本世界书（\(group.totalCount) 条）", systemImage: "trash")
+            }
+        }
         .accessibilityIdentifier("story.tavern.worldbook.group.\(group.name)")
         .accessibilityLabel("世界书分组 \(group.name)，已启用 \(group.enabledCount) 共 \(group.totalCount) 条")
         .accessibilityHint(group.isAllEnabled ? "轻点停用该组全部条目" : "轻点开启该组全部条目")
@@ -939,8 +1157,15 @@ struct StoryTavernWorkshopView: View {
     }
 
     private func worldBookRow(_ entry: StoryWorldBookRecord) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isSelected = selectedWorldBookIDs.contains(entry.id)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 6) {
+                if isSelectingWorldBooks {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isSelected ? appearance.accent : appearance.secondary)
+                        .accessibilityHidden(true)
+                }
                 if entry.constant {
                     badge("常驻", foreground: appearance.accent, background: appearance.accentSoft)
                         .fixedSize()
@@ -1024,8 +1249,24 @@ struct StoryTavernWorkshopView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(appearance.surface, in: RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
-        .overlay { cardBorder(appearance.edge.opacity(entry.enabled ? 0.55 : 0.3)) }
-        .opacity(entry.enabled ? 1.0 : 0.68)
+        .overlay {
+            cardBorder(
+                isSelectingWorldBooks && isSelected
+                    ? appearance.accent.opacity(0.85)
+                    : appearance.edge.opacity(entry.enabled ? 0.55 : 0.3)
+            )
+        }
+        .opacity(entry.enabled || isSelectingWorldBooks ? 1.0 : 0.68)
+        .contentShape(RoundedRectangle(cornerRadius: LibraryAppearance.cardCornerRadius, style: .continuous))
+        .onTapGesture {
+            guard isSelectingWorldBooks else { return }
+            if isSelected {
+                selectedWorldBookIDs.remove(entry.id)
+            } else {
+                selectedWorldBookIDs.insert(entry.id)
+            }
+            StoryHaptics.selection()
+        }
     }
 
     // MARK: - Regex Tab
@@ -1510,14 +1751,10 @@ struct StoryTavernWorkshopView: View {
                 togglingWorldBookGroup = nil
                 groupToggleTask = nil
             }
-            var updatedCount = 0
             do {
-                for entry in targetEntries where entry.enabled != targetEnabled {
-                    try Task.checkCancellation()
-                    var updated = entry
-                    updated.enabled = targetEnabled
-                    try await service.saveStoryWorldBookEntry(updated)
-                    updatedCount += 1
+                let ids = targetEntries.filter { $0.enabled != targetEnabled }.map(\.id)
+                if !ids.isEmpty {
+                    _ = try await service.setStoryWorldBookEntriesEnabled(ids: ids, enabled: targetEnabled)
                 }
                 let refreshed = try await service.storyWorldBookEntries(sessionID: targetSessionID)
                 guard !Task.isCancelled else { return }
@@ -1530,13 +1767,50 @@ struct StoryTavernWorkshopView: View {
             } catch is CancellationError {
                 return
             } catch {
-                if updatedCount > 0,
-                   let refreshed = try? await service.storyWorldBookEntries(sessionID: targetSessionID) {
+                if let refreshed = try? await service.storyWorldBookEntries(sessionID: targetSessionID) {
                     worldBookEntries = refreshed
                 }
                 feedbackMessage = nil
                 errorMessage = "更新分组「\(targetGroupName)」状态失败：\(error.localizedDescription)"
             }
+        }
+    }
+
+    private func setSelectedWorldBooksEnabled(_ targets: [StoryWorldBookRecord], enabled: Bool) async {
+        guard let service = model.service, !targets.isEmpty, !isBatchMutatingWorldBook else { return }
+        isBatchMutatingWorldBook = true
+        defer { isBatchMutatingWorldBook = false }
+        do {
+            let ids = targets.map(\.id)
+            _ = try await service.setStoryWorldBookEntriesEnabled(ids: ids, enabled: enabled)
+            worldBookEntries = try await service.storyWorldBookEntries(sessionID: sessionID)
+            feedbackMessage = enabled ? "已批量启用 \(ids.count) 条世界书条目。" : "已批量停用 \(ids.count) 条世界书条目。"
+            errorMessage = nil
+            StoryHaptics.selection()
+        } catch {
+            errorMessage = "批量更新世界书失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func deleteWorldBookEntries(_ targets: [StoryWorldBookRecord], description: String) async {
+        guard let service = model.service, !targets.isEmpty, !isBatchMutatingWorldBook else { return }
+        isBatchMutatingWorldBook = true
+        defer { isBatchMutatingWorldBook = false }
+        let ids = targets.map(\.id)
+        do {
+            let removed = try await service.deleteStoryWorldBookEntries(ids: ids)
+            StoryWorldBookGroupSettings.removeEntries(ids: ids)
+            for id in ids {
+                worldBookGroupMap.removeValue(forKey: id)
+                selectedWorldBookIDs.remove(id)
+            }
+            worldBookEntries = try await service.storyWorldBookEntries(sessionID: sessionID)
+            if worldBookEntries.isEmpty { isSelectingWorldBooks = false }
+            feedbackMessage = "已删除 \(removed) 条世界书条目。"
+            errorMessage = nil
+            StoryHaptics.selection()
+        } catch {
+            errorMessage = "批量删除失败：\(error.localizedDescription)"
         }
     }
 
@@ -1547,6 +1821,7 @@ struct StoryTavernWorkshopView: View {
             if worldBookGroupMap.removeValue(forKey: id) != nil {
                 StoryWorldBookGroupSettings.saveMap(worldBookGroupMap)
             }
+            selectedWorldBookIDs.remove(id)
             worldBookEntries = try await service.storyWorldBookEntries(sessionID: sessionID)
             feedbackMessage = "已删除世界书条目。"
             errorMessage = nil

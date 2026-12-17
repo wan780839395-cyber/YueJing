@@ -3960,4 +3960,44 @@ if(typeof vm.SourceTextModule==='function') {
   await assert.rejects(run('Name',{target:'cancelled'},{abortController:controller}));
   verify(!calls.includes('cancelled') && !host.__yjPluginCommands().some(c=>c.name==='qr'),'a cancelled script cannot invoke the registered callback');
 }
+{
+  const host={SillyTavern:{getContext:()=>({...ctx,chat:[{is_user:false,is_system:false,mes:'<game>序幕</game>'},{is_user:true,is_system:false,mes:'行动'}],extensionSettings:{}})},
+    TavernHelper:{},__stScriptModule:{},__stEventSource:events,URL,Event,document:{getElementById:()=>({value:'',dispatchEvent(){}})}};
+  host.window=host;
+  vm.createContext(host);
+  install.runInContext(host);
+  const receipts=[];
+  const seen=[];
+  const runtime=host.__yjInstall({
+    session:'ext-overlay',automatic:false,
+    processors:{FinalRequestProcessing:{enabled:true,script:`
+      const keys = Object.keys(context.extensionPrompts || {}).sort();
+      const kept = context.extensionPrompts?.yuejing_story_context_0?.value || '';
+      const existing = context.extensionPrompts?.plugin_owned?.value || '';
+      request._seen = { keys, kept, existing, moduleHas: Boolean(window.__stScriptModule?.extension_prompts?.yuejing_story_context_0) };
+      if (request._fail) throw new Error('boom');
+      return request;
+    `}}
+  },[],[],row=>receipts.push(row),()=>assert.fail('No native calls expected'));
+  await runtime.boot();
+  host.setExtensionPrompt('plugin_owned','keep-mine',1,2,false,0);
+  const beforeEdits=receipts.filter(r=>r.type==='extensionPromptEdit').length;
+  const extra=[
+    {id:'yuejing_story_context_0',value:'原著依据：洛京演武场。',position:1,depth:4,role:0},
+    {id:'plugin_owned',value:'must-not-override',position:1,depth:4,role:0}
+  ];
+  const ok=await runtime.prepareRequest({messages:[{role:'user',content:'行动'}]},runtime.newReply(),[],null,extra);
+  verify(ok._seen.kept==='原著依据：洛京演武场。' && ok._seen.existing==='keep-mine' && ok._seen.moduleHas,
+    'request-scoped extension prompts reach FinalRequestProcessing without overriding plugin-owned keys');
+  verify(!('yuejing_story_context_0' in host.SillyTavern.getContext().extensionPrompts) &&
+    host.SillyTavern.getContext().extensionPrompts.plugin_owned?.value==='keep-mine',
+    'temporary request extension prompts are removed immediately after prepareRequest');
+  verify(receipts.filter(r=>r.type==='extensionPromptEdit').length===beforeEdits,
+    'temporary request extension prompts never emit persisted extensionPromptEdit receipts');
+  await assert.rejects(runtime.prepareRequest({messages:[{role:'user',content:'行动'}],_fail:true},runtime.newReply(),[],null,extra));
+  verify(!('yuejing_story_context_0' in host.SillyTavern.getContext().extensionPrompts) &&
+    receipts.filter(r=>r.type==='extensionPromptEdit').length===beforeEdits,
+    'temporary request extension prompts also clean up cleanly when FinalRequestProcessing throws');
+  seen.push(ok._seen);
+}
 console.log('OFFLINE_PRODUCTION_JS_ONLY synthetic checks='+count+' vm_modules='+Number(typeof vm.SourceTextModule==='function')+' native=0 network=0');

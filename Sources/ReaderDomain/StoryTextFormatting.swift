@@ -41,11 +41,11 @@ public enum StoryThinkingExtractor: Sendable {
         + StoryFrontendBlockParser.attributes + #".*?</\2\s*>|"# + StoryFrontendBlockParser.attributedTag + ")")
     private static let openings = ["<thinking>", "<think>", "<thought_process>", "<think_nya>", "<think_nya~>", "<report_nya>", "<report_nya~>"]
 
-    public static func extract(from raw: String, allowUnclosed: Bool = false) -> StoryThinkingSplit {
-        extract(from: raw, allowUnclosed: allowUnclosed, onProse: { _ in })
+    public static func extract(from raw: String, allowUnclosed: Bool = false, stripGameTags: Bool = true) -> StoryThinkingSplit {
+        extract(from: raw, allowUnclosed: allowUnclosed, stripGameTags: stripGameTags, onProse: { _ in })
     }
 
-    static func extract(from raw: String, allowUnclosed: Bool, onProse: (Range<String.Index>) -> Void) -> StoryThinkingSplit {
+    static func extract(from raw: String, allowUnclosed: Bool, stripGameTags: Bool = true, onProse: (Range<String.Index>) -> Void) -> StoryThinkingSplit {
         var cursor = raw.startIndex
         var prose = "", parts: [String] = []
         var opening: (name: String, range: Range<String.Index>)?
@@ -75,7 +75,7 @@ public enum StoryThinkingExtractor: Sendable {
                     appendThought(raw[active.range.upperBound..<range.lowerBound])
                     opening = nil
                     cursor = range.upperBound
-                } else if opening == nil {
+                } else if opening == nil, (stripGameTags || normalized.hasPrefix("<!--")) {
                     appendProse(cursor..<range.lowerBound)
                     cursor = range.upperBound
                 }

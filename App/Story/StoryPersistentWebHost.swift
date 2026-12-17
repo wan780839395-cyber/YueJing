@@ -2639,12 +2639,18 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 }
                 let reqLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(turnReqID)
                 let bodyLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(bodyString)
+                let extraPromptsJSON: String = {
+                    let prompts = bound?.workspace.requestExtensionPrompts ?? []
+                    guard !prompts.isEmpty, let data = try? JSONEncoder().encode(prompts) else { return "[]" }
+                    return String(decoding: data, as: UTF8.self)
+                }()
+                let extraPromptsLiteral = StoryTaskJSWebViewRepresentable.Coordinator.jsonLiteral(extraPromptsJSON)
                 // WebKit must receive a primitive, not the async function's Promise.
                 let js = """
                 (() => {
                   if (typeof window.__stExecuteTurnFetch !== 'function') return false;
                   \(refresh)
-                  void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral), \(StoryTavernBrowserRuntime.payload(Array(nativeToolNames))));
+                  void window.__stExecuteTurnFetch(\(reqLiteral), \(bodyLiteral), \(StoryTavernBrowserRuntime.payload(Array(nativeToolNames))), \(extraPromptsLiteral));
                   return true;
                 })()
                 """
@@ -6136,7 +6142,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             };
             window.__yjProcessPartial=args=>enqueueOutput(args,false);
             window.__yjProcessReply=args=>enqueueOutput(args,true);
-            window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON, boundNativeNames) {
+            window.__stExecuteTurnFetch = async function(turnReqId, pluginBodyJSON, boundNativeNames, extraPromptsJSON) {
               let turn;
               try {
                 if (typeof window.fetch !== 'function' || (window.fetch === window.__stOrigFetch && !runtime.hasRequestWork())) {
@@ -6150,8 +6156,15 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
                 agentAbortController?.abort();
                 abortControllersByTurn[turnReqId] = ac;
                 turnBySignal.set(ac.signal, turnReqId);
+                let extraPrompts=[];
+                if (typeof extraPromptsJSON === 'string' && extraPromptsJSON.trim()) {
+                  try {
+                    const parsedExtra = JSON.parse(extraPromptsJSON);
+                    if (Array.isArray(parsedExtra)) extraPrompts = parsedExtra;
+                  } catch (_) {}
+                }
                 const prepared = await runtime.prepareRequest(JSON.parse(pluginBodyJSON),turn.reply,boundNativeNames,
-                                                              projecting ? turnReqId : null);
+                                                              projecting ? turnReqId : null, extraPrompts);
                 if(!ac.signal.aborted && outputTurn===turn) {
                   runtime.beginHostTransfer(turnReqId,ac,prepared.stream===true);
                   // A cancellation may land after fetch resolved, while output

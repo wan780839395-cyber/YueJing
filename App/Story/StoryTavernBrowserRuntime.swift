@@ -10024,7 +10024,24 @@ enum StoryTavernBrowserRuntime {
         return typeof result==='string'?result:typeof result?.output==='string'?result.output:
           typeof result?.content==='string'?result.content:fallback;
       }
-      async function prepareRequest(request,reply=standalone=newReply(),boundNativeNames,turnID) {
+      async function prepareRequest(request,reply=standalone=newReply(),boundNativeNames,turnID,extraPrompts) {
+        const temporaryPromptKeys=[];
+        if (Array.isArray(extraPrompts)) {
+          for (const item of extraPrompts) {
+            const key=String(item?.id ?? '').trim();
+            const value=String(item?.value ?? '');
+            if (!key || !value.trim() || own(localPrompts,key)) continue;
+            localPrompts[key]={
+              value,
+              position:Number.isFinite(Number(item.position))?Number(item.position):1,
+              depth:Number.isFinite(Number(item.depth))?Number(item.depth):4,
+              scan:false,
+              role:Number.isFinite(Number(item.role))?Number(item.role):0
+            };
+            temporaryPromptKeys.push(key);
+          }
+        }
+        try {
         let req=copy(request);
         applyPluginMacros(req.messages);
         const context=baseContext(), nominal=Number(context.maxContext ?? context.chatCompletionSettings?.openai_max_context);
@@ -10159,6 +10176,11 @@ enum StoryTavernBrowserRuntime {
         }
         reply.request=req;
         return req;
+        } finally {
+          for (const key of temporaryPromptKeys) {
+            if (!trackedPrompts.has(key)) delete localPrompts[key];
+          }
+        }
       }
       const hasOutputProcessor=()=>!!(processors.OutputPreprocessing?.enabled &&
         processors.OutputPreprocessing.script?.trim());

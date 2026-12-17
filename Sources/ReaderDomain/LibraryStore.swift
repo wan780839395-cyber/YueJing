@@ -2269,6 +2269,50 @@ extension LibraryStore {
         try queue.write { _ = try StoryWorldBookRecord.deleteOne($0, key: id) }
     }
 
+    @discardableResult
+    public func deleteStoryWorldBookEntries(ids: [String]) throws -> Int {
+        var seen = Set<String>()
+        let unique = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !unique.isEmpty else { return 0 }
+        return try queue.write { db in
+            var deleted = 0
+            let chunkSize = 400
+            var offset = 0
+            while offset < unique.count {
+                let slice = Array(unique[offset..<min(offset + chunkSize, unique.count)])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                try db.execute(sql: "DELETE FROM storyWorldBookEntries WHERE id IN (\(placeholders))",
+                               arguments: StatementArguments(slice))
+                deleted += db.changesCount
+                offset += chunkSize
+            }
+            return deleted
+        }
+    }
+
+    @discardableResult
+    public func setStoryWorldBookEntriesEnabled(ids: [String], enabled: Bool) throws -> Int {
+        var seen = Set<String>()
+        let unique = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !unique.isEmpty else { return 0 }
+        return try queue.write { db in
+            var updated = 0
+            let chunkSize = 400
+            var offset = 0
+            while offset < unique.count {
+                let slice = Array(unique[offset..<min(offset + chunkSize, unique.count)])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                var arguments: [DatabaseValueConvertible] = [enabled ? 1 : 0]
+                arguments.append(contentsOf: slice)
+                try db.execute(sql: "UPDATE storyWorldBookEntries SET enabled=? WHERE id IN (\(placeholders))",
+                               arguments: StatementArguments(arguments))
+                updated += db.changesCount
+                offset += chunkSize
+            }
+            return updated
+        }
+    }
+
     public func storyRegexRules(sessionID: UUID? = nil) throws -> [StoryRegexRecord] {
         try queue.read { try Self.applicable(StoryRegexRecord.self, to: sessionID, in: $0) }
     }

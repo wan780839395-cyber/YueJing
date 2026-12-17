@@ -381,4 +381,96 @@ struct StoryPresetDirectiveTests {
         #expect(pipeline.displayText("word", depth: 0, visibleMessageDepth: 2) == "Xword")
         #expect(StoryRegexPipeline().addingPresetRules([legacy]).displayText("word") == "word")
     }
+
+    @Test func enhancedPresetKeepsAssistantPrologueGameTagsAndSystemContextBlocksAligned() throws {
+        let source = #"""
+        {"squash_system_messages":true,"prompts":[
+          {"identifier":"personaDescription","marker":true,"role":"system"},
+          {"identifier":"pre","role":"system","content":"<<<|catgodml|historyStart>>>"},
+          {"identifier":"chatHistory","marker":true},
+          {"identifier":"post","role":"system","content":"<<<|catgodml|historyEnd>>>"}],
+         "prompt_order":[{"character_id":100001,"order":[
+          {"identifier":"personaDescription","enabled":true},
+          {"identifier":"pre","enabled":true},
+          {"identifier":"chatHistory","enabled":true},
+          {"identifier":"post","enabled":true}]}],
+         "extensions":{"SPreset":{"FinalRequestProcessing":{"enabled":true,"script":"return request;"}}}}
+        """#
+        let version = try StoryPresetParser.parse(Data(source.utf8), fallbackName: "Chronicle")
+        let opening = """
+        <think_nya>隐藏构思</think_nya>
+        <game>演武场青石铺地，红衣师姐在台上点名邀战。</game>
+        <summary>演武场初遇。</summary>
+        """
+        let session = StorySession(
+            id: UUID(), bookID: "novel-1", versionID: "v1", bookTitle: "问道录",
+            roleKind: .original, roleName: "林月", premise: "东洲剑修", opening: "光华七四年，洛京演武场。",
+            presetID: version.summary.id, createdAt: Date(), profile: nil, customOpening: opening
+        )
+        let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid/v1")), model: "test")
+        var tavern = StoryTavernConfiguration()
+        tavern.illustrationMode = .off
+        tavern.webHookRequestID = UUID()
+        tavern.requiresBrowserProcessing = true
+        let memory = StorySceneMemory(entries: [.init(.branchState, "第1幕 · 持有青铜令牌", "测试")], revision: 1)
+        let dice = StoryFateDiceRollResult(roll: 42, modifier: 0, attribute: "心智", outcome: "成功", ruling: "【单次内联战局裁决】保持自然节奏。")
+        let draft = try StoryGenerationBuilder.prepare(
+            session: session, turns: [], preset: version, action: "上前应战",
+            configuration: config, memory: memory, tavern: tavern,
+            vectorReferences: ["第0幕：演武场偶遇"], tavernSummary: "主角初至洛京。",
+            bookSnippets: [.init(text: "原著补段：东洲剑修重算学。", spoilerGuard: false)],
+            diceRuling: dice
+        )
+
+        // Chat history inside the preset must contain only real dialogue roles: assistant opening + user action.
+        let nonSystem = draft.messages.filter { $0.role != "system" }
+        #expect(nonSystem.map(\.role) == ["assistant", "user"])
+        let openingMsg = try #require(nonSystem.first)
+        #expect(openingMsg.content.contains("<game>演武场青石铺地"))
+        #expect(openingMsg.content.contains("<summary>演武场初遇。</summary>"))
+        #expect(!openingMsg.content.contains("隐藏构思"))
+        #expect(!openingMsg.content.contains("非原著引文"))
+        #expect(nonSystem.last?.content == "上前应战")
+
+        // Default thinking extractor still strips <game>, while stripGameTags:false keeps it.
+        #expect(!StoryThinkingExtractor.extract(from: opening).prose.contains("<game>"))
+        #expect(StoryThinkingExtractor.extract(from: opening, stripGameTags: false).prose.contains("<game>"))
+
+        // Non-chat enhancement blocks stay system-role and are mirrored verbatim to browserExtensionPrompts.
+        let extValues = draft.browserExtensionPrompts.map(\.value)
+        #expect(extValues.contains { $0.contains("光华七四年，洛京演武场。") })
+        #expect(extValues.contains { $0.contains("原著补段：东洲剑修重算学。") })
+        #expect(extValues.contains { $0.contains("本分支历史幕次摘要") })
+        #expect(extValues.contains { $0.contains("本分支阶段剧情摘要") })
+        #expect(extValues.contains { $0.contains("本局已整理的现状") })
+        #expect(extValues.contains { $0.contains("单次内联战局裁决") })
+        for ext in draft.browserExtensionPrompts {
+            #expect(draft.messages.contains { $0.role == "system" && $0.content == ext.value })
+        }
+
+        // Empty novel opening with personaDescription in enhanced mode must not drop persona or leave an empty user row.
+        var cardOnly = session
+        let emptyOpeningSession = StorySession(
+            id: UUID(), bookID: "novel-2", versionID: "v1", bookTitle: "空白卷",
+            roleKind: .original, roleName: "林月", premise: "东洲剑修", opening: "",
+            presetID: version.summary.id, createdAt: Date(), profile: nil, customOpening: opening
+        )
+        let cardOnlyDraft = try StoryGenerationBuilder.prepare(
+            session: emptyOpeningSession, turns: [], preset: version, action: "上前应战",
+            configuration: config, tavern: tavern
+        )
+        #expect(cardOnlyDraft.messages.contains { $0.content.contains("东洲剑修") })
+        #expect(!cardOnlyDraft.messages.contains { $0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        #expect(cardOnlyDraft.messages.filter { $0.role != "system" }.map(\.role) == ["assistant", "user"])
+
+        // Pure tavern mode never emits YueJing browserExtensionPrompts.
+        var pureCast = StoryCast(playerName: "林月", characterName: "师姐")
+        pureCast.isPureTavern = true
+        cardOnly.profile = pureCast.applying(to: .init())
+        let pureDraft = try StoryGenerationBuilder.prepare(
+            session: cardOnly, turns: [], preset: version, action: "上前应战",
+            configuration: config, tavern: tavern
+        )
+        #expect(pureDraft.browserExtensionPrompts.isEmpty)
+    }
 }

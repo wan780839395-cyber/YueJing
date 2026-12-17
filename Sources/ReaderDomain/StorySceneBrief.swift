@@ -151,7 +151,7 @@ public struct StorySceneBrief: Sendable {
          regex baseRegex: StoryRegexPipeline = .init(), includeCardExamples: Bool = true, regexMacros: [String: String] = [:],
          includeCardSystem: Bool = true, includeCardPostHistory: Bool = true,
          namesInContent: Bool = false, actionAlreadyStored: Bool = false, storedPlayerName: String? = nil,
-         reservingReply: Int? = nil, expandTemplate: (String) -> String = { $0 }) {
+         reservingReply: Int? = nil, tavernPreset: Bool = false, expandTemplate: (String) -> String = { $0 }) {
         let card = session.speakerCard
         let activeRegex = baseRegex.addingSpeakerRules(for: session, macros: regexMacros)
         regex = activeRegex
@@ -196,7 +196,9 @@ public struct StorySceneBrief: Sendable {
                     messages += StoryPresetSlot.examples(text, user: session.playerName, character: session.characterName,
                                                          fallbackRole: "system").map { $0.attributed(.character) }
                 } else {
-                    messages.append(StoryModelMessage(role: "user", content: "角色卡对白示例（非已发生事件）：\n" + text).attributed(.character))
+                    let row = StoryModelMessage(role: tavernPreset ? "system" : "user",
+                                                content: "角色卡对白示例（非已发生事件）：\n" + text).attributed(.character)
+                    messages.append(tavernPreset ? row.browserExtension(depth: 4) : row)
                 }
             }
         }
@@ -205,16 +207,21 @@ public struct StorySceneBrief: Sendable {
             let regex = activeRegex.forOpening
             let source = "本局序幕（分支开场白，非原著引文）"
             let promptSource = session.isPureTavern ? opening : StoryInlineImageGuidance.historyText(opening)
-            let cleanOpening = StoryThinkingExtractor.extract(from: promptSource).prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Keep author-defined container tags such as <game> intact so preset
+            // processors and history extractors see the same opening structure as turns.
+            let cleanOpening = StoryThinkingExtractor.extract(from: promptSource, stripGameTags: false).prose.trimmingCharacters(in: .whitespacesAndNewlines)
             let expandedOpening = expandTemplate(cleanOpening.isEmpty ? promptSource : cleanOpening)
             let sourcedOpening = regex.apply(.source, to: expandedOpening, placement: .narration, depth: turns.count, visibleMessageDepth: depths.opening)
             let promptOpening = regex.apply(.promptHistory, to: sourcedOpening, placement: .narration, depth: turns.count, visibleMessageDepth: depths.opening)
             rows.append(.init(.branchState, opening, source))
-            let text = session.isPureTavern ? named(promptOpening, name: session.openingSpeakerName, current: session.characterName) : source + "：\n" + promptOpening
-            messages.append(StoryModelMessage(role: session.isPureTavern ? "assistant" : "user", content: text).attributed(.opening))
+            let useTavernOpening = session.isPureTavern || tavernPreset
+            let text = useTavernOpening ? named(promptOpening, name: session.openingSpeakerName, current: session.characterName) : source + "：\n" + promptOpening
+            messages.append(StoryModelMessage(role: "assistant", content: text).attributed(.opening))
         }
         if !session.isPureTavern, !memory.entries.isEmpty {
-            messages.append(StoryModelMessage(role: "user", content: memory.text(for: session.playerName)).attributed(.continuity))
+            let row = StoryModelMessage(role: tavernPreset ? "system" : "user",
+                                        content: memory.text(for: session.playerName)).attributed(.continuity)
+            messages.append(tavernPreset ? row.browserExtension(depth: 0) : row)
         }
         let turnCount = turns.count
         for (offset, turn) in turns.enumerated() where !turn.isSystem {

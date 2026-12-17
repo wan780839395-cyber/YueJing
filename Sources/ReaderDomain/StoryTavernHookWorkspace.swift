@@ -154,6 +154,7 @@ struct StoryTavernHookWrite: Sendable {
 public final class StoryTavernHookWorkspace {
     public var requestTrace: StoryRequestTrace?
     public var requiresBrowserProcessing = false
+    public private(set) var requestExtensionPrompts: [StoryBrowserExtensionPrompt] = []
     private var write: StoryTavernHookWrite
     private let initialPlayer: StoryTurn?
     public let tokenLimits: StoryTavernTokenLimits?
@@ -195,6 +196,11 @@ public final class StoryTavernHookWorkspace {
 
     public var writeCheckpoint: WriteCheckpoint {
         .init(view: write.value, globals: write.globals, player: pendingUser)
+    }
+
+    public func setRequestExtensionPrompts(_ prompts: [StoryBrowserExtensionPrompt]) {
+        guard !isSealed else { return }
+        requestExtensionPrompts = prompts
     }
 
     public func setPendingText(_ text: String) throws {
