@@ -279,7 +279,10 @@ enum StoryWorldInference {
                      deferredWorld: Bool = false) -> [Work] {
         guard settings.enabled, settings.strategy != .lean else { return [] }
         let arrivals = Set(people.filter {
-            (($0.dossier.firstSeenTurn ?? ($0.isProtagonist ? 0 : -1)) == frame.cursor.turn || deferredPeople.contains($0.id)) && canIntroduce($0)
+            if $0.isProtagonist {
+                return frame.cursor.turn == 0 && canIntroduce($0)
+            }
+            return ($0.dossier.firstSeenTurn == frame.cursor.turn || deferredPeople.contains($0.id)) && canIntroduce($0)
         }.map(\.id))
         let review = needsCastReview(frame, settings: settings, people: people)
         let needsPeople = settings.people && settings.automaticPeople && (!arrivals.isEmpty || review) && !frame.assists.contains(.people)

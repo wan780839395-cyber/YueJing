@@ -242,7 +242,7 @@ struct StoryAutomaticAssistanceTests {
         #expect(people.map(\.id) == [actor.id])
         let person = try #require(people.first)
         #expect(person.name == "程雪" && person.aliases.contains("撑篙客") && person.firstPublicTitle == "撑篙客")
-        #expect(person.dossier.likes == "赏花" && person.dossier.firstSeenTurn == 1)
+        #expect(person.dossier.likes == "改写旧喜好" && person.dossier.firstSeenTurn == 1)
         #expect(person.portraitDisplayPath == photo && !person.canStartFirstPortrait)
         let present = try #require(StoryWorldJournal.latest(id)?.state.present)
         #expect(present.contains("程雪") && !present.contains("岸上的众人"))
@@ -1126,8 +1126,9 @@ struct StoryAutomaticAssistanceTests {
              "scene":{"location":"青石巷","weather":"细雨"}}
             """
         }
-        await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
-                                                  settings: settings, scheduler: scheduler, completion: fakeCompletion)
+        try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                      explicitConfiguration: config,
+                                                      settings: settings, scheduler: scheduler, completion: fakeCompletion)
         #expect(await counter.count == 1)
         let savedAfterFirst = StoryCharacterVisualStore.load(sessionID: id)
         let shen = try #require(savedAfterFirst.first(where: { $0.name == "沈晚星" }))
@@ -1135,8 +1136,9 @@ struct StoryAutomaticAssistanceTests {
         #expect(shen.appearanceTokens.contains("青衣执灯"))
 
         // Calling again with the exact same opening digest must be a no-op (zero extra requests).
-        await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
-                                                  settings: settings, scheduler: scheduler, completion: fakeCompletion)
+        try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                      explicitConfiguration: config,
+                                                      settings: settings, scheduler: scheduler, completion: fakeCompletion)
         #expect(await counter.count == 1)
     }
 }

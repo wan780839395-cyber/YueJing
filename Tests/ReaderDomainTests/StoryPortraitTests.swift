@@ -116,8 +116,7 @@ struct StoryPortraitTests {
         #expect(!settings.autoPortraitEnabled(defaults: f.defaults))
         let legacy = (0..<300).map { f.person("旧人物\($0)") }
         Store.save(legacy, sessionID: f.id, defaults: f.defaults)
-        var fresh = f.person()
-        fresh.dossier.gender = ""
+        var fresh = Sheet(name: "青禾", roleTag: "配角")
         fresh = try f.queue(fresh)
         #expect(fresh.portrait.firstRequest == nil)
         settings.setAutoPortraitEnabled(true, defaults: f.defaults)

@@ -260,9 +260,7 @@ struct StorySceneContinuityTests {
     @Test func aLateAppearanceAloneFinishesTheFirstPortraitWithoutArmingTheBackCatalogue() throws {
         let f = try Scene()
         defer { f.reset() }
-        var person = StoryCharacterVisualSheet(name: "林月", roleTag: "同行")
-        person.dossier.gender = "女"
-        person.dossier.age = "二十三岁"
+        let person = StoryCharacterVisualSheet(name: "林月", roleTag: "配角")
         var old = StoryCharacterVisualSheet(name: "旧友", appearanceTokens: "卷发")
         old.dossier.gender = "男"
         old.dossier.age = "二十岁"
@@ -272,7 +270,7 @@ struct StorySceneContinuityTests {
             StoryCharacterVisualStore.portraitCandidates(sessionID: f.id, profile: nil,
                                                          stylePreset: nil, defaults: f.defaults).map(\.id)
         }
-        _ = try f.save(#"<scene>{"people":[{"name":"林月","appearance":"身穿青袍"}]}</scene>"#, at: 1)
+        _ = try f.save(#"<scene>{"people":[{"name":"林月","mood":"平静"}]}</scene>"#, at: 1)
         #expect(candidates().isEmpty)
         _ = try f.save(#"<scene>{"people":[{"name":"林月","appearance":"左颊梨涡"}]}</scene>"#, at: 2)
         #expect(candidates() == [person.id])

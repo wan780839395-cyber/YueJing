@@ -271,7 +271,8 @@ extension LibraryStore {
 
     func preparePrologueCastRequest(sessionID id: UUID, openingText: String,
                                     settings: StoryWorldSettings,
-                                    fallback: StoryModelConfiguration? = nil) throws -> StoryWorldRequest? {
+                                    fallback: StoryModelConfiguration? = nil,
+                                    explicitConfiguration: StoryModelConfiguration? = nil) throws -> StoryWorldRequest? {
         let (session, tip, _, _) = try currentWorld(id)
         guard tip == nil, !session.isPureTavern, settings.enabled else { return nil }
         guard let frame = try StoryWorldProcessor.recordOpening(session: session, openingText: openingText, settings: settings) else {
@@ -282,7 +283,7 @@ extension LibraryStore {
         let sheets = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: id))
         let jobs = StoryWorldInference.jobs(settings: settings, frame: frame, people: sheets)
         guard let job = jobs.first(where: { $0.purposes.contains(.people) }) else { return nil }
-        let config = try StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
+        let config = try explicitConfiguration ?? StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
         return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: true)
     }
 
@@ -399,28 +400,27 @@ extension LibraryService {
     /// the same prologue digest has already been indexed.
     public func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,
                                           fallback: StoryModelConfiguration? = nil) async {
-        await indexPrologueCastIfNeeded(sessionID: id, openingText: openingText, fallback: fallback,
-                                        settings: StoryWorldSettings.load(), scheduler: .shared) { configuration, data in
+        try? await indexPrologueCastIfNeeded(sessionID: id, openingText: openingText, fallback: fallback,
+                                             explicitConfiguration: nil,
+                                             settings: StoryWorldSettings.load(), scheduler: .shared) { configuration, data in
             try await StoryModelTransport.complete(configuration: configuration, body: data) { _ in }
         }
     }
 
     func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,
                                    fallback: StoryModelConfiguration? = nil,
+                                   explicitConfiguration: StoryModelConfiguration? = nil,
                                    settings: StoryWorldSettings,
                                    scheduler: StoryTaskScheduler,
-                                   completion: @escaping StoryCompletion) async {
+                                   completion: @escaping StoryCompletion) async throws {
         let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, settings.enabled else { return }
-        do {
-            guard let request = try await store.preparePrologueCastRequest(
-                sessionID: id, openingText: openingText, settings: settings, fallback: fallback
-            ) else { return }
-            guard await scheduler.automaticTextAvailability(sessionID: id, turn: 0) != .textDisabled else { return }
-            _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
-        } catch {
-            // Prologue indexing is a non-blocking enhancement; never disrupt prologue reading or turn 1.
-        }
+        guard let request = try await store.preparePrologueCastRequest(
+            sessionID: id, openingText: openingText, settings: settings,
+            fallback: fallback, explicitConfiguration: explicitConfiguration
+        ) else { return }
+        guard await scheduler.automaticTextAvailability(sessionID: id, turn: 0) != .textDisabled else { return }
+        _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
     }
 
     func claimWorldRequest(_ scope: StoryWorldRequest.Scope, attempt: UUID) throws {
