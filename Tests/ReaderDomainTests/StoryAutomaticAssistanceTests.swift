@@ -1203,7 +1203,7 @@ struct StoryAutomaticAssistanceTests {
         #expect(try await f.service.worldSnapshot(sessionID: id).plans.contains(where: { $0.title == "明日卯时赴约" }))
 
         // Re-running with the annotated opening text must be idempotent (zero extra requests).
-        let annotatedOpening = try #require((try await f.store.storySession(id: id))?.displayOpening)
+        let annotatedOpening = try #require((try await f.store.storySessions().first(where: { $0.id == id }))?.displayOpening)
         try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: annotatedOpening, fallback: config,
                                                       explicitConfiguration: config,
                                                       settings: settings, scheduler: scheduler) { _, _ in
