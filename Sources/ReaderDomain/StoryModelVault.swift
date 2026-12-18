@@ -778,6 +778,7 @@ extension StoryModelVault {
         profiles.entries.removeAll { $0.metadata.id == id }
         if profiles.activeSummary?.metadata.id == id { profiles.activeSummary = nil }
         try writeProfiles(profiles)
+        StoryModelFallbackRouting.removeProfileID(id)
     }
 
     public static func resolveFeatureConfiguration(for slot: StoryFeatureModelSlot, fallback: StoryModelConfiguration? = nil) -> StoryModelConfiguration? {
@@ -814,6 +815,67 @@ extension StoryModelVault {
         config.assignedProfileID = id
         config.assignedProfileRevision = saved.revision
         return config
+    }
+
+    public struct FallbackTextRoute: Sendable, Equatable {
+        public let id: UUID
+        public let name: String
+        public let configuration: StoryModelConfiguration
+    }
+
+    public struct FallbackImageRoute: Sendable, Equatable {
+        public let id: UUID
+        public let name: String
+        public let configuration: StoryImageModelConfiguration
+        public let apiKey: String
+    }
+
+    public static func loadFallbackTextRoutes(for role: StoryModelProfileRole,
+                                              excluding primary: StoryModelConfiguration,
+                                              defaults: UserDefaults = .standard) -> [FallbackTextRoute] {
+        guard role == .chat || role == .summary else { return [] }
+        let ids = StoryModelFallbackRouting.profileIDs(for: role, defaults: defaults)
+        guard !ids.isEmpty, let profiles = try? readProfiles() else { return [] }
+        let byID = Dictionary(profiles.entries.map { ($0.metadata.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var routes: [FallbackTextRoute] = []
+        for id in ids {
+            guard let saved = byID[id], saved.metadata.role == role,
+                  var config = try? saved.textRecord.validated(scope: role == .summary ? .summary : .chat) else { continue }
+            config.assignedProfileID = id
+            config.assignedProfileRevision = saved.revision
+            if config.endpoint == primary.endpoint && config.model == primary.model { continue }
+            routes.append(FallbackTextRoute(id: id, name: saved.metadata.name, configuration: config))
+        }
+        return routes
+    }
+
+    public static func loadFallbackImageRoutes(excluding primary: StoryImageModelConfiguration,
+                                               defaults: UserDefaults = .standard) -> [FallbackImageRoute] {
+        let ids = StoryModelFallbackRouting.profileIDs(for: .image, defaults: defaults)
+        guard !ids.isEmpty, let profiles = try? readProfiles() else { return [] }
+        let byID = Dictionary(profiles.entries.map { ($0.metadata.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var routes: [FallbackImageRoute] = []
+        for id in ids {
+            guard let saved = byID[id], saved.metadata.role == .image,
+                  let normalized = StoryImageModelVault.normalizedEndpoint(saved.metadata.endpoint),
+                  let url = URL(string: normalized) else { continue }
+            let rawConfig = StoryImageModelConfiguration(
+                endpoint: url,
+                model: saved.metadata.model,
+                size: saved.metadata.size ?? primary.size,
+                quality: primary.quality,
+                style: primary.style
+            )
+            let record = StoryImageModelVault.Record(
+                configuration: rawConfig,
+                apiKey: saved.apiKey,
+                approvedLANEndpoint: saved.approvedLANEndpoint
+            )
+            guard let valid = try? record.validated() else { continue }
+            if valid.endpoint == primary.endpoint && valid.model == primary.model { continue }
+            routes.append(FallbackImageRoute(id: id, name: saved.metadata.name, configuration: valid, apiKey: saved.apiKey))
+        }
+        return routes
     }
 
     public static func loadSummaryConfiguration() throws -> StoryModelConfiguration? {

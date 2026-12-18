@@ -297,9 +297,82 @@ public struct StoryModelTransport: Sendable {
         )
     }
 
+    static func rewritingModel(in body: Data, to model: String) -> Data {
+        guard var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              json["model"] is String else { return body }
+        json["model"] = model
+        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? body
+    }
+
+    /// Runs `execute` against `primary`, and if it fails with a fallback-eligible error BEFORE any
+    /// output has been emitted, sequentially tries configured `fallbacks` (rewriting `"model"` in JSON).
+    static func runWithFallbacks(
+        primary: StoryModelConfiguration,
+        role: StoryModelProfileRole,
+        fallbacks: [StoryModelVault.FallbackTextRoute],
+        body: Data,
+        requireDirectApproval: Bool = false,
+        onPartial: @escaping @Sendable (String) async -> Void,
+        execute: @escaping @Sendable (StoryModelConfiguration, Data, @escaping @Sendable (String) async -> Void) async throws -> String
+    ) async throws -> String {
+        let outputState = StoryFirstOutput()
+        let trackedPartial: @Sendable (String) async -> Void = { partial in
+            if !partial.isEmpty { outputState.mark() }
+            await onPartial(partial)
+        }
+        do {
+            return try await execute(primary, body, trackedPartial)
+        } catch {
+            guard outputState.pending, StoryModelFallbackRouting.shouldFallbackText(error), !fallbacks.isEmpty else {
+                throw error
+            }
+            var lastError: Error = error
+            for route in fallbacks {
+                try Task.checkCancellation()
+                guard !requireDirectApproval || route.configuration.directStorySend || primary.directStorySend else { continue }
+                let backupBody = rewritingModel(in: body, to: route.configuration.model)
+                do {
+                    let result = try await execute(route.configuration, backupBody, trackedPartial)
+                    StoryModelFallbackRouting.notifySwitch(role: role, profileName: route.name, model: route.configuration.model)
+                    return result
+                } catch {
+                    lastError = error
+                    if !outputState.pending || !StoryModelFallbackRouting.shouldFallbackText(error) {
+                        throw error
+                    }
+                }
+            }
+            throw lastError
+        }
+    }
+
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
                          tools: [StoryBoundTool], completedRounds: Int = 0,
                          onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
+        let role: StoryModelProfileRole = (configuration.credentialScope == .summary || configuration.credentialScope == .directorSummary) ? .summary : .chat
+        let fallbacks = StoryModelVault.loadFallbackTextRoutes(for: role, excluding: configuration)
+        return try await runWithFallbacks(
+            primary: configuration,
+            role: role,
+            fallbacks: fallbacks,
+            body: body,
+            requireDirectApproval: requireDirectApproval,
+            onPartial: onPartial
+        ) { activeConfig, activeBody, trackedPartial in
+            try await completeSingle(
+                configuration: activeConfig,
+                body: activeBody,
+                requireDirectApproval: requireDirectApproval && activeConfig == configuration,
+                tools: tools,
+                completedRounds: completedRounds,
+                onPartial: trackedPartial
+            )
+        }
+    }
+
+    private static func completeSingle(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
+                                       tools: [StoryBoundTool], completedRounds: Int = 0,
+                                       onPartial: @escaping @Sendable (String) async -> Void) async throws -> String {
         let kind = configuration.runtime.protocolSettings.kind
         guard tools.isEmpty || kind != .text else { throw StoryModelWireError.unsupportedTools }
         let first = kind == .gemini && !tools.isEmpty ? try StoryModelWire.encode(configuration: configuration, body: body) : body

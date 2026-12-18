@@ -145,8 +145,8 @@ public enum StoryInlineImageGuidance {
     public static let allowInPureTavernKey = "story.illustration.allowInPureTavern"
     public static func allowInPureTavern(defaults: UserDefaults = .standard) -> Bool { flag(allowInPureTavernKey, defaults) }
     public static func setAllowInPureTavern(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: allowInPureTavernKey) }
-    public static let instruction = "在选定的剧情段落后另起一行写入 [img: 中文画面描述]。只定格一个具体瞬间，写清空间站位、动作神态、环境光影与入画人物原名；遇到景物氛围、转场或情绪留白时，也可直接画空无一人的意境空镜或关键器物特写。"
-    public static let englishInstruction = "After each chosen passage, add a single [img: English scene description] line. Capture one revealing instant in natural visual language. Follow the story's action, identities and setting. Let the moment determine viewpoint, scale, visible details and who, if anyone, is in frame."
+    public static let instruction = "在选定的剧情段落后另起一行写入 [img: 中文画面描述]。严格忠实原著世界观与角色外貌穿搭（绝不擅自改动造型），以电影分镜剧照或概念美术原画的构图语言定格单一瞬间：写清中全景/广角空间站位、神态动作与氛围光影并写出入画人物原名；冲突戏以对峙蓄势与动作编排表现张力，服饰与魅力以剪裁材质和光影质感自然呈现；遇景物转场或情绪留白时可绘空无一人的意境空镜或器物特写。"
+    public static let englishInstruction = "After each chosen passage, add a single [img: English scene description] line. Stay 100% faithful to the story's worldview and each character's canonical appearance and outfit. Frame one instant like a theatrical film still or literary concept illustration with clear staging, atmospheric lighting, poised action choreography, and tactile tailoring/material details; use uninhabited scenery or object close-ups for atmosphere."
     public static func formatGuidance(defaults: UserDefaults = .standard) -> String {
         let cinema = StoryCinemaSettings.load(defaults: defaults)
         let limit = cinema.imageLimit(count(defaults: defaults))

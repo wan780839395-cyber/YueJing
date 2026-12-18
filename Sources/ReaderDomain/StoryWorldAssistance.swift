@@ -489,22 +489,63 @@ enum StoryWorldInference {
                 guard !evidence.isEmpty else { throw StoryTaskProblem.noEvidence }
                 var contacts = [[String: Any]]()
                 var presentRoster = [[String: Any]]()
+                var includedContactIDs = Set<UUID>()
                 let source = evidence.joined(separator: "\n")
+                func visualCue(for person: StoryCharacterVisualSheet) -> String {
+                    let raw = [person.appearanceTokens, person.outfitTokens]
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && publicText($0) }
+                        .joined(separator: "；")
+                    guard !raw.isEmpty else { return "" }
+                    return raw.count <= 42 ? raw : String(raw.prefix(42)) + "…"
+                }
+                func addContact(_ person: StoryCharacterVisualSheet, mentions: [String]) {
+                    guard includedContactIDs.insert(person.id).inserted else { return }
+                    var entry: [String: Any] = [
+                        "id": person.id.uuidString,
+                        "name": person.name,
+                        "player": person.isProtagonist,
+                        "named": person.firstPublicTitle == nil
+                    ]
+                    if !mentions.isEmpty { entry["mentions"] = mentions }
+                    let publicAliases = person.aliases.filter { !$0.isEmpty && publicText($0) }
+                    if !publicAliases.isEmpty { entry["aliases"] = publicAliases }
+                    if !person.isProtagonist {
+                        let cue = visualCue(for: person)
+                        if !cue.isEmpty { entry["cue"] = cue }
+                    }
+                    contacts.append(entry)
+                    known[person.id] = person
+                }
                 for person in sheets where person.dossier.isKnown && (!person.dossier.isArchived || person.dossier.isMinorTransient) {
+                    guard publicText(person.name) else { continue }
                     let terms = ([person.name] + person.aliases).filter { !$0.isEmpty && source.contains($0) && publicText($0) }
-                    if !terms.isEmpty {
-                        contacts.append(["id":person.id.uuidString, "mentions":terms, "player":person.isProtagonist])
-                        known[person.id] = person
+                    if !terms.isEmpty || person.isProtagonist {
+                        addContact(person, mentions: terms)
                     }
                     if !person.isProtagonist && person.dossier.life != .deceased
-                        && person.dossier.presence == .present && publicText(person.name) {
+                        && person.dossier.presence == .present {
                         presentRoster.append([
                             "id": person.id.uuidString,
                             "name": person.name,
                             "travelling": person.dossier.companionship == .travelling
                         ])
-                        known[person.id] = person
+                        addContact(person, mentions: terms)
                     }
+                }
+                // Also include up to 12 most recently seen unnamed characters with their visual cue
+                // so a recurring unnamed character described with a different nickname is matched
+                // to their existing card rather than duplicated.
+                let recentUnnamed = sheets
+                    .filter {
+                        !$0.isProtagonist && $0.dossier.isKnown && !$0.dossier.isArchived
+                            && $0.dossier.life != .deceased && $0.firstPublicTitle != nil
+                            && publicText($0.name) && !includedContactIDs.contains($0.id)
+                    }
+                    .sorted { ($0.dossier.appearanceTurns.max() ?? $0.effectiveTurnIndex) > ($1.dossier.appearanceTurns.max() ?? $1.effectiveTurnIndex) }
+                    .prefix(12)
+                for person in recentUnnamed {
+                    addContact(person, mentions: [])
                 }
                 context["knownCast"] = contacts
                 if !presentRoster.isEmpty {

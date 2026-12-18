@@ -1377,6 +1377,118 @@ struct StoryCinemaTests {
         #expect(rendered.take.receipt.sent == 1 && rendered.take.receipt.accepted)
         #expect(rendered.imageData == Data([0, 255, 1]))
     }
+
+    @Test func fallbackRoutingSwitchesAcrossTextAndImageBackupsAndAppliesZeroOOCArtistic400Retry() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1. Ordered storage, deduplication, and deletion cleanup.
+        let id1 = UUID(), id2 = UUID()
+        StoryModelFallbackRouting.setProfileIDs([id1, id2, id1], for: .summary, defaults: defaults)
+        #expect(StoryModelFallbackRouting.profileIDs(for: .summary, defaults: defaults) == [id1, id2])
+        StoryModelFallbackRouting.removeProfileID(id1, defaults: defaults)
+        #expect(StoryModelFallbackRouting.profileIDs(for: .summary, defaults: defaults) == [id2])
+
+        // 2. Text multi-level fallback: primary 503 -> backup1 429 -> backup2 200 (with model rewrite),
+        //    plus verifying mid-stream partial output prevents fallback.
+        let epPrimary = try #require(URL(string: "https://primary.invalid/v1/chat/completions"))
+        let epB1 = try #require(URL(string: "https://backup1.invalid/v1/chat/completions"))
+        let epB2 = try #require(URL(string: "https://backup2.invalid/v1/chat/completions"))
+        let primaryText = StoryModelConfiguration(endpoint: epPrimary, model: "model-4h")
+        let b1Text = StoryModelVault.FallbackTextRoute(id: UUID(), name: "备用1", configuration: .init(endpoint: epB1, model: "model-3.8f"))
+        let b2Text = StoryModelVault.FallbackTextRoute(id: UUID(), name: "备用2", configuration: .init(endpoint: epB2, model: "model-flash"))
+        let textBody = try JSONSerialization.data(withJSONObject: ["model": "model-4h", "messages": [["role": "user", "content": "hi"]]])
+        actor TextTrace {
+            var models: [String] = []
+            func record(_ model: String) { models.append(model) }
+        }
+        let textTrace = TextTrace()
+        let textResult = try await StoryModelTransport.runWithFallbacks(
+            primary: primaryText, role: .summary, fallbacks: [b1Text, b2Text], body: textBody, onPartial: { _ in }
+        ) { cfg, body, _ in
+            let parsed = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let bodyModel = try #require(parsed["model"] as? String)
+            #expect(bodyModel == cfg.model)
+            await textTrace.record(cfg.model)
+            if cfg.model == "model-4h" { throw StoryModelTransportError.http(503) }
+            if cfg.model == "model-3.8f" { throw StoryModelTransportError.http(429) }
+            return "backup2-ok"
+        }
+        #expect(textResult == "backup2-ok")
+        #expect(await textTrace.models == ["model-4h", "model-3.8f", "model-flash"])
+
+        // Mid-stream partial emission must NEVER switch to fallback mid-sentence.
+        let partialTrace = TextTrace()
+        do {
+            _ = try await StoryModelTransport.runWithFallbacks(
+                primary: primaryText, role: .chat, fallbacks: [b1Text], body: textBody, onPartial: { _ in }
+            ) { cfg, _, onPartial in
+                await partialTrace.record(cfg.model)
+                await onPartial("已吐出半句正文")
+                throw StoryModelTransportError.http(503)
+            }
+            Issue.record("Expected mid-stream error without fallback")
+        } catch StoryModelTransportError.http(503) {}
+        #expect(await partialTrace.models == ["model-4h"])
+
+        // 3. Image fallback on HTTP 400 (primary 400 -> backup1 503 -> backup2 200).
+        let imgPrimaryURL = try #require(URL(string: "https://img-primary.invalid/v1/images/generations"))
+        let imgB1URL = try #require(URL(string: "https://img-b1.invalid/v1/images/generations"))
+        let imgB2URL = try #require(URL(string: "https://img-b2.invalid/v1/images/generations"))
+        let imgPrimary = StoryImageModelConfiguration(endpoint: imgPrimaryURL, model: "gpt-image-primary")
+        let imgB1 = StoryModelVault.FallbackImageRoute(id: UUID(), name: "生图备用1", configuration: .init(endpoint: imgB1URL, model: "flux-b1"), apiKey: "")
+        let imgB2 = StoryModelVault.FallbackImageRoute(id: UUID(), name: "生图备用2", configuration: .init(endpoint: imgB2URL, model: "imagen-b2"), apiKey: "")
+        let imgTrace = TextTrace()
+        let imgDelivered = try await StoryImageGenerator.generateImageWithFallback(
+            prompt: "红衣体修女子站在青石演武台边，高马尾在午后斜阳中扬起。",
+            configuration: imgPrimary,
+            fallbackRoutes: [imgB1, imgB2],
+            allow400Fallback: true,
+            allowArtistic400Retry: false
+        ) { request in
+            let body = try #require(request.httpBody)
+            let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let model = try #require(json["model"] as? String)
+            await imgTrace.record(model)
+            if model == "gpt-image-primary" { throw StoryModelTransportError.http(400) }
+            if model == "flux-b1" { throw StoryModelTransportError.http(503) }
+            return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+        }
+        #expect(imgDelivered.imageData == Data([0, 255, 1]))
+        #expect(await imgTrace.models == ["gpt-image-primary", "flux-b1", "imagen-b2"])
+
+        // 4. Zero-OOC artistic 400 reframing retry when no fallback image route is configured.
+        let originalPrompt = "赛博雨夜高架桥上，身着修身机能风衣的银发女特工持械对峙。"
+        actor PromptTrace {
+            var prompts: [String] = []
+            func record(_ p: String) { prompts.append(p) }
+        }
+        let promptTrace = PromptTrace()
+        let retried = try await StoryImageGenerator.generateImageWithFallback(
+            prompt: originalPrompt,
+            configuration: imgPrimary,
+            fallbackRoutes: [],
+            allow400Fallback: true,
+            allowArtistic400Retry: true,
+            language: .chinese
+        ) { request in
+            let body = try #require(request.httpBody)
+            let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let sentPrompt = try #require(json["prompt"] as? String)
+            await promptTrace.record(sentPrompt)
+            if !StoryModelFallbackRouting.isArtisticallyReframed(sentPrompt) {
+                throw StoryModelTransportError.http(400)
+            }
+            return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+        }
+        let sentPrompts = await promptTrace.prompts
+        #expect(sentPrompts.count == 2)
+        #expect(sentPrompts[0] == originalPrompt)
+        // Reframed prompt preserves the exact original character & outfit description (zero OOC!).
+        #expect(sentPrompts[1].contains(originalPrompt) && StoryModelFallbackRouting.isArtisticallyReframed(sentPrompts[1]))
+        #expect(retried.imageData == Data([0, 255, 1]))
+    }
 }
 
 enum StoryMultipartRequestParser {

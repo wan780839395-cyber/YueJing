@@ -421,12 +421,12 @@ public enum StoryImageGenerator {
             if custom.isEmpty {
                 parts = [
                     "85mm 平视半身定妆照，人物为「\(sheet.name)」，微侧身四分之三角度，眼神灵动有神、仪态优雅松弛，面部清晰无遮挡，双手自然舒展。",
-                    "竖构图 3:4 人物定妆艺术卡（画幅比例 3:4），精致美术设定与电影级氛围肖像质感。",
-                    "柔和立体主光勾勒精致五官与发丝光泽，肩颈与发梢带一缕通透轮廓光，服饰垂坠剪裁与织物肌理细腻自然，背景简洁虚化烘托角色魅力与气质，画面雅致无文字水印。"
+                    "竖构图 3:4 虚构角色概念美术定妆卡（画幅比例 3:4），美术馆级插画设定与电影服化肖像质感，严格忠实角色原定外貌与服饰剪裁。",
+                    "柔和立体主光与侧逆轮廓光勾勒精致五官、雕塑感体态线条与发丝光泽，织物与饰品材质纹理细腻自然，背景简洁虚化烘托角色魅力与世界观氛围，画面雅致无文字水印。"
                 ]
             } else {
                 parts = [
-                    "竖构图 3:4 人物身份定妆照，人物为「\(sheet.name)」，保持主体形象鲜明可辨与电影级肖像美感。",
+                    "竖构图 3:4 虚构角色概念定妆照，人物为「\(sheet.name)」，严格保留原定外貌穿搭与电影级美术肖像质感。",
                     "以下自定义指导仅用于构图、神态、姿势、背景与光影：\(custom)"
                 ]
             }
@@ -453,11 +453,11 @@ public enum StoryImageGenerator {
         case .english:
             var parts: [String]
             if custom.isEmpty {
-                parts = ["85mm eye-level waist-up artistic portrait of \(sheet.name), graceful three-quarter poise, expressive captivating gaze, face clearly visible, relaxed natural hands.",
-                             "Vertical 3:4 fine character portrait card framing (aspect ratio 3:4), refined editorial and cinematic illustration aesthetic.",
-                             "Soft sculptural key light across the face and luminous hair strands with a delicate rim light along the shoulder; tactile draped fabrics, tasteful atmospheric bokeh, clean composition free of text or watermarks."]
+                parts = ["85mm eye-level waist-up fictional character concept portrait of \(sheet.name), graceful three-quarter poise, expressive captivating gaze, face clearly visible, relaxed natural hands.",
+                             "Vertical 3:4 fine character design portrait card (aspect ratio 3:4), museum-grade editorial and theatrical costume-design aesthetic faithfully preserving canonical appearance and tailoring.",
+                             "Soft sculptural key light across the face and luminous hair strands with a delicate rim light along the shoulder; tactile fabrics, chiaroscuro depth, atmospheric bokeh, clean composition free of text or watermarks."]
             } else {
-                parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable with refined cinematic artistry.",
+                parts = ["Vertical 3:4 fictional character concept portrait of \(sheet.name). Faithfully preserve canonical appearance with refined cinematic artistry.",
                          "Use this direction only for framing, expression, pose, background and lighting. \(custom)"]
             }
             func add(_ label: String, _ value: String) {
@@ -680,8 +680,116 @@ public enum StoryImageGenerator {
         return data
     }
 
+    static func generateImageWithFallback(
+        prompt: String,
+        configuration: StoryImageModelConfiguration,
+        fallbackRoutes: [StoryModelVault.FallbackImageRoute],
+        allow400Fallback: Bool = true,
+        allowArtistic400Retry: Bool = false,
+        language: StoryIllustrationPromptLanguage = .chinese,
+        referenceImageData: [Data] = [],
+        fetch: Fetch?
+    ) async throws -> StoryImageDelivery {
+        try await perform(
+            prompt: prompt,
+            configuration: configuration,
+            fetch: fetch,
+            referenceImageData: referenceImageData,
+            fallbackRoutes: fallbackRoutes,
+            allow400Fallback: allow400Fallback,
+            allowArtistic400Retry: allowArtistic400Retry,
+            promptLanguage: language,
+            save: { $0 }
+        )
+    }
+
     private static func perform<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,
                                 fetch: Fetch?, probeKey: String? = nil, referenceImageData: [Data] = [],
+                                referenceImagePaths: [String] = [], fallbackSize: String? = nil,
+                                labels: [String] = [], allowTextFallback: Bool = false, automatic: Bool = false,
+                                sessionID: UUID? = nil, turn: Int? = nil, portrait: Bool = false,
+                                onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
+                                onSubmission: (@Sendable () async -> Void)? = nil,
+                                admissionCheck: (@Sendable () throws -> Void)? = nil,
+                                sourceCheck: (@Sendable () async throws -> Void)? = nil,
+                                beforeSend: (@Sendable () throws -> Void)? = nil,
+                                portraitTrace: StoryRequestTrace? = nil,
+                                fallbackRoutes: [StoryModelVault.FallbackImageRoute]? = nil,
+                                allow400Fallback: Bool? = nil,
+                                allowArtistic400Retry: Bool? = nil,
+                                promptLanguage: StoryIllustrationPromptLanguage? = nil,
+                                save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
+        do {
+            return try await performSingle(
+                prompt: prompt, configuration: configuration, fetch: fetch, probeKey: probeKey,
+                routeKeyOverride: nil, referenceImageData: referenceImageData,
+                referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
+                labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
+                sessionID: sessionID, turn: turn, portrait: portrait,
+                onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
+                admissionCheck: admissionCheck, sourceCheck: sourceCheck,
+                beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+            )
+        } catch {
+            // Connection probes never switch away from the tested endpoint.
+            guard probeKey == nil else { throw error }
+            try Task.checkCancellation()
+            var lastError: Error = error
+            let use400Fallback = allow400Fallback ?? StoryModelFallbackRouting.imageFallbackOn400()
+            if StoryModelFallbackRouting.shouldFallbackImage(error, allow400: use400Fallback) {
+                let backups = fallbackRoutes ?? (fetch == nil ? StoryModelVault.loadFallbackImageRoutes(excluding: configuration) : [])
+                for route in backups {
+                    try Task.checkCancellation()
+                    do {
+                        let output = try await performSingle(
+                            prompt: prompt, configuration: route.configuration, fetch: fetch, probeKey: nil,
+                            routeKeyOverride: route.apiKey, referenceImageData: referenceImageData,
+                            referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
+                            labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
+                            sessionID: sessionID, turn: turn, portrait: portrait,
+                            onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
+                            admissionCheck: admissionCheck, sourceCheck: sourceCheck,
+                            beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+                        )
+                        StoryModelFallbackRouting.notifySwitch(role: .image, profileName: route.name, model: route.configuration.model)
+                        return output
+                    } catch {
+                        lastError = error
+                        if !StoryModelFallbackRouting.shouldFallbackImage(error, allow400: use400Fallback) {
+                            throw error
+                        }
+                    }
+                }
+            }
+            // Zero-OOC artistic-reframing retry (once) for non-portrait illustrations blocked with HTTP 400.
+            let isHTTP400: Bool = {
+                if case StoryModelTransportError.http(400) = lastError { return true }
+                if case StoryPortraitIssue.rejected(400) = lastError { return true }
+                return false
+            }()
+            let shouldReframe = allowArtistic400Retry ?? (fetch == nil ? StoryModelFallbackRouting.imageArtisticRetryOn400() : false)
+            if !portrait && isHTTP400 && shouldReframe && !StoryModelFallbackRouting.isArtisticallyReframed(prompt) {
+                try Task.checkCancellation()
+                let lang = promptLanguage ?? StoryInlineImageGuidance.promptLanguage()
+                let reframed = StoryModelFallbackRouting.artisticReframedPrompt(prompt, language: lang)
+                return try await performSingle(
+                    prompt: reframed, configuration: configuration, fetch: fetch, probeKey: nil,
+                    routeKeyOverride: nil, referenceImageData: referenceImageData,
+                    referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
+                    labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
+                    sessionID: sessionID, turn: turn, portrait: portrait,
+                    onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
+                    admissionCheck: admissionCheck, sourceCheck: sourceCheck,
+                    beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+                )
+            }
+            throw lastError
+        }
+    }
+
+    private static func performSingle<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,
+                                fetch: Fetch?, probeKey: String? = nil, routeKeyOverride: String? = nil,
+                                referenceImageData: [Data] = [],
                                 referenceImagePaths: [String] = [], fallbackSize: String? = nil,
                                 labels: [String] = [], allowTextFallback: Bool = false, automatic: Bool = false,
                                 sessionID: UUID? = nil, turn: Int? = nil, portrait: Bool = false,
@@ -733,7 +841,7 @@ public enum StoryImageGenerator {
                 try await sourceCheck?()
                 try Task.checkCancellation()
                 // A queued job must not keep using a credential after a configuration change.
-                let key = try probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
+                let key = try routeKeyOverride ?? probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
                 var request = StoryModelSessionPolicy.request(to: targetURL, key: fetch == nil ? key : "")
                 request.timeoutInterval = 120
                 request.httpMethod = "POST"

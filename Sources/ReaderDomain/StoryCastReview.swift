@@ -71,9 +71,9 @@ extension StoryWorldInference {
         "male", "female", "man", "woman", "non-binary", "nonbinary", "androgynous", "intersex", "agender"
     ]
 
-    /// Validates contextual AI judgment for `.gender` and `.apparentAge` when the literal value
-    /// isn't verbatim in the quote (e.g. "她/少女/师兄" in Chinese prose), while rejecting
-    /// nonsensical placeholders or unsupported fabrications.
+    /// Validates contextual AI judgment for identity fields (`.gender`, `.apparentAge`, `.age`, `.species`)
+    /// when the literal token isn't verbatim in the quote (e.g. "她/少女/师兄/半兽人" in prose),
+    /// while rejecting nonsensical placeholders or unsupported fabrications.
     static func isValidContextualValue(_ value: String, for field: StoryPersonField,
                                        actor: StoryCharacterVisualSheet, evidence: String?,
                                        sources: [String]) -> Bool {
@@ -82,8 +82,10 @@ extension StoryWorldInference {
               publicText(trimmed), !sources.isEmpty else { return false }
         let normSources = sources.map(normalizedEvidence)
         let joined = normSources.joined(separator: " ")
+        let strippedJoined = strippedForGrounding(joined)
         if let evidence, !evidence.isEmpty {
-            guard evidenceMatches(evidence, in: sources, normalizedSources: normSources, joinedNormalized: joined) else {
+            guard evidenceMatches(evidence, in: sources, normalizedSources: normSources,
+                                  joinedNormalized: joined, strippedJoined: strippedJoined) else {
                 return false
             }
         } else {
@@ -95,7 +97,7 @@ extension StoryWorldInference {
         switch field {
         case .gender:
             return recognizedGenders.contains(trimmed.lowercased())
-        case .apparentAge:
+        case .apparentAge, .age, .species:
             return trimmed.count <= 24
         default:
             return false
@@ -103,18 +105,19 @@ extension StoryWorldInference {
     }
 
     static let reviewInstructions = """
-    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物（也包含已有资料发生更新或新披露的已知角色，包括主角），按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、仅顺口谈及或已经离场的人不要新建为新人物，不要把方位和连接词当成人名。
+    核对 castEvidence 中本幕实际到场、可单独辨认的公开人物（也包含已有资料发生更新或新披露的已知角色，包括主角），按首次出场顺序返回顶层 cast 数组，没有则返回 []。群体、旁观人群、地点方位、比喻、仅顺口谈及但未到场或已经离场的人不要新建为新人物，不要把方位和连接词当成人名。
     严格区分人物重要度，每项增加 importance 字段：
     - "major"（重要/主要/可互动角色）：有名有姓的角色、与主角直接对话/交易/冲突/同行的角色、带有鲜明剧情伏笔或明显还会再登场的角色——绝对不要遗漏。
     - "minor"（暂记路人）：仅一句带过、无姓名、无实质剧情推进的一次性背景工具人（如普通门卫、店小二、背景助教、围观甲乙）。
-    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 优先直接使用原文中的姓名或现成称呼（如“占星师”“金发紫瞳的占星师”），named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。若某已知角色（含主角或代称角色）在 knownCast 中已有记录，请填入其 id；代称角色若在本幕揭示真名，name 填新真名、named 填 true 并把旧代称放入 aliases，原地升级不要新建重复角色。evidence 必须从 castEvidence 中摘录包含该人的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并；不要新建第二个主角。
+    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 优先使用原文中的姓名或清晰称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。
+    核对输入中的 knownCast（含已有角色 id、名称、别名及简短外貌特征 cue）：若本幕人物（包括跨幕换了称呼的无名角色，或主角）与 knownCast 中某位角色特征一致确为同一人，请直接填入其 id，不要新建重复角色；代称角色若在本幕揭示真名，name 填新真名、named 填 true 并把旧代称放入 aliases，原地升级。evidence 从 castEvidence 中摘录包含该人的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并；不要新建第二个主角。
     核对输入中的 currentlyPresent（上一幕在场配角列表）：若某位已知在场配角在本幕明确离场、被支开/赶走，或场景已明显切换至新地点而其并非同行旅伴（travelling=false）且未随行，请在 cast 中返回该角色并设 present 为 false（填入其 id、name 与离场或转场依据 evidence）。若其仍在现场或作为同行旅伴随行，不要标为离场。
     在同一项的 fields 中补充并随剧情持续更新该人的完整公开档案，优先精炼填写核心大块（不必机械拆碎为大量空白细项）：
     - 基础身份：gender、age、apparentAge、species、identity、faction、occupation、realm、mentor
-    - 外貌与装扮：优先用整段自然鲜活的中文写 appearance（整体外貌描写，含五官发色气度与辨识特征）、outfit（常驻服饰）、weapon（随身器物）。外貌与装扮请使用优雅、生动、克制的文学化表达，聚焦神态气质、发色瞳色、剪裁轮廓与织物光影质感，避免照抄生硬直白的解剖或露骨词句，便于后续定妆照与插画自然呈现。
+    - 外貌与装扮：优先用整段自然鲜活的中文写 appearance（整体外貌描写，含五官发色体态气质与辨识特征）、outfit（常驻服饰）、weapon（随身器物）。严格忠于原著设定，绝不擅自增减衣物或篡改角色形象；表述上请使用自然高级的服化剪裁、材质纹理、体态轮廓与光影氛围语言，避免堆砌粗直标签词，适配任意题材世界观。
     - 性情与经历：personality、habits、speech、likes、past、goal、skills
     - 当前近况：location、mood、injuries、condition、action
-    关于性别与外貌年龄：正文虽未直接写“男/女”或具体岁数，但若出现明显代词、称谓或性别/年龄特征（如她/他、少女/少年、师姐/师兄、姑娘/公子、老翁/老妪等），请结合语境自然判断并填写；完全看不出线索时留空。若原文已有描写但过于简略，可温和润色使其更清晰生动，但勿大幅改动原意或推翻玩家与原文已确立的设定。已有角色在本幕新披露的年龄、外貌、身份、境界、性情、过往或近况变化，也请直接写入 fields 以便持续更新档案。
+    关于性别、年龄与种族：正文虽未直接写“男/女”或具体岁数，但若出现明显代词、称谓、种族或外貌特征，请结合语境自然判断并填写；完全看不出线索时留空。已有角色在本幕新披露的年龄、外貌、身份、境界、性情、过往或近况变化，也请直接写入 fields 以便持续更新档案。
     若输入中的时间、地点、天气或本幕摘要缺失，可在顶层附加可选 scene 对象 {"time":"...","location":"...","weather":"...","summary":"一句话公开摘要"}，仅填原文明确写到的公开信息，没写到的留空。
     """
 
@@ -122,31 +125,59 @@ extension StoryWorldInference {
         let folded = text.precomposedStringWithCompatibilityMapping
             .replacingOccurrences(of: "“", with: "\"")
             .replacingOccurrences(of: "”", with: "\"")
-            .replacingOccurrences(of: "‘", with: "'")
-            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "\"")
+            .replacingOccurrences(of: "’", with: "\"")
+            .replacingOccurrences(of: "'", with: "\"")
             .replacingOccurrences(of: "「", with: "\"")
             .replacingOccurrences(of: "」", with: "\"")
+            .replacingOccurrences(of: "『", with: "\"")
+            .replacingOccurrences(of: "』", with: "\"")
         return folded.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    private static func evidenceMatches(_ quote: String, in sources: [String], normalizedSources: [String], joinedNormalized: String) -> Bool {
+    private static let groundingPunctuation = CharacterSet.whitespacesAndNewlines
+        .union(.punctuationCharacters)
+        .union(CharacterSet(charactersIn: "“”‘’「」『』《》【】（）()[]—–-…·"))
+
+    private static func strippedForGrounding(_ text: String) -> String {
+        String(text.precomposedStringWithCompatibilityMapping.unicodeScalars.filter {
+            !groundingPunctuation.contains($0)
+        }).lowercased()
+    }
+
+    /// Lightweight scene-grounding check: prevents completely fabricated off-scene characters
+    /// while never falsely dropping valid characters due to trailing ellipses (`……`), quote
+    /// normalization (`‘’` vs `“”`), stitched verbatim sentences, or minor punctuation differences.
+    private static func evidenceMatches(_ quote: String, in sources: [String], normalizedSources: [String],
+                                        joinedNormalized: String, strippedJoined: String? = nil) -> Bool {
         if sources.contains(where: { $0.contains(quote) }) { return true }
         let normQuote = normalizedEvidence(quote)
         guard !normQuote.isEmpty else { return false }
         if normalizedSources.contains(where: { $0.contains(normQuote) }) || joinedNormalized.contains(normQuote) {
             return true
         }
-        // Allow models to quote two verbatim clauses separated by an ellipsis without inventing text.
-        let clauses = normQuote
-            .replacingOccurrences(of: "……", with: "...")
-            .replacingOccurrences(of: "…", with: "...")
-            .components(separatedBy: "...")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard clauses.count > 1, clauses.allSatisfy({ $0.count >= 2 }) else { return false }
-        return clauses.allSatisfy { clause in
-            normalizedSources.contains(where: { $0.contains(clause) }) || joinedNormalized.contains(clause)
+        let targetStripped = strippedJoined ?? strippedForGrounding(joinedNormalized)
+        let quoteStripped = strippedForGrounding(normQuote)
+        if !quoteStripped.isEmpty, targetStripped.contains(quoteStripped) {
+            return true
         }
+        // Split on ellipses AND sentence punctuation so trailing `……` or stitched sentences
+        // from the same turn verify cleanly against the scene without brittle exact-string drops.
+        let segmentSeparators = CharacterSet(charactersIn: "。！？!?\n")
+        let ellipsisPieces = normQuote
+            .replacingOccurrences(of: "……", with: "\n")
+            .replacingOccurrences(of: "…", with: "\n")
+            .replacingOccurrences(of: "...", with: "\n")
+            .components(separatedBy: segmentSeparators)
+            .map { strippedForGrounding($0) }
+            .filter { $0.count >= 3 }
+        if ellipsisPieces.contains(where: { $0.count >= 4 && targetStripped.contains($0) }) {
+            return true
+        }
+        if !ellipsisPieces.isEmpty && ellipsisPieces.allSatisfy({ targetStripped.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     private static func termSharesAnchor(_ term: String, with quote: String) -> Bool {
@@ -183,6 +214,7 @@ extension StoryWorldInference {
         let prose = frame.stage.paragraphs.joined(separator: "\n")
         let normalizedSources = request.publicEvidence.map(normalizedEvidence)
         let joinedNormalized = normalizedSources.joined(separator: " ")
+        let strippedJoined = strippedForGrounding(joinedNormalized)
         var present = frame.stage.present ?? (frame.stage.castHints == nil ? frame.state.present ?? [] : [])
         var activelyPresentIDs = Set<UUID>()
         var explicitlyDepartedIDs = Set<UUID>()
@@ -207,7 +239,8 @@ extension StoryWorldInference {
             guard let data = row as? [String: Any], StoryStagePrivacy.visible(data),
                   let kind = data["kind"] as? String, let quote = data["evidence"] as? String,
                   !quote.isEmpty,
-                  evidenceMatches(quote, in: request.publicEvidence, normalizedSources: normalizedSources, joinedNormalized: joinedNormalized)
+                  evidenceMatches(quote, in: request.publicEvidence, normalizedSources: normalizedSources,
+                                  joinedNormalized: joinedNormalized, strippedJoined: strippedJoined)
             else { continue }
             if kind == "group" { accepted = true; continue }
             if kind == "person", data["present"] as? Bool == false {
@@ -233,39 +266,61 @@ extension StoryWorldInference {
             }
             guard kind == "person", data["present"] as? Bool == true, let raw = data["name"] as? String else { continue }
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.count <= 20, publicText(name), StoryPeople.names(name) == [name] else { continue }
             let isNamed = data["named"] as? Bool == true
-            func attested(_ term: String) -> Bool {
-                guard !term.isEmpty, publicText(term), StoryPeople.names(term) == [term] else { return false }
+            func isValidHandle(_ term: String) -> Bool {
+                !term.isEmpty && term.count <= 20 && publicText(term) && StoryPeople.names(term) == [term]
+            }
+            func attestedInScene(_ term: String) -> Bool {
+                guard isValidHandle(term) else { return false }
                 if quote.contains(term) || termSharesAnchor(term, with: quote) { return true }
-                // Accept a literal term from the offered public evidence (e.g. castHints or summary)
-                // as long as the row's quote is attested in publicEvidence.
                 if request.publicEvidence.contains(where: { $0.contains(term) }) { return true }
-                // For unnamed descriptive handles (e.g. "金发占星师" spanning paragraphs that mention
-                // "金色长发" and "金发紫瞳的占星师"), allow shared-anchor attestation across publicEvidence.
-                if !isNamed {
-                    return request.publicEvidence.contains(where: { termSharesAnchor(term, with: $0) })
-                        || termSharesAnchor(term, with: joinedNormalized)
-                }
-                return false
+                let strippedTerm = strippedForGrounding(term)
+                return !strippedTerm.isEmpty && strippedJoined.contains(strippedTerm)
             }
-            let aliases = (data["aliases"] as? [String] ?? []).filter(attested)
-            guard attested(name) || (!isNamed && !aliases.isEmpty && publicText(name) && StoryPeople.names(name) == [name]) else { continue }
-            let keys = Set(([name] + aliases).map(StoryPeople.key))
-            guard keys.isDisjoint(with: reserved) else { continue }
-            let matches = people.sheets.filter { person in
-                // A shared occupation is not a link between two different
-                // named people. Either an exact name or a disclosed title
-                // that was itself the old card name can establish a link.
-                if data["named"] as? Bool == true {
-                    return keys.contains(StoryPeople.key(person.name)) || StoryPeople.matches(StoryPeople.key(name), person)
-                }
-                return ([person.name] + person.aliases).contains { keys.contains(StoryPeople.key($0)) }
-            }
-            guard matches.count <= 1 else { continue }
-            let previous = matches.first
+            var claimedSheet: StoryCharacterVisualSheet?
             if let claimed = data["id"], !(claimed is NSNull) {
                 guard let key = claimed as? String, let id = UUID(uuidString: key),
-                      request.knownCast[id] != nil, previous?.id == id else { continue }
+                      request.knownCast[id] != nil,
+                      let found = people.sheets.first(where: { $0.id == id }) else { continue }
+                claimedSheet = found
+            }
+            // AI-first trust for unnamed handles (`named == false`) once the row's evidence is grounded
+            // in this turn's prose; keep strict name grounding for brand-new `named == true` characters
+            // so hallucinated proper names remain blocked.
+            if isNamed {
+                let matchesClaimed = claimedSheet.map { StoryPeople.key($0.name) == StoryPeople.key(name) } ?? false
+                guard matchesClaimed || attestedInScene(name) else { continue }
+            }
+            let rawAliases = (data["aliases"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { isValidHandle($0) }
+            let aliases = isNamed ? rawAliases.filter(attestedInScene) : rawAliases
+            let keys = Set(([name] + aliases).map(StoryPeople.key))
+            guard keys.isDisjoint(with: reserved) else { continue }
+            let previous: StoryCharacterVisualSheet?
+            if let claimedSheet {
+                let conflicting = people.sheets.contains { person in
+                    person.id != claimedSheet.id && (
+                        isNamed
+                        ? (keys.contains(StoryPeople.key(person.name)) || StoryPeople.matches(StoryPeople.key(name), person))
+                        : ([person.name] + person.aliases).contains { keys.contains(StoryPeople.key($0)) }
+                    )
+                }
+                guard !conflicting else { continue }
+                previous = claimedSheet
+            } else {
+                let matches = people.sheets.filter { person in
+                    // A shared occupation is not a link between two different
+                    // named people. Either an exact name or a disclosed title
+                    // that was itself the old card name can establish a link.
+                    if isNamed {
+                        return keys.contains(StoryPeople.key(person.name)) || StoryPeople.matches(StoryPeople.key(name), person)
+                    }
+                    return ([person.name] + person.aliases).contains { keys.contains(StoryPeople.key($0)) }
+                }
+                guard matches.count <= 1 else { continue }
+                previous = matches.first
             }
             // Existing protagonist rows can receive public dossier updates and gentle
             // polishing, but cast review never renames the protagonist or creates a duplicate.
@@ -475,10 +530,10 @@ extension StoryWorldInference {
             if identityEvidence.contains(field) {
                 if supported(value, for: actor, evidence: quote, sources: request.publicEvidence) {
                     storyFacts[field.rawValue] = value
-                } else if contextualIdentityFields.contains(field), actor.dossier[field].isEmpty,
+                } else if actor.dossier[field].isEmpty,
                           isValidContextualValue(value, for: field, actor: actor, evidence: quote, sources: request.publicEvidence) {
-                    // Natural contextual judgment (e.g. "她/少女/师兄" -> gender/apparentAge)
-                    // stored as `.inferred` so later explicit revelations can seamlessly refine it.
+                    // Natural contextual judgment (e.g. "她/少女/师兄/半兽人" -> gender/apparentAge/age/species)
+                    // stored as `.inferred` so later explicit revelations or player edits can seamlessly refine it.
                     inferredFacts[field.rawValue] = value
                 }
             } else {

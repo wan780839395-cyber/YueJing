@@ -414,6 +414,7 @@ struct StoryModelConfigSheet: View {
                     switch selectedTab {
                     case .chat:
                         chatRoleTabContent
+                        StoryModelFallbackRoutingCard(role: .chat, appearance: appearance)
                     case .summary:
                         if startingRole == .director || startingRole == .summary {
                             StoryFeatureModelRoutingCard(appearance: appearance, directorOnly: true)
@@ -425,12 +426,14 @@ struct StoryModelConfigSheet: View {
                             hasSavedChatKey: hasSavedChatKey,
                             onChanged: { refreshRoleSummaries() }
                         )
+                        StoryModelFallbackRoutingCard(role: .summary, appearance: appearance)
                     case .image:
                         StoryImageModelConfigCard(
                             appearance: appearance,
                             draftStore: roleDrafts,
                             hasChatModelConfigured: existingConfig != nil
                         )
+                        StoryModelFallbackRoutingCard(role: .image, appearance: appearance)
                     }
                 }
                 .padding(.horizontal, LibraryAppearance.horizontalInset)
@@ -5300,5 +5303,187 @@ private struct StoryAuxiliaryRoleModelTab: View {
         } catch {
             feedbackMessage = (true, "清除失败：\(error.localizedDescription)")
         }
+    }
+}
+
+/// Extensible fallback route card shared across Chat, Summary/Director/Cast, and Image tabs.
+/// Shows a single clean backup slot by default; once configured, reveals "+ 添加下一级备用"
+/// so users can add Backup 2 / Backup 3 on demand while reusing saved profile credentials.
+@MainActor
+private struct StoryModelFallbackRoutingCard: View {
+    let role: StoryModelProfileRole
+    let appearance: LibraryAppearance
+
+    @State private var profiles: [StoryModelProfile] = []
+    @State private var selectedIDs: [UUID] = []
+    @State private var extraSlotVisible = false
+    @State private var imageFallbackOn400 = StoryModelFallbackRouting.imageFallbackOn400()
+    @State private var imageArtisticRetryOn400 = StoryModelFallbackRouting.imageArtisticRetryOn400()
+
+    private var roleTitle: String {
+        switch role {
+        case .chat: return "主对话"
+        case .summary: return "摘要 / 导演 / 人物场记"
+        case .image: return "生图模型"
+        }
+    }
+
+    private var availableProfiles: [StoryModelProfile] {
+        profiles.filter { $0.role == role }
+    }
+
+    private var slotCount: Int {
+        max(1, selectedIDs.count + (extraSlotVisible ? 1 : 0))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.accent)
+                Text("备用路由（自动故障切换）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(appearance.foreground)
+                Spacer(minLength: 4)
+                if !selectedIDs.isEmpty {
+                    Text("已配 \(selectedIDs.count) 级")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                }
+            }
+
+            if availableProfiles.isEmpty {
+                Text("保存至少 2 套「\(roleTitle)」方案后，可在此指定备用路由；主路由遇 429 限流、5xx 异常或超时时自动切换。")
+                    .font(.caption)
+                    .foregroundStyle(appearance.secondary)
+            } else {
+                ForEach(0..<slotCount, id: \.self) { index in
+                    let currentID: UUID? = index < selectedIDs.count ? selectedIDs[index] : nil
+                    let usedElsewhere = Set(selectedIDs.enumerated().compactMap { $0.offset == index ? nil : $0.element })
+                    let options = availableProfiles.filter { !usedElsewhere.contains($0.id) }
+                    HStack(spacing: 8) {
+                        Text(slotCount == 1 ? "备用路由" : "备用 \(index + 1)")
+                            .font(.subheadline)
+                            .foregroundStyle(appearance.foreground)
+                        Spacer(minLength: 8)
+                        Picker(slotCount == 1 ? "备用路由" : "备用 \(index + 1)", selection: Binding<UUID?>(
+                            get: { currentID },
+                            set: { picked in
+                                updateSlot(at: index, to: picked)
+                            }
+                        )) {
+                            Text("不启用").tag(UUID?.none)
+                            ForEach(options) { profile in
+                                Text("\(profile.name) · \(profile.model)").tag(Optional(profile.id))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(appearance.accent)
+                        .accessibilityIdentifier("story.model.fallback.\(role.rawValue).slot\(index)")
+
+                        if index > 0 {
+                            Button {
+                                removeSlot(at: index)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(appearance.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除备用 \(index + 1)")
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                if !selectedIDs.isEmpty && !extraSlotVisible && selectedIDs.count < availableProfiles.count {
+                    Button {
+                        extraSlotVisible = true
+                    } label: {
+                        Label("添加下一级备用", systemImage: "plus.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.model.fallback.\(role.rawValue).addSlot")
+                }
+            }
+
+            if role == .image {
+                Divider().overlay(appearance.edge.opacity(0.6))
+                Toggle("主生图 400 误拦时自动切换备用生图", isOn: $imageFallbackOn400)
+                    .font(.subheadline)
+                    .onChange(of: imageFallbackOn400) { value in
+                        StoryModelFallbackRouting.setImageFallbackOn400(value)
+                    }
+                    .accessibilityIdentifier("story.model.fallback.image.on400")
+                Toggle("400 误拦时自动艺术化换机位重绘", isOn: $imageArtisticRetryOn400)
+                    .font(.subheadline)
+                    .onChange(of: imageArtisticRetryOn400) { value in
+                        StoryModelFallbackRouting.setImageArtisticRetryOn400(value)
+                    }
+                    .accessibilityIdentifier("story.model.fallback.image.artisticRetry")
+            }
+
+            Text(role == .image
+                 ? "自动复用已保存方案密钥；艺术化换机位重绘仅调整景别与美术光影语境，绝不改动角色原定外貌与穿搭。"
+                 : "主路由遇到 429 限流、5xx 服务异常、断连或超时时按顺序自动切换（主对话仅在尚未输出正文前切换，手动取消不触发）。")
+                .font(.caption)
+                .foregroundStyle(appearance.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(appearance.edge.opacity(0.75), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .onAppear { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .storyModelConfigurationDidChange)
+            .receive(on: DispatchQueue.main)) { _ in
+            reload()
+        }
+        .accessibilityIdentifier("story.model.fallback.\(role.rawValue)")
+    }
+
+    private func reload() {
+        profiles = (try? StoryModelVault.listProfiles()) ?? []
+        let validIDs = Set(availableProfiles.map(\.id))
+        let stored = StoryModelFallbackRouting.profileIDs(for: role).filter { validIDs.contains($0) }
+        selectedIDs = stored
+        if stored.isEmpty { extraSlotVisible = false }
+        imageFallbackOn400 = StoryModelFallbackRouting.imageFallbackOn400()
+        imageArtisticRetryOn400 = StoryModelFallbackRouting.imageArtisticRetryOn400()
+    }
+
+    private func updateSlot(at index: Int, to picked: UUID?) {
+        var next = selectedIDs
+        if let picked {
+            if index < next.count {
+                next[index] = picked
+            } else {
+                next.append(picked)
+            }
+            extraSlotVisible = false
+        } else if index < next.count {
+            next.remove(at: index)
+            if next.isEmpty { extraSlotVisible = false }
+        } else {
+            extraSlotVisible = false
+        }
+        selectedIDs = next
+        StoryModelFallbackRouting.setProfileIDs(next, for: role)
+    }
+
+    private func removeSlot(at index: Int) {
+        var next = selectedIDs
+        if index < next.count {
+            next.remove(at: index)
+        }
+        extraSlotVisible = false
+        selectedIDs = next
+        StoryModelFallbackRouting.setProfileIDs(next, for: role)
     }
 }

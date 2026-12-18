@@ -756,4 +756,69 @@ struct StoryWorldInferenceAutomaticTests {
         #expect(byName6["苏青瓷"]?.dossier.presence == .present) // Travelling partner still protected.
         #expect(byName6["陆尘"]?.dossier.presence == .present) // Protagonist still protected.
     }
+
+    @Test func castReviewAcceptsTrailingEllipsisQuoteVariantsStitchedQuotesAndUnnamedCueCoreference() throws {
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+
+        var hero = StoryCharacterVisualSheet(name: "月", isProtagonist: true)
+        hero.dossier.firstSeenTurn = 0
+        let prose1 = """
+        那是洛京书院号称体修第一天才的方盈。她居高临下地朝你抬起下巴，笑道：“要不要上来陪师姐过两招？”
+        左侧树荫下站着一名白衣如雪的年轻女祭司，她一头柔顺的浅亚麻色长发披在肩头。
+        再往右一点，是一位皮肤略带小麦色的姑娘，身着西南雨林特有的短打皮甲，身后探出一条色泽暗红的尻尾。
+        """
+        let stage1 = try StorySceneRecorder.parse(text: prose1, sheets: [hero], settings: settings)
+        var frame1 = StoryWorldFrame(turn: 1, prior: nil, stage: stage1, source: nil, settings: settings)
+        let req1 = try prepare(frame1, [hero], using: settings)
+        let reply1 = """
+        {"cast":[
+            {"name":"方盈","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"那是洛京书院号称体修第一天才的方盈。……‘要不要上来陪师姐过两招？’",
+             "fields":{"gender":"女","appearance":"古铜色肌肤的高马尾体修女子","outfit":"火红束腰短褶与高开叉红裙"}},
+            {"name":"白衣女祭司","named":false,"importance":"major","present":true,"kind":"person",
+             "evidence":"左侧树荫下站着一名白衣如雪的年轻女祭司，她一头柔顺的浅亚麻色长发披在肩头……",
+             "fields":{"gender":"女","appearance":"浅亚麻色长发的清冷女祭司","outfit":"雪白长袍"}},
+            {"name":"西南雨林少女","named":false,"importance":"major","present":true,"kind":"person",
+             "aliases":["皮甲少女"],
+             "evidence":"是一位皮肤略带小麦色的姑娘，身着西南雨林特有的短打皮甲，身后探出一条色泽暗红的尻尾。",
+             "fields":{"gender":"女","species":"半兽族","appearance":"小麦色皮肤、身后探出暗红尻尾的姑娘","outfit":"西南雨林短打皮甲"}},
+            {"name":"江甫","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"江甫归来","fields":{"gender":"男"}}
+        ]}
+        """
+        let res1 = try StoryWorldInference.mergeAutomatic(reply1, for: req1, frame: &frame1, current: [hero])
+        let fang = try #require(res1.delta.sheets.first(where: { $0.name == "方盈" }))
+        let priestess = try #require(res1.delta.sheets.first(where: { $0.name == "白衣女祭司" }))
+        let hunter = try #require(res1.delta.sheets.first(where: { $0.name == "西南雨林少女" }))
+        #expect(fang.dossier.gender == "女")
+        #expect(priestess.dossier.gender == "女")
+        #expect(hunter.dossier.species == "半兽族")
+        #expect(!res1.delta.sheets.contains(where: { $0.name == "江甫" })) // Off-scene hallucination still blocked.
+
+        // Turn 2: prose refers to the unnamed hunter by a new nickname ("皮甲长尾姑娘") without repeating "西南雨林少女".
+        // `knownCast` must still include her visual `cue`, and AI returning her `id` must update in-place without duplicating!
+        let prose2 = "石墩旁那位皮甲长尾姑娘轻笑一声，甩了甩暗红长尾。"
+        let stage2 = try StorySceneRecorder.parse(text: prose2, sheets: res1.delta.sheets, settings: settings)
+        var frame2 = StoryWorldFrame(turn: 2, prior: frame1, stage: stage2, source: nil, settings: settings)
+        let req2 = try prepare(frame2, res1.delta.sheets, using: settings)
+        #expect(req2.knownCast[hunter.id] != nil)
+        #expect(req2.input.contains("西南雨林短打皮甲") || req2.input.contains("暗红尻尾"))
+        let reply2 = """
+        {"cast":[
+            {"id":"\(hunter.id.uuidString)","name":"皮甲长尾姑娘","named":false,"importance":"major","present":true,"kind":"person",
+             "evidence":"石墩旁那位皮甲长尾姑娘轻笑一声，甩了甩暗红长尾。",
+             "fields":{"mood":"兴致勃勃"}}
+        ]}
+        """
+        let res2 = try StoryWorldInference.mergeAutomatic(reply2, for: req2, frame: &frame2, current: res1.delta.sheets)
+        let hunterCards = res2.delta.sheets.filter { $0.id == hunter.id || $0.name == "皮甲长尾姑娘" }
+        #expect(hunterCards.count == 1)
+        let updatedHunter = try #require(hunterCards.first)
+        #expect(updatedHunter.name == "西南雨林少女") // Stable unnamed card name, no flickering.
+        #expect(updatedHunter.aliases.contains("皮甲长尾姑娘")) // New handle absorbed as alias.
+        #expect(updatedHunter.dossier.mood == "兴致勃勃")
+    }
 }
