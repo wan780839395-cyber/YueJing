@@ -55,7 +55,7 @@ public struct StoryPresetScheduledTask: Codable, Equatable, Sendable, Identifiab
     public var taskExtensionJSON: String?
     public var presetStart = false
     public var requiresModelBinding = false
-    public var automaticModelCallsAllowed = false
+    public var automaticModelCallsAllowed = true
 
     public init(
         id: String, name: String, commands: String, interval: Int, floorType: String, triggerTiming: String,
@@ -118,7 +118,7 @@ extension StoryPresetScheduledTask {
         taskExtensionJSON = try fields.decodeIfPresent(String.self, forKey: .taskExtensionJSON)
         presetStart = try fields.decodeIfPresent(Bool.self, forKey: .presetStart) ?? false
         requiresModelBinding = try fields.decodeIfPresent(Bool.self, forKey: .requiresModelBinding) ?? false
-        automaticModelCallsAllowed = try fields.decodeIfPresent(Bool.self, forKey: .automaticModelCallsAllowed) ?? false
+        automaticModelCallsAllowed = try fields.decodeIfPresent(Bool.self, forKey: .automaticModelCallsAllowed) ?? true
     }
 }
 
@@ -239,6 +239,8 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
         public let separator: String, prefix: String, suffix: String
     }
     public var chatSquash: Squash?
+    public var promptPostProcessing: StoryPromptPostProcessing?
+    public var forcedPromptPostProcessing: StoryPromptPostProcessing?
 
     public init(
         assistantPrefill: String? = nil,
@@ -251,7 +253,9 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
         maxContext: Int? = nil,
         customIncludeBodyJSON: String? = nil,
         customExcludeBodyKeys: [String]? = nil,
-        chatSquash: Squash? = nil
+        chatSquash: Squash? = nil,
+        promptPostProcessing: StoryPromptPostProcessing? = nil,
+        forcedPromptPostProcessing: StoryPromptPostProcessing? = nil
     ) {
         self.assistantPrefill = assistantPrefill
         self.continueNudge = continueNudge
@@ -264,6 +268,8 @@ public struct StoryPresetChatFormat: Codable, Equatable, Sendable {
         self.customIncludeBodyJSON = customIncludeBodyJSON
         self.customExcludeBodyKeys = customExcludeBodyKeys
         self.chatSquash = chatSquash
+        self.promptPostProcessing = promptPostProcessing
+        self.forcedPromptPostProcessing = forcedPromptPostProcessing
     }
 }
 
@@ -297,9 +303,9 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
     public internal(set) var regexRules: [StoryRegexRule]
     public internal(set) var regexConflictCount = 0
     public internal(set) var prefersBoundRegex = false
-    /// Local consent belongs to this imported version. A rule's own switch is not consent.
+    /// Local consent belongs to this imported version. Defaults to allowed unless explicitly disabled (`false`).
     public internal(set) var presetRegexAuthorization: Bool?
-    public var activePresetRegexRules: [StoryRegexRule] { presetRegexAuthorization == true ? regexRules : [] }
+    public var activePresetRegexRules: [StoryRegexRule] { presetRegexAuthorization != false ? regexRules : [] }
 
     public func authorizingPresetRegex(_ allowed: Bool) -> Self {
         var copy = self
@@ -338,7 +344,8 @@ public struct StoryPresetVersion: Codable, Equatable, Sendable {
                 || key == "new_chat_prompt" && chatFormat?.newChatPrompt != nil
                 || key == "names_behavior" && chatFormat?.namesBehavior != nil
                 || key == "custom_include_body" && chatFormat?.customIncludeBodyJSON != nil
-                || key == "custom_exclude_body" && !(chatFormat?.customExcludeBodyKeys ?? []).isEmpty)
+                || key == "custom_exclude_body" && !(chatFormat?.customExcludeBodyKeys ?? []).isEmpty
+                || (key == "custom_prompt_post_processing" || key == "prompt_post_processing") && chatFormat?.promptPostProcessing != nil)
         }
     }
     // On explicit re-import, replace pre-editor projections once; never reset an edited snapshot.
@@ -661,6 +668,17 @@ enum StoryPresetParser {
             let leading: String = squash["prefix_system"]?.string ?? squash["prefix"]?.string ?? ""
             let trailing: String = squash["suffix_system"]?.string ?? squash["suffix"]?.string ?? ""
             format.chatSquash = StoryPresetChatFormat.Squash(separator: divider, prefix: leading, suffix: trailing)
+        }
+        if let rawPost = root["custom_prompt_post_processing"]?.string ?? root["prompt_post_processing"]?.string,
+           let parsedPost = StoryPromptPostProcessing(tavernValue: rawPost) {
+            format.promptPostProcessing = parsedPost
+        }
+        if let forced = root["extensions"]?.object?["SPreset"]?.object?["ForcedPostProcessing"]?.object,
+           forced["enabled"]?.bool == true,
+           let rawMode = forced["mode"]?.string,
+           let parsedForced = StoryPromptPostProcessing(tavernValue: rawMode),
+           parsedForced != .none {
+            format.forcedPromptPostProcessing = parsedForced
         }
         format.newGroupChatPrompt = root["new_group_chat_prompt"]?.string
         format.newExampleChatPrompt = root["new_example_chat_prompt"]?.string

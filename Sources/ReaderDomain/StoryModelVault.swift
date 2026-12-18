@@ -20,12 +20,14 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
     public var defaultFrequencyPenalty: Double?
     public var defaultPresencePenalty: Double?
     public var mergeAdjacentSystemMessages = false
+    public var promptPostProcessing: StoryPromptPostProcessing = .none
 
     public init(streamEnabled: Bool = true, firstTokenTimeoutSeconds: Double = 120, totalTimeoutSeconds: Double = 300,
                 contextTurnLimit: Int? = nil, contextWindow: Int? = nil,
                 defaultTemperature: Double? = nil, defaultTopP: Double? = nil,
                 defaultMaxTokens: Int? = nil, defaultFrequencyPenalty: Double? = nil, defaultPresencePenalty: Double? = nil,
                 mergeAdjacentSystemMessages: Bool = false,
+                promptPostProcessing: StoryPromptPostProcessing = .none,
                 protocolSettings: StoryModelProtocolSettings = .init()) {
         self.protocolSettings = protocolSettings
         self.streamEnabled = streamEnabled
@@ -37,6 +39,7 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
         self.defaultMaxTokens = defaultMaxTokens; self.defaultFrequencyPenalty = defaultFrequencyPenalty
         self.defaultPresencePenalty = defaultPresencePenalty
         self.mergeAdjacentSystemMessages = mergeAdjacentSystemMessages
+        self.promptPostProcessing = promptPostProcessing
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +61,7 @@ public struct StoryModelRuntimeSettings: Codable, Equatable, Sendable {
             defaultFrequencyPenalty: try c.decodeIfPresent(Double.self, forKey: .defaultFrequencyPenalty),
             defaultPresencePenalty: try c.decodeIfPresent(Double.self, forKey: .defaultPresencePenalty),
             mergeAdjacentSystemMessages: try c.decodeIfPresent(Bool.self, forKey: .mergeAdjacentSystemMessages) ?? false,
+            promptPostProcessing: try c.decodeIfPresent(StoryPromptPostProcessing.self, forKey: .promptPostProcessing) ?? .none,
             protocolSettings: try c.decodeIfPresent(StoryModelProtocolSettings.self, forKey: .protocolSettings) ?? .init()
         )
     }

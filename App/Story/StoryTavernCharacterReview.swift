@@ -159,6 +159,11 @@ struct StoryTavernCharacterReview: Sendable {
     }
 
     @MainActor func confirm(sessionID: UUID, candidate: StoryReplyCandidate? = nil) async throws {
+        if StoryTavernOpenPermissions.isEnabled() {
+            if case .reply = target { guard candidate != nil else { throw CancellationError() } }
+            guard !Task.isCancelled else { throw CancellationError() }
+            return
+        }
         let ticket = UUID()
         let message: String
         if case .reply = target {

@@ -8,52 +8,64 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "castReviewSharesTheFirstRequestAndKeepsOnePortraitThroughANameReveal"
+      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
+      "name": "allSillyTavernPromptPostProcessingModesTransformMessagesDeterministically"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "prologueCastIndexingRunsOncePerDigestAndRespectsPureTavern"
+      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
+      "name": "presetParserAndRuntimeSettingsPreservePromptPostProcessing"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "pureTavernAndLeanPlayDoNotArmAdditionalSceneRequests"
+      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
+      "name": "globalRegexBridgeLenientWriteAndSillyTavernJSONImportWork"
     },
     {
-      "file": "ReaderDomainTests/StoryPortraitTests.swift",
-      "name": "legacyOffIsPreservedAndLateDossierOnlyQueuesAnIntroducedPerson"
+      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
+      "name": "ecosystemDetectorAndGitHubArchiveFastPathWorkWithFallback"
     },
     {
-      "file": "ReaderDomainTests/StoryPortraitTests.swift",
-      "name": "openingTargetsKnownCompanionsWithoutPromotingSameNameOrLeakingHiddenPeople"
+      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "name": "firstImportAndManualSelectionRespectPresetRegexDecisions"
     },
     {
-      "file": "ReaderDomainTests/StoryPortraitTests.swift",
-      "name": "firstIdentityUsesActualDossierAndSurvivesTimeStyleAndFileLoss"
+      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "name": "presetExtensionsRoundTripWithoutConnectionAuthority"
     },
     {
-      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
-      "name": "aLateAppearanceAloneFinishesTheFirstPortraitWithoutArmingTheBackCatalogue"
+      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "name": "presetTaskScheduleUsesVisibleMessageBoundaries"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
+      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
+      "name": "consoleExtensionNamespaceTopPSentinelAndImageTagShieldingWorkAcrossPresets"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitReadinessRequiresDrawableInformationNotJustAName"
+      "file": "ReaderDomainTests/StoryPresetDirectiveTests.swift",
+      "name": "permissionControlsTheActualWireWithoutChangingInputOrRuleSwitches"
     },
     {
-      "file": "ReaderDomainTests/StoryPeopleTests.swift",
-      "name": "establishedIdentitySurvivesConflictingAnalysisButAppearanceAgeCanChange"
+      "file": "ReaderDomainTests/StoryPresetDirectiveTests.swift",
+      "name": "enhancedPresetKeepsAssistantPrologueGameTagsAndSystemContextBlocksAligned"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "castReviewInfersContextualGenderUpdatesFullDossierPostPortraitAndIndexesPrologueIdempotently"
+      "file": "ReaderDomainTests/StoryPresetDependencyTests.swift",
+      "name": "logUploadIsOnlyANoticeEvenWhenExternalNetworkIsEnabled"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "badRowsDoNotSuppressValidSiblingsAndOnlyUnfinishedActorsReturn"
+      "file": "ReaderDomainTests/StoryPresetDependencyTests.swift",
+      "name": "taskDispatchMatchesHostButtonsBootAndNativeModelGates"
+    },
+    {
+      "file": "ReaderDomainTests/StoryHostAgentRequestTests.swift",
+      "name": "parametersAndURLAreAssertionsOnlyAndBodyIsTheFinalNonStreamingPayload"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernHostPlanTests.swift",
+      "name": "regexChangesRequireCurrentSessionSnapshotAndRepresentableOptions"
+    },
+    {
+      "file": "ReaderDomainTests/StoryTavernLiveImportTests.swift",
+      "name": "helperURLInstallPinsHostModulesAndSharesTranslations"
     }
   ]
 }

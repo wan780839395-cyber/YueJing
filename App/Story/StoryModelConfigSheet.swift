@@ -81,6 +81,7 @@ struct StoryModelConfigSheet: View {
     @State private var streamEnabled = StoryModelRuntimeSettings.default.streamEnabled
     @State private var protocolSettings = StoryModelProtocolSettings()
     @State private var mergeAdjacentSystemMessages = StoryModelRuntimeSettings.default.mergeAdjacentSystemMessages
+    @State private var promptPostProcessing = StoryModelRuntimeSettings.default.promptPostProcessing
     @State private var firstTokenTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.firstTokenTimeoutSeconds)
     @State private var totalTimeoutText = StoryModelConfigSheet.formatDecimal(StoryModelRuntimeSettings.default.totalTimeoutSeconds)
     @State private var contextTurnLimitText: String = ""
@@ -368,6 +369,7 @@ struct StoryModelConfigSheet: View {
                 defaultFrequencyPenalty: freqParsed.value,
                 defaultPresencePenalty: presParsed.value,
                 mergeAdjacentSystemMessages: mergeAdjacentSystemMessages,
+                promptPostProcessing: promptPostProcessing,
                 protocolSettings: protocolSettings
             )
         } else {
@@ -1192,6 +1194,7 @@ struct StoryModelConfigSheet: View {
         protocolSettings = runtime.protocolSettings
         streamEnabled = runtime.streamEnabled
         mergeAdjacentSystemMessages = runtime.mergeAdjacentSystemMessages
+        promptPostProcessing = runtime.promptPostProcessing
         firstTokenTimeoutText = Self.formatDecimal(runtime.firstTokenTimeoutSeconds)
         totalTimeoutText = Self.formatDecimal(runtime.totalTimeoutSeconds)
         contextTurnLimitText = runtime.contextTurnLimit.map(String.init) ?? ""
@@ -1224,7 +1227,8 @@ struct StoryModelConfigSheet: View {
         let turnLabel = runtime.contextTurnLimit.map { "最近 \($0) 幕" } ?? "不限幕数"
         let windowLabel = runtime.contextWindow.map { "窗口 \($0) tokens" } ?? "窗口随预设"
         let mergeLabel = runtime.mergeAdjacentSystemMessages ? " · 合并系统消息" : ""
-        return "\(runtime.protocolSettings.kind.title) · \(streamLabel) · \(timeoutLabel) · \(turnLabel) · \(windowLabel)\(mergeLabel)"
+        let postLabel = runtime.promptPostProcessing != .none ? " · \(runtime.promptPostProcessing.shortLabel)" : ""
+        return "\(runtime.protocolSettings.kind.title) · \(streamLabel) · \(timeoutLabel) · \(turnLabel) · \(windowLabel)\(mergeLabel)\(postLabel)"
     }
 
     private static func parseOptionalDouble(_ raw: String) -> OptionalParseResult<Double> {
@@ -1301,6 +1305,28 @@ struct StoryModelConfigSheet: View {
             }
             .tint(appearance.accent)
             .accessibilityIdentifier("story.model.runtime.mergeSystemMessages")
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("提示词后处理（Prompt Post-Processing）")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(appearance.foreground)
+                    Spacer(minLength: 8)
+                    Picker("提示词后处理", selection: $promptPostProcessing) {
+                        ForEach(StoryPromptPostProcessing.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .tint(appearance.accent)
+                    .accessibilityIdentifier("story.model.runtime.promptPostProcessing")
+                }
+                Text(promptPostProcessing.summary)
+                    .font(.caption2)
+                    .foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             runtimeHairline
             runtimeTimeoutSection(parsed: parsed)

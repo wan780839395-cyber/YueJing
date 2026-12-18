@@ -6,7 +6,7 @@ extension StoryPresetVersion {
     /// Forwarding either sentinel can turn an absent option into a literal
     /// provider value. Explicit body or script overrides are applied later.
     public static let inactivePresetSamplers: [String: [String: Double]] = {
-        let chat: [String: Double] = ["top_k": 0, "seed": -1]
+        let chat: [String: Double] = ["top_k": 0, "top_p": 0, "seed": -1]
         var gemini = chat
         // These neutral controls have no GenerateContent counterpart.
         gemini["min_p"] = 0
@@ -69,6 +69,10 @@ struct StoryRequestParameters {
         }
         let kind = runtime.protocolSettings.kind
         if let preset { body.merge(try preset.inheritedSampling(for: kind)) { _, value in value } }
+        if let localMax = runtime.defaultMaxTokens, localMax > 0,
+           let presetMax = body["max_tokens"] as? NSNumber, presetMax.intValue > localMax {
+            body["max_tokens"] = NSNumber(value: localMax)
+        }
         let format = preset?.chatFormat
         if let effort = format?.reasoningEffort, !["auto", "none", "off", ""].contains(effort.lowercased()) {
             body["reasoning_effort"] = effort

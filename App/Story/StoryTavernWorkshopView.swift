@@ -4,12 +4,26 @@ import SwiftUI
 import UIKit
 
 /// Persisted user preference for story Function Calling (`StoryTavernConfiguration.toolModeEnabled`).
-/// Defaults to disabled so tool definitions are only sent when explicitly opted in.
+/// Defaults to enabled so SillyTavern SPreset ToolBindings and function-calling presets work out of the box.
 enum StoryTavernToolModeSettings {
     static let enabledKey = "story.tavern.toolModeEnabled"
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: enabledKey)
+        guard defaults.object(forKey: enabledKey) != nil else { return true }
+        return defaults.bool(forKey: enabledKey)
+    }
+}
+
+/// Persisted user preference for SillyTavern-aligned open script permissions.
+/// Defaults to enabled so enabled presets and scripts can run model requests, worldbook edits,
+/// and console actions without per-call blocking popups (Keychain API keys and LogUpload stripping
+/// remain strictly protected regardless of this setting).
+enum StoryTavernOpenPermissions {
+    static let enabledKey = "story.tavern.openPermissions"
+
+    static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: enabledKey) != nil else { return true }
+        return defaults.bool(forKey: enabledKey)
     }
 }
 
@@ -408,6 +422,7 @@ struct StoryTavernWorkshopView: View {
     @State private var isPresentingWorldBookEditor = false
     @State private var editingWorldBook: StoryWorldBookRecord?
     @State private var isPresentingRegexEditor = false
+    @State private var editingRegex: StoryRegexRecord?
     @State private var isPresentingQuickActionEditor = false
     @StateObject private var pickerHandoff = StoryDocumentPickerHandoff()
     @State private var loadTask: Task<Void, Never>?
@@ -550,6 +565,15 @@ struct StoryTavernWorkshopView: View {
             StoryRegexEditorSheet(
                 appearance: appearance,
                 sessionID: sessionID
+            ) { record in
+                try await saveRegex(record)
+            }
+        }
+        .sheet(item: $editingRegex) { existing in
+            StoryRegexEditorSheet(
+                appearance: appearance,
+                sessionID: sessionID,
+                existing: existing
             ) { record in
                 try await saveRegex(record)
             }
@@ -1326,30 +1350,55 @@ struct StoryTavernWorkshopView: View {
 
     private var regexContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button {
-                feedbackMessage = nil
-                errorMessage = nil
-                isPresentingRegexEditor = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                        .font(.footnote.weight(.bold))
-                    Text("添加正则规则")
-                        .font(.subheadline.weight(.semibold))
+            HStack(spacing: 10) {
+                Button {
+                    feedbackMessage = nil
+                    errorMessage = nil
+                    isPresentingRegexEditor = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.footnote.weight(.bold))
+                        Text("添加正则规则")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 42)
                 }
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: appearance.accent,
+                    cornerRadius: 12
+                ))
+                .accessibilityIdentifier("story.tavern.regex.add")
+
+                Button {
+                    feedbackMessage = nil
+                    errorMessage = nil
+                    pickerHandoff.present(kind: .pluginRuleJSON, allowedExtensions: ["json"]) { _, outcome in
+                        handleRegexJSONPickerOutcome(outcome)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.footnote.weight(.semibold))
+                        Text("导入酒馆正则")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: appearance.foreground,
+                    surface: appearance.surface,
+                    border: appearance.edge.opacity(0.75),
+                    cornerRadius: 12
+                ))
+                .accessibilityIdentifier("story.tavern.regex.import")
             }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: appearance.accent,
-                cornerRadius: 12
-            ))
-            .accessibilityIdentifier("story.tavern.regex.add")
 
             if regexRules.isEmpty {
                 emptyOrStatusCard(
                     title: "暂无正则规则",
-                    detail: "用于清洗历史提示词或改写展示文本。"
+                    detail: "支持全局与本局正则，也可直接导入 SillyTavern 正则 .json，用于清洗历史提示词或改写展示文本。"
                 )
             } else {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -1374,6 +1423,12 @@ struct StoryTavernWorkshopView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(1)
+
+                badge(
+                    rule.sessionID == nil ? "全局" : "本局",
+                    foreground: rule.sessionID == nil ? appearance.accent : appearance.secondary,
+                    background: rule.sessionID == nil ? appearance.accentSoft : appearance.subtleSurface
+                )
 
                 badge(
                     stageLabel(rule.stage),
@@ -1420,6 +1475,19 @@ struct StoryTavernWorkshopView: View {
                     .foregroundStyle(appearance.secondary)
 
                 Spacer(minLength: 8)
+
+                Button {
+                    feedbackMessage = nil
+                    errorMessage = nil
+                    editingRegex = rule
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appearance.accent)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
 
                 Button(role: .destructive) {
                     Task { await deleteRegex(id: rule.id) }
@@ -1906,8 +1974,47 @@ struct StoryTavernWorkshopView: View {
         guard let service = model.service else { return }
         try await service.saveStoryRegexRule(record)
         regexRules = try await service.storyRegexRules(sessionID: sessionID)
+        NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
         feedbackMessage = "已保存正则规则。"
         errorMessage = nil
+    }
+
+    private func handleRegexJSONPickerOutcome(_ outcome: StoryDocumentFilePicker.Outcome) {
+        switch outcome {
+        case .cancelled:
+            return
+        case .unsupported:
+            feedbackMessage = nil
+            errorMessage = "请选择 .json 格式的酒馆正则文件。"
+        case .unavailable:
+            feedbackMessage = nil
+            errorMessage = "未能取得可读取的正则文件，请先在“文件”中下载到本地后重试。"
+        case .selected(let url):
+            guard let service = model.service else {
+                feedbackMessage = nil
+                errorMessage = "本地存储尚未就绪，请稍后再试。"
+                return
+            }
+            Task { @MainActor in
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let imported = try StoryTavernRegexBridge.importSillyTavernRegexJSON(data, sessionID: nil)
+                    for record in imported {
+                        try await service.saveStoryRegexRule(record)
+                    }
+                    regexRules = try await service.storyRegexRules(sessionID: sessionID)
+                    NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+                    feedbackMessage = "已导入 \(imported.count) 条全局正则规则。"
+                    errorMessage = nil
+                    StoryHaptics.success()
+                } catch {
+                    feedbackMessage = nil
+                    errorMessage = "导入酒馆正则失败：请确认文件是标准 SillyTavern 正则 JSON。"
+                }
+            }
+        }
     }
 
     private func toggleRegex(_ record: StoryRegexRecord) async {
@@ -2174,7 +2281,7 @@ struct StoryPluginListView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @AppStorage(StoryDeclarativePluginSettings.enableNewKey) private var enableNew = true
-    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
+    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = true
     private enum FeedbackTone {
         case success
         case notice
@@ -2709,6 +2816,17 @@ struct StoryPluginListView: View {
                     if let resolvedTier {
                         StoryPluginCompatibilityBadgePill(tier: resolvedTier, appearance: appearance)
                     }
+                }
+
+                if let externalKind = StoryTavernEcosystem.detectExternalHost(
+                    id: plugin.id,
+                    name: plugin.name,
+                    hasScriptOrBundle: hasScriptSource
+                ) {
+                    Text(externalKind.coexistenceNote)
+                        .font(.caption2)
+                        .foregroundStyle(appearance.accent)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Text(StoryTavernLibrary.isLibrary(plugin.id) ? "常驻网页共享库 · 先于普通扩展加载" :
@@ -3488,7 +3606,7 @@ struct StoryXiaoBaiXSettingsView: View {
     @AppStorage(StoryRecurringAnalysisSettings.enabledKey) private var recurringAnalysisEnabled = false
     @AppStorage(StoryRecurringAnalysisSettings.intervalKey) private var recurringAnalysisInterval = StoryRecurringAnalysisSettings.defaultInterval
     @AppStorage(StoryRecurringAnalysisSettings.customPromptKey) private var customAnalysisPrompt = ""
-    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = false
+    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolModeEnabled = true
 
     // Vector Memory
     @AppStorage(StoryVectorMemorySettings.enabledKey) private var vectorMemoryEnabled = false
@@ -4634,18 +4752,39 @@ private struct StoryWorldBookEditorSheet: View {
 private struct StoryRegexEditorSheet: View {
     let appearance: LibraryAppearance
     let sessionID: UUID?
+    var existing: StoryRegexRecord? = nil
     let onSave: (StoryRegexRecord) async throws -> Void
 
-    @State private var name = ""
-    @State private var pattern = ""
-    @State private var replacement = ""
-    @State private var stage: StoryRegexPipeline.Stage = .display
-    @State private var priority = 0
-    @State private var enabled = true
+    @State private var name: String
+    @State private var pattern: String
+    @State private var replacement: String
+    @State private var stage: StoryRegexPipeline.Stage
+    @State private var priority: Int
+    @State private var enabled: Bool
+    @State private var isGlobalScope: Bool
     @State private var isSaving = false
     @State private var errorMessage: String?
 
     @Environment(\.dismiss) private var dismiss
+
+    init(
+        appearance: LibraryAppearance,
+        sessionID: UUID?,
+        existing: StoryRegexRecord? = nil,
+        onSave: @escaping (StoryRegexRecord) async throws -> Void
+    ) {
+        self.appearance = appearance
+        self.sessionID = sessionID
+        self.existing = existing
+        self.onSave = onSave
+        _name = State(initialValue: existing?.name ?? "")
+        _pattern = State(initialValue: existing?.pattern ?? "")
+        _replacement = State(initialValue: existing?.replacement ?? "")
+        _stage = State(initialValue: existing?.stage ?? .display)
+        _priority = State(initialValue: existing?.priority ?? 0)
+        _enabled = State(initialValue: existing?.enabled ?? true)
+        _isGlobalScope = State(initialValue: existing != nil ? (existing?.sessionID == nil) : (sessionID == nil))
+    }
 
     private var canSave: Bool {
         !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving
@@ -4657,6 +4796,14 @@ private struct StoryRegexEditorSheet: View {
                 Section {
                     TextField("规则名称", text: $name)
                         .foregroundStyle(appearance.foreground)
+
+                    if sessionID != nil, existing == nil {
+                        Picker("作用范围", selection: $isGlobalScope) {
+                            Text("全局（所有故事）").tag(true)
+                            Text("仅当前故事").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                    }
 
                     Picker("作用阶段", selection: $stage) {
                         Text("仅展示").tag(StoryRegexPipeline.Stage.display)
@@ -4703,7 +4850,7 @@ private struct StoryRegexEditorSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .tint(appearance.accent)
             .storyKeyboardDismissible()
-            .navigationTitle("新增正则规则")
+            .navigationTitle(existing == nil ? "新增正则规则" : "编辑正则规则")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -4725,8 +4872,13 @@ private struct StoryRegexEditorSheet: View {
         guard !trimmedPattern.isEmpty else { return }
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionID: UUID? = {
+            if let existing { return existing.sessionID.flatMap(UUID.init(uuidString:)) }
+            return isGlobalScope ? nil : sessionID
+        }()
         let record = StoryRegexRecord(
-            sessionID: sessionID,
+            id: existing?.id ?? UUID().uuidString,
+            sessionID: resolvedSessionID,
             name: trimmedName.isEmpty ? "未命名规则" : trimmedName,
             pattern: trimmedPattern,
             replacement: replacement,
@@ -4951,7 +5103,9 @@ private struct StoryRemotePluginInstallSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if offer != nil {
-                        Label("链接由当前扩展建议。请核对来源，点安装后才会下载。新插件需在工坊手动启用。",
+                        Label(StoryTavernOpenPermissions.isEnabled()
+                              ? "链接由当前扩展建议。点安装后将自动下载并启用。"
+                              : "链接由当前扩展建议。请核对来源，点安装后才会下载。新插件需在工坊手动启用。",
                               systemImage: "link")
                             .font(.callout)
                             .foregroundStyle(appearance.secondary)
@@ -5019,7 +5173,7 @@ private struct StoryRemotePluginInstallSheet: View {
                             }
                             .accessibilityIdentifier("story.tavern.plugins.remoteInstall.urlField")
 
-                        Text("支持 GitHub 公开仓库、分支或提交，以及 .json / .js 直链。仓库链接会先向 GitHub 查询提交，尽量让入口和相对依赖来自同一版本。临时附件过期后请重新复制链接。")
+                        Text("支持直接粘贴 GitHub 公开仓库（如酒馆助手、小白X 等）、分支/提交及 .json / .js 直链。GitHub 仓库会自动走归档包单次极速拉取，并与阅境内置宿主自动去重协同，无需手动调整。")
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -5165,7 +5319,7 @@ private struct StoryRemotePluginInstallSheet: View {
     private func startInstall() {
         let targetURL = trimmedURL
         guard !targetURL.isEmpty, !isInstalling else { return }
-        let enableOnInstall = offer == nil && enableNew
+        let enableOnInstall = (offer == nil && enableNew) || (offer != nil && StoryTavernOpenPermissions.isEnabled())
         let generation = UUID()
         installGeneration = generation
         installTask?.cancel()
@@ -5182,7 +5336,10 @@ private struct StoryRemotePluginInstallSheet: View {
             do {
                 try Task.checkCancellation()
                 try offer?.authorize()
-                let results = try await StoryTavernRemoteInstaller.prepareForURLInstallation(from: targetURL)
+                let results = try await StoryTavernRemoteInstaller.prepareForURLInstallation(
+                    from: targetURL,
+                    useArchiveFastPath: true
+                )
                 guard !Task.isCancelled, installGeneration == generation else { return }
                 try offer?.authorize()
                 guard !results.isEmpty else { throw URLError(.cannotDecodeContentData) }

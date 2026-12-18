@@ -42,9 +42,9 @@ struct StoryPresetRoundTripTests {
         #expect(other.summary.id != initial.summary.id && other.summary.name == initial.summary.name)
         #expect(other.presetRegexAuthorization == false && other.activePresetRegexRules.isEmpty)
         try Data(seasonal.replacingOccurrences(of: "first", with: "older").utf8).write(to: file)
-        let legacy = try await reopened.importStoryPreset(from: file)
+        let legacy = try await reopened.importStoryPreset(from: file, allowNewRegex: nil)
         let stillPending = try await reopened.store.storyPreset(id: legacy.summary.id)
-        #expect(stillPending.presetRegexAuthorization == nil && stillPending.activePresetRegexRules.isEmpty)
+        #expect(stillPending.presetRegexAuthorization == nil && stillPending.activePresetRegexRules.map(\.enabled) == [true, false])
         let chosen = try await reopened.storyPresetForPlayerSelection(id: legacy.summary.id, allowNewRegex: true)
         #expect(chosen == stillPending.authorizingPresetRegex(true))
         let readAgain = try await reopened.store.storyPreset(id: chosen.summary.id)
@@ -62,9 +62,10 @@ struct StoryPresetRoundTripTests {
         previous.entries[0].content = "player edit"
         let migrated = try await store.saveStoryPreset(previous)
         #expect(migrated.entries[0].content == "player edit" && migrated.promptExtensionFields == parsed.promptExtensionFields)
-        #expect(migrated.presetRegexAuthorization == nil && migrated.activePresetRegexRules.isEmpty)
+        #expect(migrated.presetRegexAuthorization == nil && migrated.activePresetRegexRules.map(\.enabled) == [true, false])
         #expect(migrated.regexRules.map(\.enabled) == [true, false])
         let denied = try await service.editStoryPreset(migrated.authorizingPresetRegex(false), replacing: migrated)
+        #expect(denied.activePresetRegexRules.isEmpty)
         let allowed = try await service.editStoryPreset(denied.authorizingPresetRegex(true), replacing: denied)
         let switched = try await service.editStoryPreset(allowed, replacing: allowed, selectingOrder: 0)
         #expect(switched.activePresetRegexRules == migrated.regexRules && switched.entries[0].content == "player edit")
@@ -75,9 +76,9 @@ struct StoryPresetRoundTripTests {
         #expect(reimported == switched)
         let untrusted = try StoryPresetParser.parse(saved.exportSillyTavernJSON(), fallbackName: "B")
         #expect(untrusted.summary.name == saved.summary.name && untrusted.summary.id != saved.summary.id)
-        #expect(untrusted.activePresetRegexRules.isEmpty && untrusted.presetRegexAuthorization == nil)
+        #expect(untrusted.presetRegexAuthorization == nil && untrusted.activePresetRegexRules.map(\.enabled) == [true, false])
         let twin = try await store.saveStoryPreset(untrusted)
-        #expect(twin.activePresetRegexRules.isEmpty)
+        #expect(twin.activePresetRegexRules.map(\.enabled) == [true, false])
         let revoked = try await service.editStoryPreset(saved.authorizingPresetRegex(false), replacing: saved)
         let afterCommand = try await reopened.updateStoryPresetEntryEnabled(presetID: saved.summary.id,
                                                                           identifier: "lamp", enabled: true)
@@ -320,7 +321,7 @@ struct StoryPresetRoundTripTests {
         #expect(preset.scheduledTasks.map(\.id) == ["white", "helper"])
         let task = try #require(preset.scheduledTasks.first)
         let helper = try #require(preset.scheduledTasks.last)
-        #expect(task.requiresModelBinding && task.assignedProfileID == nil && !task.automaticModelCallsAllowed)
+        #expect(task.requiresModelBinding && task.assignedProfileID == nil && task.automaticModelCallsAllowed)
         #expect(task.presetStart && task.taskExtensionJSON?.contains("temperature") == true)
         #expect(helper.disabled && helper.helperScriptJSON?.contains("payload") == true)
         let helperExport = try StoryCustomScheduledTaskStore.exportTaskJSON(helper)
@@ -342,7 +343,7 @@ struct StoryPresetRoundTripTests {
         let imported = try StoryPresetParser.parse(bytes, fallbackName: "Fixture")
         #expect(imported.scheduledTasks.first?.interval == 12)
         #expect(imported.scheduledTasks.first?.requiresModelBinding == true)
-        #expect(imported.scheduledTasks.first?.automaticModelCallsAllowed == false)
+        #expect(imported.scheduledTasks.first?.automaticModelCallsAllowed == true)
     }
 
     @Test func presetTaskScheduleUsesVisibleMessageBoundaries() {
@@ -359,6 +360,8 @@ struct StoryPresetRoundTripTests {
         #expect(!task.isDue(after: [a, b]))
         task.interval = 2
         task.requiresModelBinding = true
+        #expect(task.isDue(after: [a, b]))
+        task.automaticModelCallsAllowed = false
         #expect(!task.isDue(after: [a, b]))
         task.assignedProfileID = UUID()
         #expect(!task.isDue(after: [a, b]))
@@ -523,5 +526,59 @@ struct StoryPresetRoundTripTests {
                                                        text: "a", placement: .narration, depth: 1)
         #expect(preview.text == older.text)
         #expect(preview.trace.map(\.outcome) == [.replaced, .replaced, .invalidPattern, .disabled])
+    }
+
+    @Test func consoleExtensionNamespaceTopPSentinelAndImageTagShieldingWorkAcrossPresets() throws {
+        let raw = #"""
+        {"temperature":1,"top_p":0,"top_k":0,"seed":-1,"openai_max_tokens":200000,
+         "prompts":[{"identifier":"main","role":"system","content":"Wrap reply in <content>."},
+                    {"identifier":"chatHistory","marker":true}],
+         "prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}],
+         "extensions":{
+           "transam_console":{"deepThink":false,"panel":"open"},
+           "regex_scripts":[{"id":"strip","scriptName":"清理括号与外层标签","findRegex":"/<\\/?content>|\\[[^\\]]*\\]/g","replaceString":"","placement":[2],"markdownOnly":true}]}}
+        """#
+        var preset = try StoryPresetParser.parse(Data(raw.utf8), fallbackName: "ConsolePreset")
+        #expect(preset.summary.canSelect)
+        #expect(preset.promptExtensionsForHost["transam_console"] != nil)
+        try preset.applyPromptExtensionChanges(["transam_console": ["deepThink": true, "panel": "open"]])
+        let exported = String(decoding: try preset.exportSillyTavernJSON(), as: UTF8.self)
+        #expect(exported.contains("transam_console") && exported.contains(#""deepThink":true"#))
+
+        // top_p == 0 sentinel is omitted on both chat and gemini; max_tokens clamps to explicit local ceiling.
+        var chatRuntime = StoryModelRuntimeSettings(protocolSettings: .init(kind: .chat))
+        chatRuntime.defaultMaxTokens = 16384
+        let chatParams = try StoryRequestParameters(runtime: chatRuntime, preset: preset)
+        var chatBody: [String: Any] = [:]
+        chatParams.apply(to: &chatBody)
+        #expect(chatBody["top_p"] == nil && chatBody["top_k"] == nil && chatBody["seed"] == nil)
+        #expect((chatBody["max_tokens"] as? NSNumber)?.intValue == 16384)
+
+        let geminiParams = try StoryRequestParameters(runtime: .init(protocolSettings: .init(kind: .gemini)), preset: preset)
+        var geminiBody: [String: Any] = [:]
+        geminiParams.apply(to: &geminiBody)
+        #expect(geminiBody["top_p"] == nil && (geminiBody["max_tokens"] as? NSNumber)?.intValue == 200000)
+
+        // Preset display regexes strip <content> and stray brackets while preserving YueJing [img: ...] markers.
+        let pipeline = StoryRegexPipeline().addingPresetRules(preset.activePresetRegexRules)
+        let sample = "<content>夜雨打在青石巷口。[旁白删掉]\n[img: 青衣剑客撑油纸伞立于雨夜长街，灯笼微光映水洼]</content>"
+        let rendered = pipeline.displayText(sample, depth: 0)
+        #expect(!rendered.contains("<content>") && !rendered.contains("[旁白删掉]"))
+        #expect(rendered.contains("[img: 青衣剑客撑油纸伞立于雨夜长街，灯笼微光映水洼]"))
+
+        // Pure tavern + browser-processed presets still receive inline illustration guidance when allowed.
+        let cast = StoryCast(playerName: "旅人", characterName: "守门人", isPureTavern: true)
+        let session = StorySession(id: UUID(), bookID: "", versionID: "", bookTitle: "测试", roleKind: .original,
+                                   roleName: "旅人", premise: "雨夜", opening: "", presetID: preset.summary.id,
+                                   createdAt: Date(), profile: cast.applying(to: .init()))
+        let config = StoryModelConfiguration(endpoint: try #require(URL(string: "https://fixture.invalid/v1/chat/completions")), model: "test")
+        var tavern = StoryTavernConfiguration()
+        tavern.illustrationMode = .inline
+        tavern.allowIllustrationInPureTavern = true
+        tavern.requiresBrowserProcessing = true
+        let draft = try StoryGenerationBuilder.prepare(session: session, turns: [], preset: preset, action: "推开木门",
+                                                       configuration: config, tavern: tavern)
+        #expect(draft.usesInlineCinema)
+        #expect(draft.messages.contains { $0.role == "system" && $0.content.contains("[img:") && $0.content.contains("<content>") })
     }
 }

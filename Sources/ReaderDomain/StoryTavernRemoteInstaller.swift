@@ -890,11 +890,38 @@ public enum StoryTavernRemoteInstaller {
 
     public static func defaultFetch(_ url: URL) async throws -> Data {
         guard isWebURL(url) else { throw URLError(.badURL) }
-        try Task.checkCancellation()
+        let retryDelays: [UInt64] = [400_000_000, 1_200_000_000]
+        var lastError: Error?
+        for attempt in 0...retryDelays.count {
+            try Task.checkCancellation()
+            do {
+                return try await fetchOnce(url)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                let retryable: Bool = {
+                    if let fetchErr = error as? StoryPluginRemoteFetchError,
+                       case let .httpStatus(code, _) = fetchErr {
+                        return code == 429 || (500...599).contains(code)
+                    }
+                    if let urlErr = error as? URLError {
+                        return [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(urlErr.code)
+                    }
+                    return false
+                }()
+                lastError = error
+                guard retryable, attempt < retryDelays.count else { throw error }
+                try await Task.sleep(nanoseconds: retryDelays[attempt])
+            }
+        }
+        throw lastError ?? URLError(.unknown)
+    }
+
+    private static func fetchOnce(_ url: URL) async throws -> Data {
         var req = URLRequest(url: url)
         req.timeoutInterval = 60
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json, text/javascript, text/plain, */*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("application/json, text/javascript, text/plain, application/zip, */*;q=0.8", forHTTPHeaderField: "Accept")
         let (bytes, response) = try await publicDownloads.bytes(for: req)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else {

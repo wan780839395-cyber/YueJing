@@ -1203,7 +1203,7 @@ struct StoryPresetDetailView: View {
                     .foregroundStyle(appearance.foreground)
                     .lineLimit(1)
 
-                Text(rule.enabled ? (version.presetRegexAuthorization == true ? "启用" : "未授权") : "停用")
+                Text(rule.enabled ? (version.presetRegexAuthorization != false ? "启用" : "已禁用正则") : "停用")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(rule.enabled ? appearance.accent : appearance.secondary)
                     .padding(.horizontal, 6)

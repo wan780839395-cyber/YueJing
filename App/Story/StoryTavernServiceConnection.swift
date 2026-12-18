@@ -80,6 +80,9 @@ enum StoryTavernServiceConnection {
         } else {
             prompt += "\n\n没有请求正文。"
         }
+        if StoryTavernOpenPermissions.isEnabled() {
+            return !Task.isCancelled
+        }
         let requestID = UUID()
         let message = prompt
         return await withTaskCancellationHandler {

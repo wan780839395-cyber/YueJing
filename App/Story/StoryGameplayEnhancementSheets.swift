@@ -8027,6 +8027,14 @@ struct StoryTaskJSWebViewRepresentable: UIViewRepresentable {
                 payload["impersonation_prompt"] = format.impersonationPrompt
                 payload["continue_nudge_prompt"] = format.continueNudge
             }
+            let effectivePostProcessing = StoryPromptPostProcessing.resolve(
+                presetForced: preset.chatFormat?.forcedPromptPostProcessing,
+                presetDefault: preset.chatFormat?.promptPostProcessing,
+                runtime: runtime?.promptPostProcessing ?? .none
+            )
+            if effectivePostProcessing != .none {
+                payload["custom_prompt_post_processing"] = effectivePostProcessing.rawValue
+            }
             payload["openai_max_context"] = budget?.context
             payload["openai_max_tokens"] = budget?.response
             if meta.source == "makersuite" {

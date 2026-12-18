@@ -142,6 +142,48 @@
       "url": "https://registry.npmjs.org/js-sha256/-/js-sha256-0.11.1.tgz",
       "group": "lib"
     },
+    "marked": {
+      "version": "15.0.7",
+      "integrity": "sha512-dgLIeKGLx5FwziAnsk4ONoGwHwGPJzselimvlVskE9XLN4Orv9u2VA3GWw/lYUqjfA0rUT/6fqKwfZJapP9BEg==",
+      "url": "https://registry.npmjs.org/marked/-/marked-15.0.7.tgz",
+      "group": "lib"
+    },
+    "json5": {
+      "version": "2.2.3",
+      "integrity": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==",
+      "url": "https://registry.npmjs.org/json5/-/json5-2.2.3.tgz",
+      "group": "lib"
+    },
+    "zod": {
+      "version": "3.24.2",
+      "integrity": "sha512-lY7CDW43ECgW9u1TcT3IoXHflywfVqDYze4waEz812jR/bZ8FHDsl7pFQoSZTz5N+2NqRXs8GBwnAwo3ZNxqhQ==",
+      "url": "https://registry.npmjs.org/zod/-/zod-3.24.2.tgz",
+      "group": "lib"
+    },
+    "jszip": {
+      "version": "3.10.1",
+      "integrity": "sha512-xXDvecyTpGLrqFrvkrUSoxxfJI5AH7U8zxxtVclpsUtMCq4JQ290LY8AW5c7Ggnr/Y/oK+bQMbqK2qmtk3pN4g==",
+      "url": "https://registry.npmjs.org/jszip/-/jszip-3.10.1.tgz",
+      "group": "lib"
+    },
+    "dayjs": {
+      "version": "1.11.13",
+      "integrity": "sha512-oaMBel6gjolK862uaPQOVTA7q3TZhuSvuMQAAglQDOWYO9A91IrAOUJEyKVlqJlHE0vq5p5UXxzdPfMH/x6xNg==",
+      "url": "https://registry.npmjs.org/dayjs/-/dayjs-1.11.13.tgz",
+      "group": "lib"
+    },
+    "react": {
+      "version": "18.3.1",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "url": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "group": "lib"
+    },
+    "react-dom": {
+      "version": "18.3.1",
+      "integrity": "sha512-5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==",
+      "url": "https://registry.npmjs.org/react-dom/-/react-dom-18.3.1.tgz",
+      "group": "lib"
+    },
     "jquery": {
       "version": "3.7.1",
       "integrity": "sha512-m4avr8yL8kmFN8psrbFFFmB/If14iN5o9nw/NgnnM+kybDJpRsAynV2BsfpTYrTRysYUdADVD7CkUUizgkpLfg==",
@@ -240,12 +282,12 @@
     }
   },
   "sha256": {
-    "YueJingTavernCore.js": "eedbb843fac2513a03594d550f04e5ea0461fcfbfdaa70c215092b9a95885a22",
-    "YueJingTavernLib.js": "605d1c30d84c63ae9e907f838f262b554cad7609f0e8347e3e6eaf4dabaeea52",
+    "YueJingTavernCore.js": "6147fde1776ba0d51aefbcebd4f411b48cd3d4b757118bb4de92e7d78a5b4eac",
+    "YueJingTavernLib.js": "075d7624b2a192130ae6ad24da84459e6fe34923afc61bd114fe9729a28ea7a5",
     "YueJingTavernHL.js": "478d28fa3dcb2a715263a84f9ee4882e4f4b2ecae3ac42e142f69e7e23e52583",
     "YueJingTavernUI.js": "0ed99bb71d11e7a7897f6452d7e8438b516e6f57bed0938ce439faa49da8a453",
     "YueJingTavernTokens.js": "804203ea6dd485ccde6395d9997308a70731a779b1541f12235ace2039389645",
     "YueJingTavernFrames.json": "e0b8d445294e00784335e36c16a8853f0ad1343e5a619807dbd6aecc5615c273",
-    "YueJingTavern-LICENSE.txt": "1258e328711e21be57f7e4f8b032b25d93278cbca461a3e0d2ea3f6e87bced7f"
+    "YueJingTavern-LICENSE.txt": "dc74ee2895c3288ac98b08a2210826f1f45986a3ea04ca01947b186e1b3b9d73"
   }
 }

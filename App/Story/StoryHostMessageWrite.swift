@@ -102,6 +102,9 @@ struct StoryInlineMessageChange: Equatable, Sendable {
 
     @MainActor
     private func confirm(_ original: StoryTurn) async -> Bool {
+        if StoryTavernOpenPermissions.isEnabled() {
+            return !Task.isCancelled
+        }
         let ticket = UUID()
         let side = write.isUser ? "玩家发言（同一发言的候选共用）" : "当前回复"
         let before = String(decoding: write.previous, as: UTF8.self)

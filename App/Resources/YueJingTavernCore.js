@@ -90,7 +90,7 @@
 // Factories are closures. No eval, script fetch or extension-supplied source enters the bank.
 (function (root) {
   if (root.__yjTavernLibraries) return;
-  const aliases = {lodash:'_', DiffMatchPatch:'diff_match_patch', yaml:'YAML'};
+  const aliases = {lodash:'_', DiffMatchPatch:'diff_match_patch', yaml:'YAML', Zod:'zod'};
   const entries = new Map();
   const publicNames = new Set();
   const has = key => entries.has(key);

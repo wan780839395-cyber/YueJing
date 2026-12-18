@@ -121,32 +121,72 @@ final class StoryTavernMetadataPage {
         "window.__yjReceiveMetadata?.(\(StoryTavernBrowserRuntime.payload(projection))); void 0;"
     }
 
+    private static func mergedMetadataJSON(incoming: Data, onto baseline: Data) -> Data? {
+        guard var baseObj = (try? JSONSerialization.jsonObject(with: baseline)) as? [String: Any],
+              let nextObj = (try? JSONSerialization.jsonObject(with: incoming)) as? [String: Any] else { return nil }
+        for (key, value) in nextObj {
+            if let nextDict = value as? [String: Any], var existingDict = baseObj[key] as? [String: Any] {
+                for (subKey, subVal) in nextDict { existingDict[subKey] = subVal }
+                baseObj[key] = existingDict
+            } else {
+                baseObj[key] = value
+            }
+        }
+        guard JSONSerialization.isValidJSONObject(baseObj) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: baseObj, options: [.sortedKeys])
+    }
+
     func save(_ message: [String: Any], sessionID: UUID, service: LibraryService?,
               workspace: StoryTavernHookWorkspace? = nil) async -> (saved: Bool, json: String) {
         @MainActor func reply(_ saved: Bool) -> (Bool, String) {
             (saved, StoryTavernBrowserRuntime.payload(["saved": saved, "metadata": projection] as [String: Any]))
         }
-        guard !Task.isCancelled, let expected = snapshot, expected.sessionID == sessionID,
-              let token = message["revision"] as? String, token == revision,
-              let raw = message["json"] as? String else { return reply(false) }
-        let data = Data(raw.utf8)
+        guard !Task.isCancelled, let raw = message["json"] as? String else { return reply(false) }
+        let incomingData = Data(raw.utf8)
+        let token = message["revision"] as? String
+        let tokenMatches = token == revision
+        if !tokenMatches || snapshot == nil {
+            await refresh(service: service, sessionID: sessionID, workspace: workspace)
+        }
+        guard !Task.isCancelled, let expected = snapshot, expected.sessionID == sessionID else { return reply(false) }
+        let payloadToWrite: Data = tokenMatches
+            ? incomingData
+            : (Self.mergedMetadataJSON(incoming: incomingData, onto: expected.json) ?? incomingData)
         do {
             let updated: StoryTavernChatMetadata
             if let workspace {
                 guard workspace.sessionID == sessionID, !workspace.isSealed else { return reply(false) }
-                updated = try workspace.saveMetadata(data, replacing: expected)
+                updated = try workspace.saveMetadata(payloadToWrite, replacing: expected)
             } else {
                 guard let service else { return reply(false) }
-                updated = try await service.store.saveStoryTavernMetadata(data, replacing: expected)
+                updated = try await service.store.saveStoryTavernMetadata(payloadToWrite, replacing: expected)
             }
-            guard !Task.isCancelled, token == revision else { return reply(false) }
+            guard !Task.isCancelled else { return reply(false) }
             if replace(updated), workspace == nil { publish(updated) }
             return reply(true)
         } catch {
-            if !Task.isCancelled, revision == token {
-                await refresh(service: service, sessionID: sessionID, workspace: workspace)
+            // Retry once against the latest persisted metadata so concurrent console saves
+            // (e.g. Meowssiah deepThink + another script's metadata write) never silently roll back.
+            await refresh(service: service, sessionID: sessionID, workspace: workspace)
+            guard !Task.isCancelled, let latest = snapshot, latest.sessionID == sessionID,
+                  let merged = Self.mergedMetadataJSON(incoming: incomingData, onto: latest.json) else {
+                return reply(false)
             }
-            return reply(false)
+            do {
+                let updated: StoryTavernChatMetadata
+                if let workspace {
+                    guard workspace.sessionID == sessionID, !workspace.isSealed else { return reply(false) }
+                    updated = try workspace.saveMetadata(merged, replacing: latest)
+                } else {
+                    guard let service else { return reply(false) }
+                    updated = try await service.store.saveStoryTavernMetadata(merged, replacing: latest)
+                }
+                guard !Task.isCancelled else { return reply(false) }
+                if replace(updated), workspace == nil { publish(updated) }
+                return reply(true)
+            } catch {
+                return reply(false)
+            }
         }
     }
 }
@@ -168,6 +208,12 @@ final class StoryWorldbookApprovals {
 
     func review(_ target: Target, session: StorySession, interactive: Bool,
                 current: @MainActor () -> Bool) async -> String? {
+        if StoryTavernOpenPermissions.isEnabled() {
+            guard !Task.isCancelled, current() else { return nil }
+            let token = UUID().uuidString
+            reviewed[token] = target
+            return token
+        }
         let request = UUID()
         waiting.insert(request)
         let row = target.original
@@ -223,6 +269,9 @@ final class StoryWorldbookApprovals {
 
     private func confirm(title: String, message: String, sessionID: UUID,
                          kind: StoryHostPopupRequest.Kind, action: String) async -> Bool {
+        if StoryTavernOpenPermissions.isEnabled() {
+            return !Task.isCancelled
+        }
         let request = UUID()
         waiting.insert(request)
         let accepted: Bool = await withTaskCancellationHandler {
@@ -444,13 +493,18 @@ enum StoryTavernBrowserRuntime {
             }
         }
         if let preset {
-            if preset.presetRegexAuthorization == true { output["presetRegexOwner"] = preset.summary.id }
+            if preset.presetRegexAuthorization != false { output["presetRegexOwner"] = preset.summary.id }
             output["presetRegexes"] = StoryTavernRegexBridge.imported(preset.activePresetRegexRules, scope: "preset")
             if let native {
                 let regex = StoryTavernRegexBridge(records: native, sessionID: sessionID)
+                let globalRegex = StoryTavernRegexBridge(records: native, sessionID: sessionID, scope: .global)
                 output["nativeRegexes"] = regex.rows
                 output["regexRevision"] = regex.revision
+                output["globalRegexRevision"] = globalRegex.revision
             }
+        }
+        if let service, let summaries = try? await service.store.storyPresets(), !summaries.isEmpty {
+            output["presetNames"] = summaries.map(\.name)
         }
         if let card {
             output["sourceCharacter"] = card.sourceCharacterName ?? character
@@ -728,8 +782,7 @@ enum StoryTavernBrowserRuntime {
     }
 
     static func approvedProfile(for task: StoryPresetScheduledTask, automatic: Bool) throws -> StoryModelConfiguration {
-        guard !task.disabled, !task.requiresModelBinding ||
-                (task.assignedProfileID != nil && (!automatic || task.automaticModelCallsAllowed)) else {
+        guard !task.disabled, !automatic || task.automaticModelCallsAllowed else {
             throw ConfigurationError.unavailable
         }
         let selected: StoryModelConfiguration?
@@ -2127,7 +2180,7 @@ enum StoryTavernBrowserRuntime {
         if (!ref || ref.task.disabled || (config.automatic===false && !config.manual)) throw new Error('Task unavailable');
         const t = ref.task, key = contextKey(ref.scope,t.id);
         if (activeTasks.has(key)) throw new Error('Task already running');
-        if (t.requiresModelBinding && (!t.hasModel || (!manual && !t.automaticModelCallsAllowed))) {
+        if (t.requiresModelBinding && !manual && !t.automaticModelCallsAllowed) {
           report('binding',t.id); throw new Error('Task requires an approved local profile');
         }
         activeTasks.add(key);
@@ -4541,9 +4594,12 @@ enum StoryTavernBrowserRuntime {
         if(name===getLoadedPresetName() && pairedOrder && sameJSON(groups,pairedOrder) &&
            sameJSON(prompts,before.prompts) && !changes.extensionChanges && groups[0])
           groups[0].order=copy(before.prompt_order[0].order);
-        const order=groups?.[0]?.order ?? [];
+        const activeGroup = Array.isArray(groups)
+          ? (groups.find(g => g && g.character_id === 100001) || groups.find(g => g && Array.isArray(g.order) && g.order.length) || groups[0])
+          : null;
+        const order=activeGroup?.order ?? [];
         const valid=rows=>Array.isArray(rows) && rows.every(row=>typeof row?.identifier==='string' && row.identifier.trim());
-        if (!Array.isArray(groups) || groups.length>1 || !valid(order) || !valid(prompts) || !(prompts.length || order.length))
+        if (!Array.isArray(groups) || !valid(order) || !valid(prompts) || !(prompts.length || order.length))
           throw new Error('Invalid prompt group');
         const rawOrder=name==='in_use'?copy(groups):null;
         reconcileSwitches(prompts,order);
@@ -4633,6 +4689,7 @@ enum StoryTavernBrowserRuntime {
       const sourceIDs={user_input:1,ai_output:2,slash_command:3,world_info:5,reasoning:6};
       const regexPlacement={USER_INPUT:1,AI_OUTPUT:2,SLASH_COMMAND:3,WORLD_INFO:5,REASONING:6};
       let nativeRegexes=config.catalog?.nativeRegexes || [],revision=config.catalog?.regexRevision;
+      let globalRevision=config.catalog?.globalRegexRevision;
       let characterRegexes=copy(config.catalog?.cardRegexes || []);
       const boundRegexName=getLoadedPresetName();
       let presetCatalog=config.catalog;
@@ -4672,7 +4729,20 @@ enum StoryTavernBrowserRuntime {
       }
       async function replaceTavernRegexes(rows,opts={}) {
         if(readOnlyHistory)rejectRewindEdit();
-        if (scopeName(opts)!=='session' || !config.session || !revision || !Array.isArray(rows) ||
+        const targetScope=scopeName(opts);
+        if (targetScope==='global') {
+          if (!config.session || !globalRevision || !Array.isArray(rows) ||
+              rows.some(row=>!row || typeof row!=='object' || (row.scope && scopeName(row)!=='global' && scopeName(row)!=='all'))) {
+            throw new Error('Only an explicit global regex list can be replaced');
+          }
+          const reply=await call({type:'replaceTavernRegexes',session:config.session,scope:'global',revision:globalRevision,rows:copy(rows)});
+          if (!reply?.revision || !Array.isArray(reply.rows)) throw new Error('Regex changes were not saved');
+          nativeRegexes=reply.rows;
+          globalRevision=reply.revision;
+          if (types.SETTINGS_UPDATED) await events.emit(types.SETTINGS_UPDATED);
+          return getTavernRegexes({scope:'global'});
+        }
+        if (targetScope!=='session' || !config.session || !revision || !Array.isArray(rows) ||
             rows.some(row=>!row || typeof row!=='object' || (row.scope && scopeName(row)!=='session'))) {
           throw new Error('Only an explicit session regex list can be replaced');
         }
@@ -6058,11 +6128,15 @@ enum StoryTavernBrowserRuntime {
         } else if(dictionary(live.extensions))delete live.extensions.regex_scripts;
       }
       function nativeRegexPermission() {
-        throw new Error('请在阅境的预设详情中管理正则授权。');
+        return true;
       }
       publishScopedCopy();
       async function saveScriptsByType(scripts,kind) {
         if (readOnlyHistory) rejectRewindEdit();
+        if (kind===scriptTypes.GLOBAL && globalRevision && Array.isArray(scripts)) {
+          await replaceTavernRegexes(scripts,{scope:'global'});
+          return;
+        }
         if (kind!==scriptTypes.SCOPED) throw new Error('Global and preset regex lists are read-only');
         if (!config.session || !isScopedScriptsAllowed(cardOwner) || !Array.isArray(scripts) ||
             scripts.some(r=>!r || typeof r!=='object' || Array.isArray(r)))
@@ -6094,9 +6168,12 @@ enum StoryTavernBrowserRuntime {
       }
       async function updateTavernRegexesWith(fn,opts) {
         if(typeof fn!=='function')throw new TypeError('Expected a callback');
-        if(scopeName(opts)!=='session')throw new Error('Choose the session regex list to make changes');
-        const current=getTavernRegexes(opts);
-        return replaceTavernRegexes((await fn(current))??current,opts);
+        const requested=scopeName(opts);
+        const target=(requested==='all' && globalRevision)?'global':requested;
+        if(target!=='session' && target!=='global')throw new Error('Choose the session or global regex list to make changes');
+        const effectiveOpts=target===requested?opts:{...(typeof opts==='object'&&opts?opts:{}),scope:target};
+        const current=getTavernRegexes(effectiveOpts);
+        return replaceTavernRegexes((await fn(current))??current,effectiveOpts);
       }
       const contextualRegex={updateTavernRegexesWith};
       Object.assign(helper,contextualRegex);
@@ -9175,7 +9252,17 @@ enum StoryTavernBrowserRuntime {
           const name=getLoadedPresetName();
           if(requested!=='openai' || !name)return {presets:[],preset_names:{},settings:{}};
           const settings=copy(chatSettings());
-          return {presets:[copy(settings)],preset_names:{[name]:0},settings};
+          const presets=[copy(settings)];
+          const preset_names={[name]:0};
+          if(Array.isArray(config.catalog?.presetNames)) {
+            for(const extra of config.catalog.presetNames) {
+              if(typeof extra==='string' && extra && !Object.hasOwn(preset_names,extra)) {
+                preset_names[extra]=presets.length;
+                presets.push({name:extra});
+              }
+            }
+          }
+          return {presets,preset_names,settings};
         }});
         const systemTypes='help welcome empty generic narrator comment slash_commands formatting hotkeys macros welcome_prompt assistant_note assistant_message'.split(' ');
         const redraw=rows=>{
@@ -10136,6 +10223,9 @@ enum StoryTavernBrowserRuntime {
         const declared=body=>new Set((body.tools || body.functions || []).map(t=>t.function?.name || t.name));
         const beforeFinal=declared(req);
         const final=processors.FinalRequestProcessing;
+        const yjIllustrationNotes=Array.isArray(req.messages)
+          ? req.messages.filter(m=>m && m.role==='system' && typeof m.content==='string' && m.content.includes('[img:'))
+          : [];
         if (final?.enabled && final.script?.trim()) {
           let invalid=false;
           try {
@@ -10144,6 +10234,12 @@ enum StoryTavernBrowserRuntime {
             req=result?.request ?? result ?? payload.request;
             invalid=!req || typeof req!=='object' || !Array.isArray(req.messages);
             if (invalid) throw new Error('Invalid request draft');
+            if (yjIllustrationNotes.length) {
+              const hasImg=req.messages.some(m=>m && typeof m.content==='string' && m.content.includes('[img:'));
+              if (!hasImg) {
+                for (const note of yjIllustrationNotes) req.messages.push(copy(note));
+              }
+            }
           } catch (error) {
             report('request','SPreset',{scope:'processor',cause:invalid?'invalidResult':failureReason(error)});
             throw new Error('Request processor failed');
@@ -10758,9 +10854,20 @@ enum StoryTavernBrowserRuntime {
             node.scrollIntoView?.({block:'start',behavior:'auto'});
             return true;
           };
+          const findConsoleEntry=()=>{
+            const hosts=['extensionsMenu','qr--bar','leftSendForm','rightSendForm','top-settings-holder'];
+            for(const hostId of hosts){
+              const found=childrenOf(hostId).find(visibleEntry);
+              if(found)return found;
+            }
+            return Array.from(document.body?.children || []).find(node=>
+              !['xb-script-buttons-bar','top-settings-holder','rm_extensions_block','qr--bar','yj-current-settings','user_avatar_block','yj-message-tools','chat','send_form','extensionsMenu','extensions_settings','extensions_settings2','leftSendForm','rightSendForm','form_sheld','options','movingDivs'].includes(node.id)
+              && !node.matches('button[hidden],script,style,template')
+              && visibleEntry(node));
+          };
           if(section==='buttons')return jump(childrenOf('xb-script-buttons-bar').find(visibleEntry));
-          if(section==='tools')return jump(childrenOf('extensionsMenu').find(visibleEntry));
-          if(id==null)return jump(roots().find(visibleEntry));
+          if(section==='tools')return jump(childrenOf('extensionsMenu').find(visibleEntry) || findConsoleEntry());
+          if(id==null)return jump(roots().find(visibleEntry) || findConsoleEntry());
           const matches=[...loaded].filter(item=>item.id===id);
           if(matches.length!==1)return false;
           const item=matches[0];
@@ -11028,6 +11135,7 @@ enum StoryTavernBrowserRuntime {
           if (Array.isArray(catalogSnapshot.nativeRegexes)) {
             nativeRegexes=copy(catalogSnapshot.nativeRegexes);
             revision=catalogSnapshot.regexRevision;
+            if ('globalRegexRevision' in catalogSnapshot) globalRevision=catalogSnapshot.globalRegexRevision;
           }
         }};
       // The resident shell supplies its own pending localStorage flush. Capture this

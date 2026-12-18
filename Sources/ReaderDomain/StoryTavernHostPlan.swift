@@ -13,7 +13,6 @@ public extension StoryPresetScheduledTask {
 
     var autoRunsInBrowser: Bool {
         usesBrowserHost && !disabled && autoEnabled &&
-            (!requiresModelBinding || (assignedProfileID != nil && automaticModelCallsAllowed)) &&
             (!buttonActivated || presetStart || helperScriptJSON != nil)
     }
 }

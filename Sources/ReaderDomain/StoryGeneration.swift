@@ -203,6 +203,7 @@ public struct StoryTavernConfiguration: Sendable {
     public var plugins: [any StoryNativePlugin] = [StoryVariablePlugin()]
     public var declarativePlugins: [StoryDeclarativePluginSpec]
     public var illustrationMode = StoryInlineImageGuidance.mode()
+    public var allowIllustrationInPureTavern = false
     public var inlineImageGuidanceEnabled: Bool {
         get { illustrationMode == .inline }
         set { illustrationMode = newValue ? .inline : .off }
@@ -493,7 +494,8 @@ enum StoryGenerationBuilder {
             present: stateAnchor?.presentCharacters ?? [], context: subjectText) : []
         var guidance = ""
         let builtInAllowed = StoryInlineImageGuidance.shouldInject(enabled: true, definitions: definitions)
-        if !pure, !transient, tavern.illustrationMode == .inline, builtInAllowed {
+        let allowPureIllustration = !pure || tavern.allowIllustrationInPureTavern
+        if allowPureIllustration, !transient, tavern.illustrationMode == .inline, builtInAllowed {
             let resolvedWorldGenre = StoryWorldGenre.resolve(
                 profileGenre: session.profile?.worldGenre,
                 bookTitle: session.bookTitle,
@@ -930,7 +932,8 @@ enum StoryGenerationBuilder {
         default: break
         }
         if preset != nil, !guidance.isEmpty {
-            let note = guidance + "\n无论序幕或上一幕是否已配图，本回合均须在正文对应段落后另起一行输出 [img: 英文画面描述]。"
+            let tagSample = StoryInlineImageGuidance.promptLanguage() == .chinese ? "[img: 中文画面描述]" : "[img: 英文画面描述]"
+            let note = guidance + "\n无论序幕或上一幕是否已配图，本回合均须在正文对应段落后另起一行输出 \(tagSample)；若预设要求使用 <content>、<game_content> 等标签或工具回复字段，请直接嵌在正文容器内部对应段落之后。"
             messages.append(StoryModelMessage(role: "system", content: note).attributed(.illustration))
         }
         markup.moveCurrentAction(in: &messages)
@@ -1010,6 +1013,14 @@ enum StoryGenerationBuilder {
                 }
             } else if format?.squashSystem ?? runtime.mergeAdjacentSystemMessages {
                 messages = StoryModelMessage.mergeAdjacentSystemMessages(messages)
+            }
+            let effectivePostProcessing = StoryPromptPostProcessing.resolve(
+                presetForced: format?.forcedPromptPostProcessing,
+                presetDefault: format?.promptPostProcessing,
+                runtime: runtime.promptPostProcessing
+            )
+            if effectivePostProcessing != .none {
+                messages = effectivePostProcessing.apply(to: messages)
             }
             let skipped = visible.prefix(recent.startIndex).map(\.sequence)
             var report = StoryContextBudget.report(messages, limit: maximum, reserved: reserved, tools: toolCost,
@@ -1108,7 +1119,7 @@ enum StoryGenerationBuilder {
                      hookWorkspace: tavern.hookWorkspace, hookWrite: tavern.hookWrite,
                      disabledSceneTags: StorySceneRecorder.disabledTags(in: triggered, settings: worldSettings),
                      illustrationMode: tavern.illustrationMode,
-                     usesInlineCinema: !guidance.isEmpty && mayUseScene && !tavern.requiresBrowserProcessing,
+                     usesInlineCinema: !guidance.isEmpty && (mayUseScene || tavern.allowIllustrationInPureTavern),
                      automaticEnvironment: tavern.automaticEnvironment,
                      automaticWorldSettings: mayUseScene && worldSettings.strategy != .lean ? worldSettings : nil)
     }

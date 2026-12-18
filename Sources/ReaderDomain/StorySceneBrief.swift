@@ -142,6 +142,9 @@ public enum StoryInlineImageGuidance {
     public static func setIncludeSceneFacts(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: includeSceneFactsKey) }
     public static func autoIllustrate(defaults: UserDefaults = .standard) -> Bool { flag(autoIllustrateKey, defaults) }
     public static func setAutoIllustrate(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: autoIllustrateKey) }
+    public static let allowInPureTavernKey = "story.illustration.allowInPureTavern"
+    public static func allowInPureTavern(defaults: UserDefaults = .standard) -> Bool { flag(allowInPureTavernKey, defaults) }
+    public static func setAllowInPureTavern(_ value: Bool, defaults: UserDefaults = .standard) { defaults.set(value, forKey: allowInPureTavernKey) }
     public static let instruction = "在选定的剧情段落后另起一行写入 [img: 中文画面描述]。只定格一个具体瞬间，写清空间站位、动作神态、环境光影与入画人物原名；遇到景物氛围、转场或情绪留白时，也可直接画空无一人的意境空镜或关键器物特写。"
     public static let englishInstruction = "After each chosen passage, add a single [img: English scene description] line. Capture one revealing instant in natural visual language. Follow the story's action, identities and setting. Let the moment determine viewpoint, scale, visible details and who, if anyone, is in frame."
     public static func formatGuidance(defaults: UserDefaults = .standard) -> String {
@@ -149,7 +152,7 @@ public enum StoryInlineImageGuidance {
         let limit = cinema.imageLimit(count(defaults: defaults))
         let language = promptLanguage(defaults: defaults)
         let tagSample = language == .chinese ? "[img: 中文画面描述]" : "[img: 英文画面描述]"
-        let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。即使正文包在 <game> 等容器内，也要在对应段落后另起一行写 \(tagSample)，不要集中放在末尾。"
+        let format = "选定本幕最有画面感的节点。本回合写入 1 到 \(limit) 张。无论预设是否使用 <content>、<game_content>、<game> 等正文标签或工具回复字段，都请在对应正文段落后另起一行直接写入 \(tagSample)，不要放在正文容器之外或集中堆在末尾。"
         let mixHint = "不必每张图都出现人物；遇黄昏海面、远山孤亭、雨夜街巷或情绪留白处，可自然切换为无人的意境空镜或器物特写。"
         let preferences = cinema.direction(forStory: true, excluding: [.art, .identity, .scene, .continuity, .references])
         let rhythm = limit > 1 && cinema[.storyboard].enabled ? "相邻镜头各自表现行动、反应或余韵，按当时的站位、视线和持物衔接。" : ""

@@ -84,7 +84,7 @@ struct StoryPresetDirectiveTests {
             let prepared = try draft(restored)
             struct Wire: Decodable { let messages: [StoryModelMessage] }
             let wire = try JSONDecoder().decode(Wire.self, from: prepared.body)
-            let expected = version == allowed ? "sent" : "pending"
+            let expected = version.presetRegexAuthorization != false ? "sent" : "pending"
             #expect(wire.messages.filter { $0.content == expected }.count == 1)
             #expect(prepared.messages.filter { $0.sources.contains(.currentInput) }.map(\.content) == [expected])
             #expect(prepared.action == "pending" && restored.regexRules == imported.regexRules)

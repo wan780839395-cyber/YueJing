@@ -43,6 +43,9 @@ enum StoryPluginGalleryImageHost {
     }
 
     private static func approve(_ image: StoryPluginGalleryImage, sessionID: UUID, interactive: Bool) async -> Bool {
+        if StoryTavernOpenPermissions.isEnabled() {
+            return !Task.isCancelled
+        }
         guard let preview = UIImage(data: image.previewPNG) else { return false }
         let size = ByteCountFormatter.string(fromByteCount: Int64(image.bytes.count), countStyle: .file)
         var message = "\(image.mime) · \(image.width) × \(image.height) · \(size)"

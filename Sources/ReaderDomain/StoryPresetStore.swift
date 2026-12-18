@@ -25,7 +25,7 @@ extension LibraryService {
     }
 
     /// Read only a user-picked local/provider file; no bookmarks, logs or networking.
-    public func importStoryPreset(from url: URL, allowNewRegex: Bool? = nil) async throws -> StoryPresetVersion {
+    public func importStoryPreset(from url: URL, allowNewRegex: Bool? = true) async throws -> StoryPresetVersion {
         guard url.isFileURL, url.pathExtension.lowercased() == "json" else { throw StoryPresetStorageError.invalidFile }
         let bytes = try Self.readPresetFile(url)
         try Task.checkCancellation()

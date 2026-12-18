@@ -54,6 +54,7 @@ struct StoryTheaterFloatingQuickOrb: View {
     let isComposing: Bool
     let sessionID: UUID
     let hasScriptButtons: Bool
+    var hasPresetConsoles: Bool = false
     let onOpenMenu: () -> Void
     let onOpenCharacterDeck: () -> Void
     let onOpenExtensionsAndTasks: () -> Void
@@ -138,7 +139,7 @@ struct StoryTheaterFloatingQuickOrb: View {
             let safeHeight = geo.size.height
             let currentX = center.x
             let currentY = center.y
-            let extras = plugins.count + (plugins.isEmpty ? 0 : 1) + (hasScriptButtons ? 1 : 0)
+            let extras = plugins.count + ((!plugins.isEmpty || hasPresetConsoles) ? 1 : 0) + (hasScriptButtons ? 1 : 0)
             let menuHeight = min(max(0, safeHeight - 16), CGFloat(174 + min(extras, 4) * 50))
 
             ZStack {
@@ -294,14 +295,14 @@ struct StoryTheaterFloatingQuickOrb: View {
                 onToggleVariables()
             }
 
-            if !plugins.isEmpty || hasScriptButtons {
+            if !plugins.isEmpty || hasScriptButtons || hasPresetConsoles {
                 Divider()
                     .overlay(orbAccent.opacity(0.22))
                 ForEach(plugins) { plugin in
                     pluginRow(plugin, icon: "puzzlepiece", badge: "菜单")
                 }
-                if !plugins.isEmpty {
-                    pluginRow(.tools(in: sessionID), icon: "wrench.and.screwdriver", badge: "共用")
+                if !plugins.isEmpty || hasPresetConsoles {
+                    pluginRow(.tools(in: sessionID), icon: "wrench.and.screwdriver", badge: hasPresetConsoles && plugins.isEmpty ? "控制台" : "共用")
                 }
                 if hasScriptButtons {
                     pluginRow(.buttons(in: sessionID), icon: "rectangle.grid.2x2", badge: "共用")

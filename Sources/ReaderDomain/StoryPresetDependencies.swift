@@ -131,7 +131,7 @@ public struct StoryPresetDependencyReport: Sendable, Equatable {
         for (index, rule) in preset.regexRules.enumerated() where rule.stages.contains(.display) {
             try Task.checkCancellation()
             if var item = display(rule, index: index, settings: settings) {
-                if preset.presetRegexAuthorization != true { item.gates.insert(.presetRegexNotAllowed) }
+                if preset.presetRegexAuthorization == false { item.gates.insert(.presetRegexNotAllowed) }
                 items.append(item)
             }
         }
@@ -194,7 +194,6 @@ public struct StoryPresetDependencyReport: Sendable, Equatable {
             item.gates.insert(.noApproval)
         }
         if task.requiresModelBinding {
-            if task.assignedProfileID == nil { item.gates.insert(.noModel) }
             if !task.automaticModelCallsAllowed { item.gates.insert(.noApproval) }
         }
         if kind == .command {

@@ -1,10 +1,9 @@
 import Foundation
 
 public extension StoryPresetScheduledTask {
-    /// An imported schedule can run local hooks. Calling a model on a timer is
-    /// an independent setting that only the device owner can enable locally.
+    /// An imported schedule can run local hooks and call YueJing's configured model unless disabled.
     var permitsScheduledModelCall: Bool {
-        automaticModelCallsAllowed && (!requiresModelBinding || assignedProfileID != nil)
+        automaticModelCallsAllowed
     }
 
     /// The declared startup route only. The host also checks enablement, model
@@ -38,7 +37,7 @@ public extension StoryPresetScheduledTask {
     /// straddle an interval boundary. A hidden message or a disabled task cannot trigger it.
     func isDue(after turns: [StoryTurn]) -> Bool {
         guard let last = turns.last, !last.isSystem, !disabled, autoEnabled,
-              !requiresModelBinding || (assignedProfileID != nil && automaticModelCallsAllowed),
+              automaticModelCallsAllowed,
               let schedule = messageInterval else { return false }
         var prior = 0
         for turn in turns.dropLast() where !turn.isSystem {

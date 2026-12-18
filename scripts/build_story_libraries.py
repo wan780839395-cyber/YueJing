@@ -65,7 +65,7 @@ def clean(data):
 
 
 def license_for(name, files, mit):
-    for key in ("LICENSE", "LICENSE.txt", "LICENSE.md", "license", "MIT-LICENSE.txt"):
+    for key in ("LICENSE", "LICENSE.txt", "LICENSE.md", "LICENSE.markdown", "license", "MIT-LICENSE.txt"):
         if key in files:
             text = clean(files[key])
             if name == "dompurify":
@@ -189,6 +189,12 @@ def module(name, files):
         "morphdom": ("morphdom", "dist/morphdom-umd.min.js"),
         "slidetoggle": ("slideToggle", "dist/slidetoggle.js"),
         "js-sha256": ("sha256", "build/sha256.min.js"),
+        "marked": ("marked", "marked.min.js"),
+        "json5": ("JSON5", "dist/index.min.js"),
+        "zod": ("Zod", "lib/index.umd.js"),
+        "jszip": ("JSZip", "dist/jszip.min.js"),
+        "dayjs": ("dayjs", "dayjs.min.js"),
+        "react": ("React", "umd/react.production.min.js"),
     }
     if name in paths:
         key, path = paths[name]
@@ -200,7 +206,19 @@ def module(name, files):
             if body.count(drivers) != 1:
                 raise ValueError("Check localForage default driver order")
             return register(key, body.replace(drivers, "[bb.LOCALSTORAGE._driver]"))
+        if name == "marked":
+            return register(key, body, "module.exports.marked || module.exports")
         return register(key, body, "module.exports.toggle" if name == "slidetoggle" else "module.exports")
+    if name == "react-dom":
+        body = clean(files["umd/react-dom.production.min.js"])
+        return "\n".join([
+            'window.__yjTavernLibraries.register(["ReactDOM"],function(){',
+            "const module={exports:{}};",
+            "const require=function(id){if(id==='react')return window.React;throw new Error('Unknown dependency: '+id);};",
+            "(function(module,exports,define,require){", body, "}).call(window,module,module.exports,undefined,require);",
+            "return {ReactDOM:module.exports};",
+            "});"
+        ])
     if name == "fflate":
         # The UMD entry detects the wrapper's CommonJS module and selects
         # worker_threads. This explicit browser build uses a local Blob Worker.
@@ -311,6 +329,16 @@ def prepare(folder, download=False):
                 ])
         elif record["group"] in ("ui", "frames"):
             ui[name] = files
+            if name == "vue":
+                # Also expose Vue 3 globally on the main document for preset consoles.
+                vue_body = clean(files["dist/vue.global.prod.js"])
+                sources[LIBS].extend([
+                    "// vue " + record["version"],
+                    'window.__yjTavernLibraries.register(["Vue"],function(){',
+                    vue_body,
+                    "return {Vue:Vue};",
+                    "});"
+                ])
         else:
             resource = {"lodash": CORE, "highlight.js": CODE}.get(name, LIBS)
             sources[resource].extend(["// " + name + " " + record["version"], module(name, files)])

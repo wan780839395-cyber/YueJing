@@ -85,7 +85,7 @@ KNOWN = {
     'browser': 'indexedDB localStorage sessionStorage Worker SharedWorker BroadcastChannel WebSocket EventSource XMLHttpRequest fetch clipboard MutationObserver ResizeObserver'.split(),
     'libraries': ('lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability '
                   'isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle '
-                  'chalk yaml chevrotain gzipSync gzip sha256 jQuery JSZip JSON5 marked zod Vue React '
+                  'chalk yaml chevrotain gzipSync gzip sha256 marked JSON5 Zod JSZip dayjs React ReactDOM Vue jQuery '
                   'YAML jsyaml diff_match_patch toastr Cropper').split(),
 }
 IDENTIFIERS = re.compile(rb'(?<![A-Za-z0-9_$])(' +
@@ -204,7 +204,8 @@ class Samples(unittest.TestCase):
             # The scanner shares the actual library names with the workshop.
             library = (root / 'Sources/ReaderDomain/StoryTavernLibrary.swift').read_text('utf8')
             bundled = re.search(r'static let bundled = "([^"]+)"', library)[1].split()
-            optional = re.search(r'static let suggestions = bundled \+ \[([^]]+)\]', library)[1]
+            optional_match = re.search(r'static let suggestions = bundled \+ \[([^]]+)\]', library)
+            optional = optional_match[1] if optional_match else ""
             aliases = re.search(r'let libraries = \(StoryTavernLibrary.suggestions \+ \[([^]]+)\]', text)[1]
             self.assertEqual(names, bundled + re.findall(r'"(\w+)"', optional + aliases))
         self.assertIn('StoryTavernHelperGzip.inflateLiteral', text)

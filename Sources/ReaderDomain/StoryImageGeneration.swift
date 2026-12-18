@@ -223,6 +223,30 @@ public enum StoryImageTagParser {
         split(text, onPrompt: { _, _ in })
     }
 
+    /// Shield valid `[img: ...]` tags while third-party preset display regexes run so
+    /// tag-cleanup rules cannot accidentally strip YueJing's inline illustration markers.
+    public static func preservingTags(in text: String, _ transform: (String) -> String) -> String {
+        guard text.range(of: "[img:", options: .caseInsensitive) != nil else { return transform(text) }
+        var shielded = ""
+        var cursor = text.startIndex
+        var placeholders: [(token: String, raw: String)] = []
+        forEachMarker(in: text) { range, raw in
+            guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let token = "\u{E000}YJIMG\(placeholders.count)\u{E001}"
+            shielded.append(contentsOf: text[cursor..<range.lowerBound])
+            shielded.append(token)
+            placeholders.append((token, String(text[range])))
+            cursor = range.upperBound
+        }
+        guard !placeholders.isEmpty else { return transform(text) }
+        shielded.append(contentsOf: text[cursor...])
+        var output = transform(shielded)
+        for item in placeholders {
+            output = output.replacingOccurrences(of: item.token, with: item.raw, options: .literal)
+        }
+        return output
+    }
+
     /// Keep the exact source location and unwrapped prompt for callers that
     /// verify a shot. A marker in page data never consumes an ordinal.
     static func split(_ text: String, onPrompt: (Range<String.Index>, String) -> Void) -> [StoryImageSegment] {

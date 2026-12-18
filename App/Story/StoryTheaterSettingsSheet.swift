@@ -520,7 +520,7 @@ private struct StoryTheaterModelSettings: View {
                         appearance: appearance,
                         icon: "key",
                         title: "模型接口与多角色配置",
-                        subtitle: "主对话 · 摘要/任务 · 生图接口及密钥",
+                        subtitle: "主对话 · 摘要/任务 · 生图接口 · 提示词后处理",
                         badgeText: modelBadgeText,
                         isHighlighted: modelName != nil || imageModelName != nil
                     )
@@ -554,7 +554,7 @@ private struct StoryTheaterModelSettings: View {
                         appearance: appearance,
                         icon: "puzzlepiece.extension",
                         title: "扩展与酒馆工坊",
-                        subtitle: "插件设置 · 循环任务 · 世界书与正则工坊",
+                        subtitle: "插件设置 · 循环任务 · 世界书与全局/本局正则",
                         badgeText: "进入",
                         isHighlighted: false
                     )

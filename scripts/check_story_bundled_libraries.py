@@ -22,7 +22,7 @@ REFERENCE = json.loads((HERE / "story_tavern_context.json").read_bytes())
 class TavernLibraries(unittest.TestCase):
     def test_digest_index_matches_all_resources(self):
         self.assertEqual(set(OUTPUTS), set(LOCK["sha256"]))
-        self.assertEqual(len(LOCK["packages"]), 39)
+        self.assertEqual(len(LOCK["packages"]), 46)
         for name, signature in LOCK["sha256"].items():
             path = RESOURCES / name
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), signature, name)
@@ -112,7 +112,7 @@ class TavernLibraries(unittest.TestCase):
         self.assertEqual(REFERENCE["version"], LOCK["sillytavern"]["version"])
         self.assertEqual(len(set(REFERENCE["libraries"])), 25)
         self.assertEqual(len(set(REFERENCE["fields"])), 146)
-        self.assertEqual(len([item for item in LOCK["packages"].values() if item["group"] == "lib"]), 23)
+        self.assertEqual(len([item for item in LOCK["packages"].values() if item["group"] == "lib"]), 30)
 
 
 def check_reference(root):

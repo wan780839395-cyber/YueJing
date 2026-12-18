@@ -183,7 +183,7 @@ struct StoryPresetDependencyTests {
             #expect(restored.presetRegexAuthorization == grant && restored.prefersBoundRegex)
             #expect(restored.entries == saved.entries && restored.sourceDocument == saved.sourceDocument)
             #expect(restored.regexRules.first { $0.scriptID == "off" }?.enabled == false)
-            #expect(restored.activePresetRegexRules.isEmpty == (grant != true))
+            #expect(restored.activePresetRegexRules.isEmpty == (grant == false))
             if partial {
                 let original = try JSONDecoder().decode(StoryPresetVersion.self, from: legacy)
                 #expect(restored.regexRules == original.regexRules)
@@ -353,11 +353,15 @@ struct StoryPresetDependencyTests {
         let rows = report.items
         try #require(rows.count >= 6)
         #expect(report.triggerCounts[.boot] == 3 && report.triggerCounts[.interval] == 2)
-        #expect(rows[0].gates == [.noModel, .noApproval] && rows[0].interval?.interval == 3)
+        #expect(rows[0].automaticCandidate && rows[0].interval?.interval == 3)
         #expect(rows[1].gates == [.manualOnly] && rows[1].triggers == [.manual])
         #expect(rows[2].automaticCandidate && rows[2].triggers == [.boot, .manual])
-        #expect(rows[3].kind == .template && rows[3].gates == [.noApproval])
+        #expect(rows[3].kind == .template && rows[3].automaticCandidate)
         #expect(rows[4].gates == [.noTiming] && rows[5].gates == [.noHandler])
+        version.scheduledTasks[0].automaticModelCallsAllowed = false
+        version.scheduledTasks[3].automaticModelCallsAllowed = false
+        let deniedTasks = try await Report.analyze(version, settings: allOn)
+        #expect(deniedTasks.items[0].gates == [.noApproval] && deniedTasks.items[3].gates == [.noApproval])
         version.scheduledTasks[0].automaticModelCallsAllowed = true
         version.scheduledTasks[0].assignedProfileID = UUID()
         version.scheduledTasks[3].automaticModelCallsAllowed = true
@@ -420,8 +424,10 @@ struct StoryPresetDependencyTests {
 
     @Test func displayDependenciesAreIsolatedFromBareReplacementProse() async throws {
         let imported = try preset()
-        let pending = try await Report.analyze(imported, settings: allOn)
-        #expect(pending.items.filter { $0.kind == .display && $0.gates.contains(.presetRegexNotAllowed) }.count == 2)
+        let allowedByDefault = try await Report.analyze(imported, settings: allOn)
+        #expect(allowedByDefault.items.filter { $0.kind == .display && $0.gates.contains(.presetRegexNotAllowed) }.isEmpty)
+        let revoked = try await Report.analyze(imported.authorizingPresetRegex(false), settings: allOn)
+        #expect(revoked.items.filter { $0.kind == .display && $0.gates.contains(.presetRegexNotAllowed) }.count == 2)
         let off = try await Report.analyze(imported.authorizingPresetRegex(true), settings: allOff)
         let cards = off.items.filter { $0.kind == .display }
         try #require(cards.count == 2)

@@ -88,6 +88,7 @@ final class StoryPluginTranscriptHost {
 
     func confirm(_ review: StoryPluginTranscriptReview, for session: StorySession, ticket: UUID) async throws {
         guard isCurrent(ticket) else { throw Failure.cancelled }
+        if StoryTavernOpenPermissions.isEnabled() { return }
         let approved: Bool = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard isCurrent(ticket) else { continuation.resume(returning: false); return }

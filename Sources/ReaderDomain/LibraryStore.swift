@@ -2422,6 +2422,39 @@ extension LibraryStore {
         }
     }
 
+    /// Replace global (`sessionID IS NULL`) regex rules atomically for scripts such as Twintail.
+    public func replaceGlobalTavernRegexes(_ changes: [StoryRegexRecord], originals: [StoryRegexRecord]) throws {
+        guard Set(changes.map(\.id)).count == changes.count else { throw StoryTurnError.staleCount }
+        for row in changes {
+            try Task.checkCancellation()
+            guard row.sessionID == nil else { throw StoryTurnError.staleCount }
+            _ = try row.rule()
+        }
+        try StoryTurnError.protect {
+            try queue.write { db in
+                let current = try Self.applicable(StoryRegexRecord.self, to: nil, in: db).filter { $0.sessionID == nil }
+                guard current == originals else { throw StoryTurnError.staleCount }
+                let previous = Set(current.map(\.id))
+                for rule in changes where !previous.contains(rule.id) {
+                    if let existing = try StoryRegexRecord.fetchOne(db, key: rule.id), existing.sessionID != nil {
+                        throw StoryTurnError.staleCount
+                    }
+                }
+                let order = try StoryTimelineState.order(StoryRegexRecord.self, sessionID: nil, in: db)
+                let slots = order.values.sorted()
+                try db.execute(sql: "DELETE FROM storyRegexRules WHERE sessionID IS NULL")
+                for (position, rule) in changes.enumerated() {
+                    try Task.checkCancellation()
+                    try rule.insert(db)
+                    if slots.indices.contains(position) {
+                        try db.execute(sql: "UPDATE storyRegexRules SET tavernOrder=? WHERE id=?", arguments: [slots[position], rule.id])
+                    }
+                }
+                try Task.checkCancellation()
+            }
+        }
+    }
+
     public func deleteStoryRegexRule(id: String) throws {
         try queue.write { _ = try StoryRegexRecord.deleteOne($0, key: id) }
     }

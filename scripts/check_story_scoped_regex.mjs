@@ -110,7 +110,7 @@ for (const options of [{rewinding:true},{metadata:null},{metadata:{...access,ava
 }
 const host=read('App/Story/StoryTavernRegexHost.swift');
 const section=host.slice(host.indexOf('if scope == "character"'),host.indexOf('guard scope == "session"'));
-check(/checkCurrent[\s\S]*await ask[\s\S]*interactive: interactive\), authorized\(\)[\s\S]*edit\.save/.test(section),
+check(/checkCurrent[\s\S]*await ask[\s\S]*interactive: interactive\)[\s\S]*authorized\(\)[\s\S]*edit\.save/.test(section),
   'approval is rechecked before saving');
 for (const file of ['StoryPersistentWebHost','StoryGameplayEnhancementSheets']) {
   const bridge=read('App/Story/'+file+'.swift').split('case "replaceTavernRegexes":')[1].split('resolveHostCallRaw')[0];

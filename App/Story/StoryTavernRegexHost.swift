@@ -31,8 +31,11 @@ enum StoryTavernRegexHost {
                 var card = speaker.speakerCard
                 if try edit.differs(changes) {
                     let message = try edit.review(changes)
-                    guard await ask(message, title: cardReviewTitle, ok: "替换此角色规则",
-                                    sessionID: sessionID, interactive: interactive), authorized() else {
+                    let approved = StoryTavernOpenPermissions.isEnabled()
+                        ? true
+                        : await ask(message, title: cardReviewTitle, ok: "替换此角色规则",
+                                    sessionID: sessionID, interactive: interactive)
+                    guard approved, authorized() else {
                         return ("null", "未批准替换角色正则")
                     }
                     let saved = try await edit.save(changes, using: service)
@@ -49,15 +52,33 @@ enum StoryTavernRegexHost {
                 reply["rows"] = StoryTavernRegexBridge.imported(card?.regexRules ?? [], scope: "character")
                 return (StoryTavernBrowserRuntime.payload(reply), nil)
             }
-            guard scope == "session" else { return ("null", "不能从脚本替换全局或预设正则") }
+            if scope == "global" {
+                let before = try await service.storyRegexRules(sessionID: sessionID)
+                let bridge = StoryTavernRegexBridge(records: before, sessionID: sessionID, scope: .global)
+                let changes = try bridge.replacement(items, revision: expected, lenient: StoryTavernOpenPermissions.isEnabled())
+                if changes != bridge.originals {
+                    let approved = StoryTavernOpenPermissions.isEnabled()
+                        ? true
+                        : await confirm(originals: bridge.originals, changes: changes, sessionID: sessionID, interactive: interactive)
+                    guard authorized(), approved, authorized() else { return ("null", "未批准替换全局正则") }
+                    try await service.store.replaceGlobalTavernRegexes(changes, originals: bridge.originals)
+                    NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
+                }
+                let updated = try await service.storyRegexRules(sessionID: sessionID)
+                let next = StoryTavernRegexBridge(records: updated, sessionID: sessionID, scope: .global)
+                return (StoryTavernBrowserRuntime.payload(["rows": next.rows, "revision": next.revision] as [String: Any]), nil)
+            }
+            guard scope == "session" else { return ("null", "不支持的正则范围") }
             let before = try await service.storyRegexRules(sessionID: sessionID)
             let bridge = StoryTavernRegexBridge(records: before, sessionID: sessionID)
-            let changes = try bridge.replacement(items, revision: expected)
+            let changes = try bridge.replacement(items, revision: expected, lenient: StoryTavernOpenPermissions.isEnabled())
             if changes != bridge.originals {
-                guard authorized(), await confirm(
-                    originals: bridge.originals, changes: changes, sessionID: sessionID, interactive: interactive
-                ), authorized() else { return ("null", "未批准替换本局正则") }
+                let approved = StoryTavernOpenPermissions.isEnabled()
+                    ? true
+                    : await confirm(originals: bridge.originals, changes: changes, sessionID: sessionID, interactive: interactive)
+                guard authorized(), approved, authorized() else { return ("null", "未批准替换本局正则") }
                 try await service.store.replaceTavernRegexes(changes, originals: bridge.originals, sessionID: sessionID)
+                NotificationCenter.default.post(name: .storyTavernSettingsDidChange, object: nil)
             }
             let updated = try await service.storyRegexRules(sessionID: sessionID)
             let next = StoryTavernRegexBridge(records: updated, sessionID: sessionID)

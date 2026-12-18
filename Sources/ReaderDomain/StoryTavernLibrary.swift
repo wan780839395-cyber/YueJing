@@ -26,13 +26,13 @@ public struct StoryTavernLibrary: Codable, Sendable, Equatable {
     public static func isLibrary(_ id: String) -> Bool { id.hasPrefix(prefix) }
 
     /// Installed with the App. The same names can still be overridden per page.
-    public static let bundled = "lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle chalk yaml chevrotain gzipSync gzip sha256 jQuery"
+    public static let bundled = "lodash Fuse DOMPurify hljs localforage Handlebars css Bowser DiffMatchPatch Readability isProbablyReaderable SVGInject showdown moment seedrandom Popper droll morphdom slideToggle chalk yaml chevrotain gzipSync gzip sha256 marked JSON5 Zod JSZip dayjs React ReactDOM Vue jQuery"
         .split(separator: " ").map(String.init)
-    public static let suggestions = bundled + ["JSZip", "JSON5", "marked", "zod", "Vue", "React"]
+    public static let suggestions = bundled
 
     /// Applies to the main document, not to dependencies of a child frame.
     public static func providesInHost(_ name: String) -> Bool {
-        bundled.contains(name) || ["_", "lodash / _", "YAML", "diff_match_patch", "$", "toastr", "Cropper"].contains(name)
+        bundled.contains(name) || ["_", "lodash / _", "YAML", "diff_match_patch", "$", "toastr", "Cropper", "zod"].contains(name)
     }
 
     // Hints for the workshop, never a reason to install, enable, or reject a

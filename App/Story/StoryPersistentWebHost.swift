@@ -51,8 +51,7 @@ enum StoryHostModelApproval {
     static func templateStillAllowed(_ task: StoryPresetScheduledTask, current: StoryPresetScheduledTask?,
                                      automatic: Bool, masterEnabled: Bool) -> Bool {
         current == task && !task.disabled && !task.usesBrowserHost && !task.scaffold.isEmpty &&
-        (!automatic || masterEnabled) && (!task.requiresModelBinding ||
-            (task.assignedProfileID != nil && (!automatic || task.automaticModelCallsAllowed)))
+        (!automatic || (masterEnabled && task.automaticModelCallsAllowed))
     }
 
     /// Only the original scope can authorize this task. Check once after the
@@ -111,6 +110,9 @@ enum StoryHostModelApproval {
         try Task.checkCancellation()
         guard let payload = String(data: body, encoding: .utf8),
               let host = configuration.endpoint.host else { throw StoryTavernBrowserRuntime.ConfigurationError.unavailable }
+        if StoryTavernOpenPermissions.isEnabled() {
+            return
+        }
         let description = switch reason {
         case .script: "脚本单独申请一次模型调用"
         case .additional: "脚本在同一轮追加请求，之前的请求可能已经计费"
@@ -2052,11 +2054,20 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             projection = HookProjection(requestedWorkspace)
             webView.isUserInteractionEnabled = false
         }
-        if rewinding || loadedFingerprint != fingerprint || loadedScriptRevision != scriptRevision ||
+        var stalePreferences = settingsRejected
+        if isPageLoaded, loadedFingerprint == fingerprint {
+            let baseline = preferencePage
+            let upToDate = await Task.detached(priority: .userInitiated) { baseline.isCurrent() }.value
+            guard current() else { return (preset, []) }
+            stalePreferences = stalePreferences || !upToDate
+        }
+        if rewinding || stalePreferences || loadedFingerprint != fingerprint || loadedScriptRevision != scriptRevision ||
             (workspace != nil && (!pageOperations.isEmpty || !externalFetchTasks.isEmpty)) {
-            // Do this before installing a different preset or task snapshot.
+            // Do this before installing a different preset or task snapshot, or whenever
+            // another console surface updated localStorage / extension_settings on disk.
             invalidatePage()
             if rewinding { replaceWebView(ephemeral: true) }
+            settingsRejected = false
             loadedFingerprint = nil
             isPageLoaded = false
         }
@@ -2991,7 +3002,10 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         name2: String,
         modelName: String?
     ) async -> Bool {
-        let due = StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).compactMap { entry -> [String: String]? in
+        let externalLittleWhiteBoxActive = StoryTavernEcosystem.hasExternalLittleWhiteBox(
+            in: StoryDeclarativePluginSettings.enabledPlugins()
+        )
+        let due = externalLittleWhiteBoxActive ? [] : StoryTavernHostPlan.entries(preset: preset, sessionID: sessionID).compactMap { entry -> [String: String]? in
             guard StoryCustomScheduledTaskStore.isMasterEnabled(), entry.autoRuns,
                   entry.task.isDue(after: turns) else { return nil }
             return ["id": entry.task.id, "scope": entry.scope]
@@ -4408,7 +4422,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         guard workspace == nil, let service = activeService, StoryCustomScheduledTaskStore.isMasterEnabled(),
               let task = StoryTavernBrowserRuntime.task(id, scope: scope, preset: activePreset, sessionID: sessionID),
               !task.disabled, !task.usesBrowserHost, !task.scaffold.isEmpty,
-              !task.requiresModelBinding || (task.assignedProfileID != nil && task.automaticModelCallsAllowed) else {
+              task.automaticModelCallsAllowed else {
             await resolveHostCallRaw(callId: callID, rawJSON: "null", error: "任务不可用或未获模型授权")
             return
         }
@@ -4522,7 +4536,7 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
         guard StoryCustomScheduledTaskStore.isMasterEnabled(),
               let task = StoryTavernBrowserRuntime.task(request.taskID, scope: request.scope,
                                                        preset: activePreset, sessionID: sessionID),
-              !request.checksBinding || (task.automaticModelCallsAllowed && task.assignedProfileID != nil) else {
+              !request.checksBinding || task.automaticModelCallsAllowed else {
             throw StoryTavernBrowserRuntime.ConfigurationError.unavailable
         }
         return try StoryTavernBrowserRuntime.approvedProfile(for: task, automatic: true)
@@ -5129,7 +5143,13 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
               postBridge({type:'syncWebStorage',items:persistedStorage});
             }
             function flushLS() {
-              if (lsFlushTimer===null) lsFlushTimer=setTimeout(flushPendingStorage,80);
+              if (lsFlushTimer===null) lsFlushTimer=setTimeout(flushPendingStorage,0);
+            }
+            if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', flushPendingStorage);
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+              document.addEventListener('visibilitychange', function() {
+                if (document.visibilityState === 'hidden') flushPendingStorage();
+              });
             }
             const safeStorage = {
               getItem: function(k) { return Object.prototype.hasOwnProperty.call(persistedStorage, String(k)) ? persistedStorage[String(k)] : null; },
@@ -6263,7 +6283,14 @@ final class StoryPersistentWebHost: NSObject, WKScriptMessageHandler, WKNavigati
             <button id="yj-next-message" type="button">下一条</button>
           </div>
           <div id="chat"></div>
-          <form id="send_form"><textarea id="send_textarea" hidden></textarea><button type="button" id="send_but" hidden></button></form>
+          <div id="form_sheld">
+            <div id="leftSendForm"></div>
+            <form id="send_form"><textarea id="send_textarea" hidden></textarea><button type="button" id="send_but" hidden></button></form>
+            <div id="rightSendForm"></div>
+          </div>
+          <button id="options_button" type="button" hidden aria-hidden="true"></button>
+          <div id="options" hidden></div>
+          <div id="movingDivs"></div>
           <button id="update_oai_preset" type="button" hidden></button>
           <button id="extensionsMenuButton" type="button" hidden aria-hidden="true"></button>
           <div id="extensionsMenu"></div>

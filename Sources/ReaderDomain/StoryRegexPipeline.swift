@@ -482,7 +482,14 @@ public struct StoryRegexPipeline: Sendable {
                 report?(.init(name: rule.name, outcome: .depth, firstMatch: nil, origin: rule.origin))
                 continue
             }
-            let next = rule.pattern.replace(value, template: rule.replacement, trims: rule.trimStrings)
+            let shouldShieldImageTags = stage == .display && placement == .narration && rule.origin != .native
+                && value.range(of: "[img:", options: .caseInsensitive) != nil
+                && rule.body.range(of: "img", options: .caseInsensitive) == nil
+            let next = shouldShieldImageTags
+                ? StoryImageTagParser.preservingTags(in: value) { shielded in
+                    rule.pattern.replace(shielded, template: rule.replacement, trims: rule.trimStrings)
+                }
+                : rule.pattern.replace(value, template: rule.replacement, trims: rule.trimStrings)
             project?(rule, value, next)
             if let report {
                 let match = rule.pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))

@@ -621,9 +621,7 @@ struct StorySessionTheaterView: View {
     }
 
     private var presetStatusLabel: String? {
-        guard let active = activePresetVersion, active.summary.id == effectiveActivePresetID,
-              active.presetRegexAuthorization == nil, !active.regexRules.isEmpty else { return activePresetName }
-        return "正则待授权 · \(active.summary.name)"
+        activePresetName
     }
 
     private var floatingPresetOrModelLabel: String? {
@@ -782,6 +780,9 @@ struct StorySessionTheaterView: View {
             isBusy: isBusyWithTurn, isComposing: isActionFocused,
             sessionID: session.id,
             hasScriptButtons: hostLiveState.scriptButtonsBySession[session.id]?.isEmpty == false,
+            hasPresetConsoles: activePresetVersion.map {
+                $0.hasBrowserProcessors || $0.scheduledTasks.contains(where: { !$0.disabled && $0.usesBrowserHost })
+            } ?? false,
             onOpenMenu: { if isActionFocused { dismissKeyboard() } },
             onOpenCharacterDeck: openCharacterDeck,
             onOpenExtensionsAndTasks: { dismissKeyboard(); isPresentingExtensionsHub = true },
@@ -3177,7 +3178,8 @@ struct StorySessionTheaterView: View {
                     let decision = await StoryOpeningIllustration.inspect(openingText, mode: mode, automatic: automatic)
                     guard !Task.isCancelled, directorRunID == runID, isViewActive, isRouteActive,
                           session.id == targetSessionID, turns.isEmpty, displayedCustomOpening == openingText,
-                          !effectiveSession.isPureTavern, StoryInlineImageGuidance.mode() == mode else { return }
+                          (!effectiveSession.isPureTavern || StoryInlineImageGuidance.allowInPureTavern()),
+                          StoryInlineImageGuidance.mode() == mode else { return }
                     switch decision {
                     case .skip: openingAdvice = nil; return
                     case .attention(let issue):
@@ -5337,6 +5339,7 @@ struct StorySessionTheaterView: View {
                 }
                 let turnsForHooks = replacingTurnID != nil && generationType != .continue ? Array(turns.dropLast()) : turns
                 var tavern = StoryTavernConfiguration()
+                tavern.allowIllustrationInPureTavern = StoryInlineImageGuidance.allowInPureTavern()
                 tavern.pluginContinuation = pluginTurn?.continuation
                 tavern.characterName = currentSession.characterName
                 tavern.generationType = generationType

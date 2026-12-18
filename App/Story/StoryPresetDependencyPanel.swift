@@ -14,7 +14,7 @@ struct StoryPresetDependencyPanel: View {
     let appearance: LibraryAppearance
     let onSaved: (StoryPresetVersion) -> Void
     @AppStorage(StoryCustomScheduledTaskStore.masterEnabledKey) private var master = true
-    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolMode = false
+    @AppStorage(StoryTavernToolModeSettings.enabledKey) private var toolMode = true
     @AppStorage(StoryPluginBridgeSettings.virtualFetchBridgeEnabledKey) private var bridge = true
     @AppStorage(StoryPluginBridgeSettings.bypassVirtualBridgeKey) private var bypass = false
     @AppStorage(StoryPluginBridgeSettings.allowExternalNetworkKey) private var external = true

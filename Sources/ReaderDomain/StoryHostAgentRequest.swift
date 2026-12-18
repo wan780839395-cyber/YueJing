@@ -72,8 +72,10 @@ public struct StoryHostAgentRequest: Sendable {
         for key in ["enable_web_search", "request_images"] {
             if let value = root.removeValue(forKey: key), !Self.isFalse(value) { throw Failure.parameters }
         }
-        if let post = root.removeValue(forKey: "custom_prompt_post_processing"), post as? String != "" {
-            throw Failure.parameters
+        if let post = root.removeValue(forKey: "custom_prompt_post_processing") {
+            guard let raw = post as? String, StoryPromptPostProcessing(tavernValue: raw) != nil else {
+                throw Failure.parameters
+            }
         }
         if let info = root.removeValue(forKey: "router_unicode_input") {
             guard let object = info as? Object, object.count == 1, let raw = object["user_floor"],

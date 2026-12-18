@@ -158,7 +158,7 @@ class PresetDependencyChecks(unittest.TestCase):
         labels = source(APP, "StoryPresetDependencyLabels")
         for key in ["selectedPrompts", "sessionRegex", "chatMetadata"]:
             self.assertIn("case ." + key, labels)
-        for guard in ["groups.length>1", "scopeName(opts)!=='session'", "!awaitingBinding.has(name) || boundChatBook"]:
+        for guard in ["g.character_id === 100001", "target!=='session' && target!=='global'", "!awaitingBinding.has(name) || boundChatBook"]:
             self.assertIn(guard, BROWSER)
 
     def test_interval_arithmetic_against_original_predicate(self):

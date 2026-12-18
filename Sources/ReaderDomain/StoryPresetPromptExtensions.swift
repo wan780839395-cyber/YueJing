@@ -127,13 +127,28 @@ struct StoryPresetPromptField: Codable, Equatable, Sendable {
 }
 
 extension StoryPresetVersion {
+    private static func isConsoleExtensionNamespace(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let canonical = lower.filter(\.isLetter)
+        switch canonical {
+        case "tavernhelper", "spreset", "regexscripts", "regexbinding", "presetallowedregex",
+             "toolbindings", "variables", "scheduledtasks", "scripts", "script", "javascript",
+             "private", "credentials", "connection", "connectionmanager", "customincludebody", "logupload":
+            return false
+        default:
+            return lower.contains("console") || lower.hasSuffix("_state") || lower.hasSuffix("_config")
+                || lower == "catgod_oracle" || lower == "baibaitoolkit"
+        }
+    }
+
     mutating func capturePromptExtensions(from root: [String: StoryPresetJSON]) {
         let ids = Set((root["prompts"]?.array ?? []).compactMap { $0.object?["identifier"]?.string.map { Data($0.utf8) } })
         var captured: [String: [String: StoryPresetPromptField]] = [:]
         for (name, value) in root["extensions"]?.object ?? [:] {
-            guard let original = value.object, value.referencesPrompts(ids),
+            let consoleNamespace = Self.isConsoleExtensionNamespace(name)
+            guard let original = value.object, consoleNamespace || value.referencesPrompts(ids),
                   let safe = StoryPresetJSON.object([name: value]).promptProjection.object?[name],
-                  safe.referencesPrompts(ids), let fields = safe.object else { continue }
+                  consoleNamespace || safe.referencesPrompts(ids), let fields = safe.object else { continue }
             captured[name] = original.reduce(into: [:]) { result, field in
                 result[field.key] = StoryPresetPromptField(raw: field.value, projected: fields[field.key])
             }
@@ -163,11 +178,13 @@ extension StoryPresetVersion {
             throw StoryPresetStorageError.protectedExtensionEdit
         }
         for (name, value) in spaces {
-            guard var fields = next[name], let updates = value.object else { throw StoryPresetStorageError.protectedExtensionEdit }
+            guard let updates = value.object else { throw StoryPresetStorageError.protectedExtensionEdit }
+            var fields = next[name] ?? (Self.isConsoleExtensionNamespace(name) ? [:] : nil)
+            guard var resolvedFields = fields else { throw StoryPresetStorageError.protectedExtensionEdit }
             for (key, field) in updates {
-                fields[key] = try StoryPresetPromptField(edit: field, replacing: fields[key])
+                resolvedFields[key] = try StoryPresetPromptField(edit: field, replacing: resolvedFields[key])
             }
-            next[name] = fields
+            next[name] = resolvedFields
         }
         promptExtensionFields = next
     }
@@ -176,7 +193,7 @@ extension StoryPresetVersion {
         guard let changes = promptExtensionFields, !changes.isEmpty,
               var extensions = root["extensions"]?.object else { return }
         for (name, fields) in changes {
-            guard var target = extensions[name]?.object else { continue }
+            var target = extensions[name]?.object ?? [:]
             for (key, field) in fields {
                 guard let encoded = field.archive ?? field.visible else { continue }
                 var reader = try StoryPresetJSONReader(Data(encoded.utf8))
