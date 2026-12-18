@@ -692,7 +692,7 @@ struct StoryWorldInferenceAutomaticTests {
         silentSupporting.dossier.significance = .supporting
 
         let initial = [hero, travelling, chasedOff, leftBehind, silentMinor, silentSupporting]
-        var prior = StoryWorldFrame(turn: 1, prior: nil, stage: .init(summary: "众人聚在青石客栈", location: "青石客栈", present: initial.map(\.name)), source: nil, settings: settings)
+        var prior = StoryWorldFrame(turn: 1, prior: nil, stage: .init(location: "青石客栈", summary: "众人聚在青石客栈", present: initial.map(\.name)), source: nil, settings: settings)
         prior.state.location = "青石客栈"
 
         // Layer 1 (explicit AI present: false) + Layer 2 (clear location change to 云海藏经阁):
@@ -713,7 +713,7 @@ struct StoryWorldInferenceAutomaticTests {
         ]}
         """
         let res2 = try StoryWorldInference.mergeAutomatic(reply2, for: req2, frame: &frame2, current: initial)
-        let byName2 = Dictionary(uniqueKeysWithValues: res2.delta.sheets.map { ($0.name, $0) })
+        let byName2: [String: StoryCharacterVisualSheet] = Dictionary(uniqueKeysWithValues: res2.delta.sheets.map { ($0.name, $0) })
         #expect(byName2["陆尘"]?.dossier.presence == .present)
         #expect(byName2["苏青瓷"]?.dossier.presence == .present) // Travelling partner is NEVER auto-departed by location switch.
         #expect(byName2["赵阔"]?.dossier.presence == .away) // Layer 1 explicit departure.
@@ -725,7 +725,7 @@ struct StoryWorldInferenceAutomaticTests {
         var minorAt3 = silentMinor
         var supportAt3 = silentSupporting
         let sheetsSameLoc = [hero, travelling, minorAt3, supportAt3]
-        var priorSameLoc = StoryWorldFrame(turn: 2, prior: nil, stage: .init(summary: "云海藏经阁内", location: "云海藏经阁", present: sheetsSameLoc.map(\.name)), source: nil, settings: settings)
+        var priorSameLoc = StoryWorldFrame(turn: 2, prior: nil, stage: .init(location: "云海藏经阁", summary: "云海藏经阁内", present: sheetsSameLoc.map(\.name)), source: nil, settings: settings)
         priorSameLoc.state.location = "云海藏经阁"
         let turn3Prose = "陆尘静静翻过下一卷竹简，阁内鸦雀无声。"
         var stage3 = try StorySceneRecorder.parse(text: turn3Prose, sheets: sheetsSameLoc, settings: settings)
@@ -740,7 +740,7 @@ struct StoryWorldInferenceAutomaticTests {
         ]}
         """
         let res3 = try StoryWorldInference.mergeAutomatic(reply3, for: req3, frame: &frame3, current: sheetsSameLoc)
-        let byName3 = Dictionary(uniqueKeysWithValues: res3.delta.sheets.map { ($0.name, $0) })
+        let byName3: [String: StoryCharacterVisualSheet] = Dictionary(uniqueKeysWithValues: res3.delta.sheets.map { ($0.name, $0) })
         #expect(byName3["巡夜差役"]?.dossier.presence == .away) // Minor departs after 2 silent turns (3 - 1 == 2).
         #expect(byName3["白衣剑客"]?.dossier.presence == .present) // Supporting stays until 5 silent turns.
 
@@ -751,7 +751,7 @@ struct StoryWorldInferenceAutomaticTests {
         frame6.state.location = "云海藏经阁"
         let req6 = try prepare(frame6, sheetsTurn6, using: settings)
         let res6 = try StoryWorldInference.mergeAutomatic(reply3, for: req6, frame: &frame6, current: sheetsTurn6)
-        let byName6 = Dictionary(uniqueKeysWithValues: res6.delta.sheets.map { ($0.name, $0) })
+        let byName6: [String: StoryCharacterVisualSheet] = Dictionary(uniqueKeysWithValues: res6.delta.sheets.map { ($0.name, $0) })
         #expect(byName6["白衣剑客"]?.dossier.presence == .away) // Supporting departs after 5 silent turns (6 - 1 == 5).
         #expect(byName6["苏青瓷"]?.dossier.presence == .present) // Travelling partner still protected.
         #expect(byName6["陆尘"]?.dossier.presence == .present) // Protagonist still protected.
