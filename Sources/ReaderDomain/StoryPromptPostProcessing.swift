@@ -99,12 +99,8 @@ public enum StoryPromptPostProcessing: String, Codable, CaseIterable, Sendable, 
         case .single:
             let nonEmpty = messages.filter { !$0.content.isEmpty }
             let joined = nonEmpty.map(\.content).joined(separator: separator)
-            var single = StoryModelMessage(
-                role: "user",
-                content: joined,
-                turnSequence: messages.compactMap(\.turnSequence).last
-            )
-            single.sources = messages.flatMap(\.sources)
+            let single = StoryModelMessage(role: "user", content: joined)
+                .withSources(messages.flatMap(\.sources))
             return [single]
         case .merge, .mergeTools:
             return Self.mergeConsecutiveRoles(messages, separator: separator)
@@ -127,14 +123,7 @@ public enum StoryPromptPostProcessing: String, Codable, CaseIterable, Sendable, 
         return messages.map { message in
             if message.role == "system" {
                 if !seenNonSystem { return message }
-                var converted = StoryModelMessage(
-                    role: "user",
-                    content: message.content,
-                    turnSequence: message.turnSequence
-                )
-                converted.sources = message.sources
-                converted.browserExtensionDepth = message.browserExtensionDepth
-                return converted
+                return message.withRole("user")
             } else {
                 seenNonSystem = true
                 return message
@@ -155,13 +144,10 @@ public enum StoryPromptPostProcessing: String, Codable, CaseIterable, Sendable, 
                 if last.content.isEmpty { combined = message.content }
                 else if message.content.isEmpty { combined = last.content }
                 else { combined = last.content + separator + message.content }
-                var joined = StoryModelMessage(
-                    role: last.role,
-                    content: combined,
-                    turnSequence: message.turnSequence ?? last.turnSequence
-                )
-                joined.sources = last.sources + message.sources
-                joined.browserExtensionDepth = last.browserExtensionDepth ?? message.browserExtensionDepth
+                var joined = last.withContent(combined).withSources(last.sources + message.sources)
+                if joined.browserExtensionDepth == nil, let depth = message.browserExtensionDepth {
+                    joined = joined.browserExtension(depth: depth)
+                }
                 result[result.count - 1] = joined
             } else {
                 result.append(message)

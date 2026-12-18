@@ -62,6 +62,12 @@ public struct StoryModelMessage: Codable, Equatable, Sendable {
         return copy
     }
 
+    func withSources(_ combined: [StoryPromptSource]) -> Self {
+        var copy = self
+        copy.sources = combined
+        return copy
+    }
+
     public init(role: String, content: String) {
         self.role = role
         self.content = content
