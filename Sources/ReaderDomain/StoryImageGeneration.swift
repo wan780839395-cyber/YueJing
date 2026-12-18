@@ -1,6 +1,13 @@
 import Foundation
 import Security
 import os
+#if canImport(CoreGraphics) && canImport(ImageIO)
+import CoreGraphics
+import ImageIO
+#endif
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 
 /// A request configuration, never a credential or proof of HTTP approval.
 public struct StoryImageModelConfiguration: Codable, Equatable, Sendable {
@@ -342,6 +349,74 @@ public enum StoryImageGenerator {
         }
     }
 
+    public struct DynamicPayload: Sendable {
+        public let prompt: String
+        public let referenceImagePaths: [String]
+        public let labels: [String]
+        public let size: String
+        public init(prompt: String, referenceImagePaths: [String], labels: [String], size: String) {
+            self.prompt = prompt
+            self.referenceImagePaths = referenceImagePaths
+            self.labels = labels
+            self.size = size
+        }
+    }
+
+    /// Downscale and JPEG-reencode oversized reference images strictly for the wire payload,
+    /// leaving original on-disk portrait/gallery files untouched. Small images (<= 1024px and <= 280 KB)
+    /// and non-decodable test stubs pass through unmodified.
+    static func prepareReferenceImageForUpload(
+        _ data: Data,
+        maxDimension: Int = 1024,
+        maxUncompressedBytes: Int = 280_000,
+        jpegQuality: Double = 0.82
+    ) -> Data {
+        #if canImport(CoreGraphics) && canImport(ImageIO)
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            return data
+        }
+        let maxSide = max(width, height)
+        if maxSide <= maxDimension && data.count <= maxUncompressedBytes {
+            return data
+        }
+        let targetSide = min(maxSide, maxDimension)
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetSide
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return data
+        }
+        let output = NSMutableData()
+        #if canImport(UniformTypeIdentifiers)
+        let jpegUTI = UTType.jpeg.identifier as CFString
+        #else
+        let jpegUTI = "public.jpeg" as CFString
+        #endif
+        guard let dest = CGImageDestinationCreateWithData(output as CFMutableData, jpegUTI, 1, nil) else {
+            return data
+        }
+        let encodeOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: max(0.3, min(0.95, jpegQuality))
+        ]
+        CGImageDestinationAddImage(dest, cgImage, encodeOptions as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return data }
+        let compressed = output as Data
+        guard !compressed.isEmpty else { return data }
+        if maxSide > maxDimension || compressed.count < data.count {
+            return compressed
+        }
+        #endif
+        return data
+    }
+
     public static func loadReferenceImageData(from paths: [String]) -> [Data] {
         paths.compactMap { path in
             guard !path.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else { return nil }
@@ -376,6 +451,7 @@ public enum StoryImageGenerator {
                                         admissionCheck: (@Sendable () throws -> Void)? = nil,
                                         sourceCheck: (@Sendable () async throws -> Void)? = nil,
                                         preflight: (@Sendable () throws -> Void)? = nil,
+                                        resolvePayload: (@Sendable () throws -> DynamicPayload)? = nil,
                                         fetch: Fetch? = nil) async throws -> StoryImageDelivery {
         let operation: @Sendable () async throws -> StoryImageDelivery = {
             try Task.checkCancellation()
@@ -387,7 +463,8 @@ public enum StoryImageGenerator {
                                      labels: referenceLabels, allowTextFallback: allowTextFallback,
                                      automatic: automatic, sessionID: sessionID, turn: turn,
                                      onQueueStateChange: onQueueStateChange,
-                                     admissionCheck: admissionCheck ?? preflight, sourceCheck: sourceCheck, beforeSend: preflight, save: { $0 })
+                                     admissionCheck: admissionCheck ?? preflight, sourceCheck: sourceCheck,
+                                     beforeSend: preflight, resolvePayload: resolvePayload, save: { $0 })
         }
         if fetch != nil || sessionID != nil { return try await operation() }
         return try await StoryImageGenerationLimiter.shared.run(onQueueStateChange: onQueueStateChange, operation)
@@ -545,7 +622,7 @@ public enum StoryImageGenerator {
                 try StoryCharacterVisualStore.willSendPortrait(sheet, sessionID: sessionID, profile: profile,
                                                               stylePreset: stylePreset, wasStored: wasStored, automatic: automatic,
                                                               turn: effectiveTurnIndex, defaults: preferences.value)
-            }, portraitTrace: trace, save: { delivery in
+            }, portraitTrace: trace, promptLanguage: language, save: { delivery in
                 trace?.step(.portraitOwner)
                 try Task.checkCancellation()
                 try await sourceCheck?()
@@ -718,6 +795,7 @@ public enum StoryImageGenerator {
                                 allow400Fallback: Bool? = nil,
                                 allowArtistic400Retry: Bool? = nil,
                                 promptLanguage: StoryIllustrationPromptLanguage? = nil,
+                                resolvePayload: (@Sendable () throws -> DynamicPayload)? = nil,
                                 save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
         do {
             return try await performSingle(
@@ -728,7 +806,8 @@ public enum StoryImageGenerator {
                 sessionID: sessionID, turn: turn, portrait: portrait,
                 onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
                 admissionCheck: admissionCheck, sourceCheck: sourceCheck,
-                beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+                beforeSend: beforeSend, portraitTrace: portraitTrace,
+                promptLanguage: promptLanguage, resolvePayload: resolvePayload, save: save
             )
         } catch {
             // Connection probes never switch away from the tested endpoint.
@@ -749,7 +828,8 @@ public enum StoryImageGenerator {
                             sessionID: sessionID, turn: turn, portrait: portrait,
                             onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
                             admissionCheck: admissionCheck, sourceCheck: sourceCheck,
-                            beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+                            beforeSend: beforeSend, portraitTrace: portraitTrace,
+                            promptLanguage: promptLanguage, resolvePayload: resolvePayload, save: save
                         )
                         StoryModelFallbackRouting.notifySwitch(role: .image, profileName: route.name, model: route.configuration.model)
                         return output
@@ -780,7 +860,8 @@ public enum StoryImageGenerator {
                     sessionID: sessionID, turn: turn, portrait: portrait,
                     onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
                     admissionCheck: admissionCheck, sourceCheck: sourceCheck,
-                    beforeSend: beforeSend, portraitTrace: portraitTrace, save: save
+                    beforeSend: beforeSend, portraitTrace: portraitTrace,
+                    promptLanguage: lang, resolvePayload: nil, save: save
                 )
             }
             throw lastError
@@ -799,6 +880,8 @@ public enum StoryImageGenerator {
                                 sourceCheck: (@Sendable () async throws -> Void)? = nil,
                                 beforeSend: (@Sendable () throws -> Void)? = nil,
                                 portraitTrace: StoryRequestTrace? = nil,
+                                promptLanguage: StoryIllustrationPromptLanguage? = nil,
+                                resolvePayload: (@Sendable () throws -> DynamicPayload)? = nil,
                                 save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
         try Task.checkCancellation()
         let endpoint = configuration.endpoint
@@ -810,35 +893,60 @@ public enum StoryImageGenerator {
             try await networkFetch(request, classifyMismatch: probeKey != nil && request.httpMethod == "POST",
                                    trace: request.httpMethod == "POST" ? portraitTrace : nil)
         }
-        let requested = referenceImageData.count + referenceImagePaths.count
+        let initialPayload = DynamicPayload(prompt: prompt, referenceImagePaths: referenceImagePaths, labels: labels, size: configuration.size)
+        let resolvedState = OSAllocatedUnfairLock(initialState: initialPayload)
         let chat = endpoint.path.hasSuffix("/chat/completions")
+        let effectiveLanguage = promptLanguage ?? StoryInlineImageGuidance.promptLanguage()
         func post(attach: Bool, size: String, rejectedStatus: Int? = nil, useMultipartEdits: Bool = true) async throws -> Output {
             let work: @Sendable () async throws -> Data = {
                 await onSubmission?()
                 try Task.checkCancellation()
                 if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
+                try await sourceCheck?()
+                try Task.checkCancellation()
+                let currentPayload: DynamicPayload
+                if let resolvePayload {
+                    let latest = try resolvePayload()
+                    resolvedState.withLock { $0 = latest }
+                    currentPayload = latest
+                } else {
+                    currentPayload = initialPayload
+                }
+                let activePrompt = currentPayload.prompt
+                let activePaths = currentPayload.referenceImagePaths
+                let activeLabels = currentPayload.labels
+                let activeSize = resolvePayload != nil ? currentPayload.size : size
+                let activeRequested = referenceImageData.count + activePaths.count
+                let shouldAttach = attach && activeRequested > 0
                 // Load files only after both queues. Waiting jobs must neither retain
                 // base64 copies of large images nor upload a since-deleted local photo.
-                let images = attach ? referenceImageData + loadReferenceImageData(from: referenceImagePaths) : []
-                guard !attach || (images.count == requested &&
-                    images.allSatisfy({ !$0.isEmpty && (!portrait || StoryPortraitFiles.isImage($0)) })) else {
+                let rawImages: [Data]
+                if shouldAttach {
+                    rawImages = resolvePayload == nil
+                        ? referenceImageData + loadReferenceImageData(from: referenceImagePaths)
+                        : referenceImageData + loadReferenceImageData(from: activePaths)
+                } else {
+                    rawImages = []
+                }
+                guard !shouldAttach || (rawImages.count == activeRequested &&
+                    rawImages.allSatisfy({ !$0.isEmpty && (!portrait || StoryPortraitFiles.isImage($0)) })) else {
                     throw StoryPortraitIssue.missing
                 }
-                let editsURL = (!chat && attach && !images.isEmpty && useMultipartEdits) ? editsEndpoint(for: endpoint) : nil
+                let images = rawImages.map { prepareReferenceImageForUpload($0) }
+                let editsURL = (!chat && shouldAttach && !images.isEmpty && useMultipartEdits) ? editsEndpoint(for: endpoint) : nil
                 let targetURL = editsURL ?? endpoint
                 let contentType: String
                 let bytes: Data
                 if editsURL != nil {
                     let boundary = "YueJingBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
                     contentType = "multipart/form-data; boundary=\(boundary)"
-                    let fullPrompt = ([prompt] + images.indices.map(label)).joined(separator: "\n")
+                    let fullPrompt = ([activePrompt] + images.indices.map { label($0, in: activeLabels) }).joined(separator: "\n")
                     bytes = multipartEditsBody(boundary: boundary, model: configuration.model, prompt: fullPrompt,
-                                               size: size, quality: configuration.quality, images: images)
+                                               size: activeSize, quality: configuration.quality, images: images)
                 } else {
                     contentType = "application/json"
-                    bytes = try body(including: images, size: size)
+                    bytes = try buildBody(prompt: activePrompt, activeLabels: activeLabels, including: images, size: activeSize)
                 }
-                try await sourceCheck?()
                 try Task.checkCancellation()
                 // A queued job must not keep using a credential after a configuration change.
                 let key = try routeKeyOverride ?? probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
@@ -854,11 +962,11 @@ public enum StoryImageGenerator {
                 do { response = try await send(request) }
                 catch StoryModelTransportError.http(let status) where editsURL != nil && [404, 405, 501].contains(status) {
                     throw AuthorizedFallback.jsonReferenceImages
-                } catch StoryModelTransportError.http(let status) where attach && [400, 413, 415, 422].contains(status) {
+                } catch StoryModelTransportError.http(let status) where shouldAttach && [400, 413, 415, 422].contains(status) {
                     guard allowTextFallback else { throw StoryPortraitIssue.rejected(status) }
                     throw AuthorizedFallback.text(status)
                 } catch StoryModelTransportError.http(let status)
-                    where !chat && requested == 0 && fallbackSize != nil && fallbackSize != size && [400, 422].contains(status) {
+                    where !chat && activeRequested == 0 && fallbackSize != nil && fallbackSize != activeSize && [400, 422].contains(status) {
                     throw AuthorizedFallback.originalSize
                 }
                 try Task.checkCancellation()
@@ -870,10 +978,15 @@ public enum StoryImageGenerator {
             }
             @Sendable func persist(_ image: Data) async throws -> Output {
                 try Task.checkCancellation()
-                let receipt = StoryImageReferenceReceipt(requested: requested, sent: requested,
-                                                         accepted: requested > 0 && rejectedStatus == nil,
+                let finalPayload = resolvedState.withLock { $0 }
+                let activeRequested = referenceImageData.count + finalPayload.referenceImagePaths.count
+                let shouldAttach = attach && activeRequested > 0
+                let receipt = StoryImageReferenceReceipt(requested: activeRequested, sent: activeRequested,
+                                                         accepted: activeRequested > 0 && rejectedStatus == nil,
                                                          rejectedStatus: rejectedStatus)
-                let submitted = attach ? ([prompt] + (0..<requested).map(label)).joined(separator: "\n") : prompt
+                let submitted = shouldAttach
+                    ? ([finalPayload.prompt] + (0..<activeRequested).map { label($0, in: finalPayload.labels) }).joined(separator: "\n")
+                    : finalPayload.prompt
                 return try await save(StoryImageDelivery(imageData: image, referenceReceipt: receipt, submittedPrompt: submitted))
             }
             guard let sessionID else { return try await persist(work()) }
@@ -888,19 +1001,25 @@ public enum StoryImageGenerator {
                 try admissionCheck?()
             }, save: persist, operation: work)
         }
-        @Sendable func label(_ index: Int) -> String {
-            if labels.indices.contains(index) { return "Reference #\(index + 1): \(labels[index])" }
-            return "Reference #\(index + 1) belongs to subject \(index + 1). Use facial identity only. Follow the current scene for clothes, hair, pose, camera and setting."
+        @Sendable func label(_ index: Int, in activeLabels: [String]) -> String {
+            if activeLabels.indices.contains(index) {
+                return effectiveLanguage == .chinese
+                    ? "参考图 \(index + 1)：\(activeLabels[index])"
+                    : "Reference #\(index + 1): \(activeLabels[index])"
+            }
+            return effectiveLanguage == .chinese
+                ? "参考图 \(index + 1) 对应第 \(index + 1) 位入画角色。仅参考面部五官与稳定辨识特征，衣着、发型、姿势、机位与场景严格服从本镜头描述。"
+                : "Reference #\(index + 1) belongs to subject \(index + 1). Use facial identity only. Follow the current scene for clothes, hair, pose, camera and setting."
         }
-        @Sendable func body(including images: [Data], size: String) throws -> Data {
+        @Sendable func buildBody(prompt activePrompt: String, activeLabels: [String], including images: [Data], size: String) throws -> Data {
             let urls = images.map { "data:image/\(imageFormat($0));base64,\($0.base64EncodedString())" }
             var json: [String: Any] = ["model": configuration.model]
             if chat {
-                var content: Any = prompt
+                var content: Any = activePrompt
                 if !urls.isEmpty {
-                    var parts: [[String: Any]] = [["type": "text", "text": prompt]]
+                    var parts: [[String: Any]] = [["type": "text", "text": activePrompt]]
                     for (index, url) in urls.enumerated() {
-                        parts.append(["type": "text", "text": label(index)])
+                        parts.append(["type": "text", "text": label(index, in: activeLabels)])
                         parts.append(["type": "image_url", "image_url": ["url": url]])
                     }
                     content = parts
@@ -908,7 +1027,7 @@ public enum StoryImageGenerator {
                 json["messages"] = [["role": "user", "content": content]]
                 json["stream"] = false
             } else {
-                json["prompt"] = ([prompt] + urls.indices.map(label)).joined(separator: "\n")
+                json["prompt"] = ([activePrompt] + urls.indices.map { label($0, in: activeLabels) }).joined(separator: "\n")
                 json["size"] = size
                 json["quality"] = configuration.quality
                 json["style"] = configuration.style
@@ -916,8 +1035,9 @@ public enum StoryImageGenerator {
             }
             return try JSONSerialization.data(withJSONObject: json)
         }
+        let initialRequested = referenceImageData.count + referenceImagePaths.count
         do {
-            do { return try await post(attach: requested > 0, size: configuration.size) }
+            do { return try await post(attach: initialRequested > 0 || resolvePayload != nil, size: configuration.size) }
             catch AuthorizedFallback.jsonReferenceImages {
                 try Task.checkCancellation()
                 return try await post(attach: true, size: configuration.size, useMultipartEdits: false)

@@ -139,20 +139,28 @@ enum StoryPortraitWork {
             guard sheet.canManuallyDrawPortrait(profile: profile) else { throw StoryPortraitIssue.incomplete }
         }
         guard let configuration = try StoryImageModelVault.load() else { throw StoryPortraitIssue.unconfigured }
-        let currentTurn = try await turn(sessionID, sheet: sheet)
+        var activeSheet = sheet
+        if automatic,
+           let latest = Store.load(sessionID: sessionID).first(where: { $0.id == sheet.id }),
+           latest.replacesQueuedPortrait(sheet, sessionID: sessionID, priorProfile: profile, profile: profile),
+           latest.hasPortraitBasics(profile: profile) {
+            activeSheet = latest
+        }
+        let queuedSheet = activeSheet
+        let currentTurn = try await turn(sessionID, sheet: queuedSheet)
         let store = await StoryCharacterAutoPortraitCoordinator.shared.store(for: sessionID)
         let checkOwner: @Sendable () async throws -> Void = {
-            if automatic, let latest = Store.load(sessionID: sessionID).first(where: { $0.id == sheet.id }),
-               latest.replacesQueuedPortrait(sheet, sessionID: sessionID, priorProfile: profile, profile: profile) {
+            if automatic, let latest = Store.load(sessionID: sessionID).first(where: { $0.id == queuedSheet.id }),
+               latest.replacesQueuedPortrait(queuedSheet, sessionID: sessionID, priorProfile: profile, profile: profile) {
                 throw StoryPortraitIssue.stale
             }
-            guard let store, sheet.isProtagonist || automatic || sheet.isFirstPortraitForNewBody else { return }
-            try await store.checkPortraitOwner(sessionID: sessionID, person: sheet,
-                                               requiresEnhancements: automatic || sheet.isFirstPortraitForNewBody,
+            guard let store, queuedSheet.isProtagonist || automatic || queuedSheet.isFirstPortraitForNewBody else { return }
+            try await store.checkPortraitOwner(sessionID: sessionID, person: queuedSheet,
+                                               requiresEnhancements: automatic || queuedSheet.isFirstPortraitForNewBody,
                                                expectedProfile: automatic ? profile : nil)
         }
         try await checkOwner()
-        let target = automatic ? sheet : try Store.prepareManualPortrait(sheet, sessionID: sessionID, turn: currentTurn)
+        let target = automatic ? queuedSheet : try Store.prepareManualPortrait(queuedSheet, sessionID: sessionID, turn: currentTurn)
         let result = try await StoryImageGenerator.generateCharacterPortrait(
             for: target, stylePrompt: worldPrompt(sessionID, genre: genre), configuration: configuration,
             sessionID: sessionID, effectiveTurnIndex: currentTurn, directory: StoryPortraitFiles.directory,

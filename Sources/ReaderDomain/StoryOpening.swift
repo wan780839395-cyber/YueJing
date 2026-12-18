@@ -105,48 +105,124 @@ extension LibraryService {
                                           opening: session.opening, scope: settings.scope)
     }
 
+    /// Fetches 1–2 early descriptive original-book paragraphs per named canonical character for cast dossier alignment.
+    func canonCharacterReferences(for names: [String], session: StorySession,
+                                  settings: StoryReferenceSettings = .init(),
+                                  maxPerName: Int = 2) async throws -> [StoryBookSnippet] {
+        var cleaned: [String] = []
+        var seenNames = Set<String>()
+        for raw in names {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, !StoryBookFactExtractor.isGenericTriggerWord(trimmed),
+                  seenNames.insert(trimmed.lowercased()).inserted else { continue }
+            cleaned.append(trimmed)
+        }
+        guard !session.isStandalone, !session.isPureTavern,
+              settings.scope != .openingOnly, !cleaned.isEmpty,
+              let book = try await store.book(id: session.bookID),
+              book.versionID == session.versionID else { return [] }
+        let cap = max(1, min(cleaned.count * max(1, maxPerName), 8))
+        return try await scanBookSnippets(for: cleaned, book: book, maxSnippets: cap,
+                                          opening: session.opening, scope: settings.scope,
+                                          perKeywordLimit: max(1, maxPerName),
+                                          preferFreshOverOpening: false)
+    }
+
     func localBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int? = nil) async throws -> [String] {
         try await scanBookSnippets(for: keywords, book: book, maxSnippets: maxSnippets, opening: nil).map(\.text)
     }
 
+    private struct ScoredBookSnippet: Sendable {
+        let snippet: StoryBookSnippet
+        let primaryKeywordIndex: Int
+        let matchedKeywordIndices: Set<Int>
+        let score: Int
+        let overlapsOpening: Bool
+        let order: Int
+    }
+
     private func scanBookSnippets(for keywords: [String], book: LibraryBook, maxSnippets: Int?, opening: String?,
-                                  scope: StoryReferenceScope = .guarded) async throws -> [StoryBookSnippet] {
-        guard !keywords.isEmpty else { return [] }
+                                  scope: StoryReferenceScope = .guarded,
+                                  perKeywordLimit: Int = 2,
+                                  preferFreshOverOpening: Bool = true) async throws -> [StoryBookSnippet] {
+        let cleanedKeywords = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleanedKeywords.isEmpty else { return [] }
+        if let maxSnippets, maxSnippets <= 0 { return [] }
         guard let current = try await store.book(id: book.id), current.versionID == book.versionID,
               current.format == book.format, current.addedAt == book.addedAt else { throw LibraryError.missingBook }
-        var snippets: [StoryBookSnippet] = [], seen = Set<String>()
+        var candidates: [ScoredBookSnippet] = []
+        var seenText = Set<String>()
+        var hitCountsByKeyword = [Int: Int]()
+        let perKeywordScanBudget = maxSnippets == nil ? 12 : max(6, min(16, (maxSnippets ?? 6) * 3))
+        let totalCandidatePoolCap = maxSnippets == nil ? 240 : max(48, min(180, (maxSnippets ?? 6) * 20))
+        var sequenceOrder = 0
         let needsProgress = opening != nil && scope != .unrestricted
+        let normalizedOpening = opening?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // readEnd is exclusive, in the same units as source.utf16Offset. In guarded mode
         // a hit straddling the cursor stays whole and private. In read-only mode callers
         // truncate before matching, including the context used to display the evidence.
         func collect(_ text: String, readEnd: Int, base: Int = 0, spine: Int? = nil) {
-            for hit in StoryBookFactExtractor.extractSnippets(for: keywords, from: text, maxSnippets: maxSnippets) where seen.insert(hit).inserted {
-                guard opening != nil else {
-                    snippets.append(.init(text: hit, spoilerGuard: false))
-                    if snippets.count == maxSnippets { break }
+            guard candidates.count < totalCandidatePoolCap else { return }
+            let remainingKeywords = cleanedKeywords.enumerated().compactMap { index, word -> (Int, String)? in
+                (hitCountsByKeyword[index, default: 0] < perKeywordScanBudget) ? (index, word) : nil
+            }
+            guard !remainingKeywords.isEmpty else { return }
+            let rawHits = StoryBookFactExtractor.extractParagraphCandidates(
+                for: remainingKeywords.map(\.1),
+                from: text,
+                maxPerKeyword: max(2, perKeywordScanBudget / 2)
+            )
+            for hit in rawHits {
+                guard seenText.insert(hit.text).inserted else { continue }
+                let mappedIndices = Set(hit.matchedKeywordIndices.compactMap { localIdx -> Int? in
+                    localIdx < remainingKeywords.count ? remainingKeywords[localIdx].0 : nil
+                })
+                let primaryIndex = mappedIndices.min() ?? remainingKeywords[min(hit.primaryKeywordIndex, remainingKeywords.count - 1)].0
+                guard hitCountsByKeyword[primaryIndex, default: 0] < perKeywordScanBudget else { continue }
+                if opening == nil {
+                    let item = ScoredBookSnippet(
+                        snippet: .init(text: hit.text, spoilerGuard: false),
+                        primaryKeywordIndex: primaryIndex,
+                        matchedKeywordIndices: mappedIndices,
+                        score: hit.score,
+                        overlapsOpening: false,
+                        order: sequenceOrder
+                    )
+                    sequenceOrder += 1
+                    candidates.append(item)
+                    hitCountsByKeyword[primaryIndex, default: 0] += 1
+                    if candidates.count >= totalCandidatePoolCap { break }
                     continue
                 }
-                let range = text.range(of: hit, options: .literal)
-                let isRead = range.map { base + $0.upperBound.utf16Offset(in: text) <= readEnd } ?? false
+                let range = hit.range
+                let isRead = base + range.upperBound.utf16Offset(in: text) <= readEnd
                 if scope == .throughReading && !isRead { continue }
-                let disclosed = opening?.range(of: hit, options: .literal) != nil
-                var snippet = StoryBookSnippet(text: hit, spoilerGuard: scope == .guarded && !isRead && !disclosed)
-                if let range {
-                    let offset = base + range.lowerBound.utf16Offset(in: text)
-                    let context: String
-                    if !isRead && disclosed {
-                        // The exact excerpt is known. Adjacent lines may not be.
-                        context = hit
-                    } else {
-                        let end = isRead && readEnd - base < text.utf16.count
-                            ? String.Index(utf16Offset: readEnd - base, in: text) : text.endIndex
-                        context = String(text[..<range.lowerBound].suffix(160)) + hit + String(text[range.upperBound..<end].prefix(160))
-                    }
-                    snippet.source = .init(bookID: book.id, versionID: book.versionID, spineIndex: spine,
-                                           utf16Offset: offset, nearbyText: context)
+                let disclosed = !normalizedOpening.isEmpty && normalizedOpening.range(of: hit.text, options: .literal) != nil
+                var snippet = StoryBookSnippet(text: hit.text, spoilerGuard: scope == .guarded && !isRead && !disclosed)
+                let offset = base + range.lowerBound.utf16Offset(in: text)
+                let context: String
+                if !isRead && disclosed {
+                    // The exact excerpt is known. Adjacent lines may not be.
+                    context = hit.text
+                } else {
+                    let end = isRead && readEnd - base < text.utf16.count
+                        ? String.Index(utf16Offset: readEnd - base, in: text) : text.endIndex
+                    context = String(text[..<range.lowerBound].suffix(160)) + hit.text + String(text[range.upperBound..<end].prefix(160))
                 }
-                snippets.append(snippet)
-                if snippets.count == maxSnippets { break }
+                snippet.source = .init(bookID: book.id, versionID: book.versionID, spineIndex: spine,
+                                       utf16Offset: offset, nearbyText: context)
+                let item = ScoredBookSnippet(
+                    snippet: snippet,
+                    primaryKeywordIndex: primaryIndex,
+                    matchedKeywordIndices: mappedIndices,
+                    score: hit.score,
+                    overlapsOpening: disclosed,
+                    order: sequenceOrder
+                )
+                sequenceOrder += 1
+                candidates.append(item)
+                hitCountsByKeyword[primaryIndex, default: 0] += 1
+                if candidates.count >= totalCandidatePoolCap { break }
             }
         }
         switch book.format {
@@ -176,7 +252,7 @@ extension LibraryService {
                         collect(String(text[..<end]), readEnd: readEnd, spine: index)
                     } else { collect(text, readEnd: readEnd, spine: index) }
                 }
-                if snippets.count == maxSnippets { break }
+                if candidates.count >= totalCandidatePoolCap { break }
             }
         case .txt:
             let anchor = needsProgress ? try await store.storyReadingAnchor(for: book) : nil
@@ -211,30 +287,138 @@ extension LibraryService {
                         collect(partialLine + text[..<newline], readEnd: readEnd, base: base)
                         partialLine = String(text[text.index(after: newline)...])
                     } else { partialLine += text }
-                    if snippets.count == maxSnippets { break }
+                    if candidates.count >= totalCandidatePoolCap { break }
                     cursor = end
                 }
                 await source.close()
             } catch { await source.close(); throw error }
         }
-        return snippets
+        return Self.selectRankedBookSnippets(
+            from: candidates,
+            keywordCount: cleanedKeywords.count,
+            maxSnippets: maxSnippets,
+            perKeywordLimit: perKeywordLimit,
+            preferFreshOverOpening: preferFreshOverOpening
+        )
     }
+
+    private static func selectRankedBookSnippets(
+        from candidates: [ScoredBookSnippet],
+        keywordCount: Int,
+        maxSnippets: Int?,
+        perKeywordLimit: Int,
+        preferFreshOverOpening: Bool
+    ) -> [StoryBookSnippet] {
+        guard !candidates.isEmpty else { return [] }
+        let limit = maxSnippets ?? candidates.count
+        guard limit > 0 else { return [] }
+        let ordered = candidates.sorted { lhs, rhs in
+            if preferFreshOverOpening && lhs.overlapsOpening != rhs.overlapsOpening {
+                return !lhs.overlapsOpening
+            }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.primaryKeywordIndex != rhs.primaryKeywordIndex {
+                return lhs.primaryKeywordIndex < rhs.primaryKeywordIndex
+            }
+            return lhs.order < rhs.order
+        }
+        var chosen: [ScoredBookSnippet] = []
+        var chosenOrders = Set<Int>()
+        var perKeyTaken = [Int: Int]()
+        // Round-robin across keywords in priority order so no single entity monopolizes all slots.
+        let rounds = max(1, perKeywordLimit)
+        for _ in 0..<rounds {
+            for keyIndex in 0..<keywordCount {
+                guard chosen.count < limit else { break }
+                guard perKeyTaken[keyIndex, default: 0] < rounds else { continue }
+                if let pick = ordered.first(where: { !chosenOrders.contains($0.order) && $0.matchedKeywordIndices.contains(keyIndex) }) {
+                    chosen.append(pick)
+                    chosenOrders.insert(pick.order)
+                    perKeyTaken[keyIndex, default: 0] += 1
+                }
+            }
+            if chosen.count >= limit { break }
+        }
+        // Fill any remaining slots with the highest-scored leftovers.
+        if chosen.count < limit {
+            for item in ordered where !chosenOrders.contains(item.order) {
+                chosen.append(item)
+                chosenOrders.insert(item.order)
+                if chosen.count >= limit { break }
+            }
+        }
+        return chosen.map(\.snippet)
+    }
+}
+
+public struct StoryBookParagraphCandidate: Sendable {
+    public let text: String
+    public let range: Range<String.Index>
+    public let primaryKeywordIndex: Int
+    public let matchedKeywordIndices: Set<Int>
+    public let score: Int
 }
 
 public enum StoryBookFactExtractor {
     private static let stopWords: Set<String> = [
-        "我", "你", "他", "她", "它", "我们", "你们", "他们", "自己", "这个", "那个", "这里", "那里", "什么", "一个", "一些",
-        "的", "了", "和", "在", "也", "然后", "于是", "因为", "所以", "但是", "如果", "已经", "还是", "没有", "可以", "看到", "看见",
+        "我", "你", "他", "她", "它", "我们", "你们", "他们", "她们", "自己", "这个", "那个", "这里", "那里", "哪里", "什么", "一个", "一些",
+        "的", "了", "和", "在", "也", "然后", "于是", "因为", "所以", "但是", "可是", "然而", "如果", "要是", "虽然", "已经", "还是", "没有",
+        "可以", "看到", "看见", "知道", "成为", "出身", "觉得", "感觉", "好像", "似乎", "时候", "突然", "不过", "其实", "只是", "不是",
+        "这么", "那么", "怎么", "这样", "那样", "一下", "一点", "一般", "一直", "开始", "现在", "刚才", "今天", "昨天", "明天", "地方",
+        "事情", "东西", "问题", "大家", "所有人", "人们", "有人", "没人", "为什么", "因此", "并且", "或者", "甚至", "只要", "只有", "即使",
+        "哪怕", "为了", "关于", "对于", "通过", "按照", "根据", "看着", "听着", "说着", "问道", "笑道", "说道", "回答", "开口", "转身",
+        "抬头", "低头", "点头", "摇头", "眉头", "眼神", "目光", "声音", "语气", "心中", "心里", "面前", "眼前", "身边", "周围", "空气",
+        "片刻", "瞬间", "不由", "不禁", "顿时", "立刻", "马上", "终于", "依然", "仍然", "竟然", "居然", "果然", "确实", "实在", "非常",
+        "十分", "特别", "完全", "绝对", "肯定", "一定", "必须", "需要", "想要", "希望", "打算", "准备", "继续", "停止", "进入", "离开",
+        "来到", "回到", "走到", "看向", "望向", "明白", "理解", "发现", "注意", "想起", "记得", "忘记", "相信", "怀疑", "担心", "害怕",
+        "喜欢", "讨厌", "愿意", "能够", "无法", "不能", "不会", "不要", "不用", "没法", "不行", "不错", "很好", "不少", "许多", "很多",
+        "一切", "所有", "整个", "每个", "任何", "其他", "另外", "彼此", "互相", "一起", "同时", "再次", "重新", "直接", "慢慢", "轻轻",
+        "缓缓", "微微", "悄悄", "默默", "淡淡", "冷冷", "连忙", "赶紧", "急忙", "难道", "毕竟", "反正", "至少", "大概", "也许", "或许",
+        "可能", "应该", "仿佛", "宛如", "犹如", "如同", "一样", "似的", "左右", "上下", "前后", "内外", "之中", "之上", "之下", "之前",
+        "之后", "以来", "以后", "以前", "如今", "此刻", "此时", "当时", "那时候", "这一刻", "一个人", "两个人",
         "a", "an", "the", "and", "or", "but", "at", "by", "for", "from", "in", "of", "on", "to", "with", "is", "are", "was", "were",
-        "be", "been", "have", "has", "had", "i", "you", "he", "she", "it", "we", "they", "me", "my", "his", "her", "their", "this", "that", "then"
+        "be", "been", "have", "has", "had", "i", "you", "he", "she", "it", "we", "they", "me", "my", "his", "her", "their", "this", "that", "then",
+        "there", "where", "what", "when", "which", "would", "could", "should", "about", "after", "before", "into", "onto", "over", "under",
+        "just", "only", "very", "also", "even", "still", "than", "some", "more", "most", "much", "many", "other", "another", "each", "every",
+        "both", "such", "here", "know", "think", "make", "take", "come", "look", "want", "give", "find", "tell", "said", "says", "like", "well",
+        "back", "down", "away", "around", "through", "because", "while", "though", "again", "never", "always"
     ]
 
-    public static func extractKeywords(from texts: [String], roleName: String) -> [String] {
+    private static let loreDensityCues: [String] = [
+        "乃是", "号称", "并称", "名为", "来自", "境界", "性格", "外貌", "身材", "修为", "宗主", "长老", "师姐", "师兄",
+        "世家", "帝国", "王国", "势力", "流派", "秘法", "法宝", "能力", "弱点", "传言", "擅长", "穿着", "身穿", "容貌",
+        "眼眸", "长发", "被称为", "人称", "身份", "家族", "组织", "法则", "规则", "体系", "擅长", "气质", "闻名", "规矩"
+    ]
+
+    public static func isGenericTriggerWord(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let key = trimmed.lowercased()
+        if stopWords.contains(key) { return true }
+        if trimmed.count == 1 { return true }
+        return false
+    }
+
+    public static func extractKeywords(from texts: [String], roleName: String, priorityEntities: [String] = []) -> [String] {
         var keys: [String] = [], seen = Set<String>()
-        func add(_ word: String) {
-            let key = word.lowercased()
-            guard word.contains(where: \.isLetter), !stopWords.contains(key), seen.insert(key).inserted else { return }
-            keys.append(word)
+        func add(_ word: String, allowSingleChar: Bool = false) {
+            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !trimmed.isEmpty,
+                  trimmed.contains(where: \.isLetter),
+                  allowSingleChar || trimmed.count > 1,
+                  !stopWords.contains(key),
+                  seen.insert(key).inserted else { return }
+            keys.append(trimmed)
+        }
+        // Highest priority: explicit known/present character names & entities mentioned in current turn.
+        let combined = texts.joined(separator: "\n")
+        for entity in priorityEntities {
+            let trimmed = entity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, !stopWords.contains(trimmed.lowercased()) else { continue }
+            if combined.localizedCaseInsensitiveContains(trimmed) {
+                add(trimmed)
+            }
         }
         let tokenizer = NLTokenizer(unit: .word)
         for text in texts {
@@ -246,7 +430,7 @@ public enum StoryBookFactExtractor {
             }
         }
         // Keep the explicit player name intact, even for single-character or multiword names.
-        add(roleName.trimmingCharacters(in: .whitespacesAndNewlines))
+        add(roleName, allowSingleChar: true)
         return keys
     }
 
@@ -274,6 +458,121 @@ public enum StoryBookFactExtractor {
             }
         }
         return snippets
+    }
+
+    /// Extracts complete, scored paragraphs around keyword hits for direct consumption by the main model.
+    /// Verbatim from bookText (never rewrites or censors).
+    public static func extractParagraphCandidates(
+        for keywords: [String],
+        from bookText: String,
+        maxPerKeyword: Int = 8
+    ) -> [StoryBookParagraphCandidate] {
+        guard !bookText.isEmpty, maxPerKeyword > 0 else { return [] }
+        let cleaned = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var candidates: [StoryBookParagraphCandidate] = []
+        var seen = Set<String>()
+        for (keywordIndex, keyword) in cleaned.enumerated() where !keyword.isEmpty {
+            var hitsForKey = 0
+            var start = bookText.startIndex
+            while start < bookText.endIndex,
+                  hitsForKey < maxPerKeyword,
+                  let hit = bookText.range(of: keyword, options: .caseInsensitive, range: start..<bookText.endIndex) {
+                let rawLeft = bookText[..<hit.lowerBound].lastIndex(where: \.isNewline).map { bookText.index(after: $0) } ?? bookText.startIndex
+                let rawRight = bookText[hit.upperBound...].firstIndex(where: \.isNewline) ?? bookText.endIndex
+                let sliceRange = boundedSentenceRange(in: bookText, paragraph: rawLeft..<rawRight, around: hit, maxLength: 380)
+                let trimmed = trimmedRange(in: bookText, within: sliceRange)
+                let paragraph = String(bookText[trimmed])
+                if !paragraph.isEmpty, seen.insert(paragraph).inserted {
+                    var matchedIndices = Set<Int>([keywordIndex])
+                    for (otherIndex, otherWord) in cleaned.enumerated() where otherIndex != keywordIndex && !otherWord.isEmpty {
+                        if paragraph.localizedCaseInsensitiveContains(otherWord) {
+                            matchedIndices.insert(otherIndex)
+                        }
+                    }
+                    let primary = matchedIndices.min() ?? keywordIndex
+                    let score = scoreParagraph(paragraph, matchedCount: matchedIndices.count, primaryKeywordIndex: primary, occurrenceIndex: hitsForKey)
+                    candidates.append(StoryBookParagraphCandidate(
+                        text: paragraph,
+                        range: trimmed,
+                        primaryKeywordIndex: primary,
+                        matchedKeywordIndices: matchedIndices,
+                        score: score
+                    ))
+                    hitsForKey += 1
+                }
+                start = rawRight < bookText.endIndex ? bookText.index(after: rawRight) : bookText.endIndex
+            }
+        }
+        return candidates
+    }
+
+    private static func boundedSentenceRange(
+        in text: String,
+        paragraph: Range<String.Index>,
+        around hit: Range<String.Index>,
+        maxLength: Int
+    ) -> Range<String.Index> {
+        let paragraphSlice = text[paragraph]
+        guard paragraphSlice.count > maxLength else { return paragraph }
+        let half = maxLength / 2
+        let lowerFloor = text.index(hit.lowerBound, offsetBy: -half, limitedBy: paragraph.lowerBound) ?? paragraph.lowerBound
+        let upperCeil = text.index(hit.upperBound, offsetBy: half, limitedBy: paragraph.upperBound) ?? paragraph.upperBound
+        let sentenceEnds: Set<Character> = ["。", "！", "？", "；", ".", "!", "?"]
+        let left: String.Index
+        if lowerFloor > paragraph.lowerBound,
+           let boundary = text[lowerFloor..<hit.lowerBound].firstIndex(where: { sentenceEnds.contains($0) }) {
+            let next = text.index(after: boundary)
+            left = next < hit.lowerBound ? next : lowerFloor
+        } else {
+            left = lowerFloor
+        }
+        let right: String.Index
+        if upperCeil < paragraph.upperBound,
+           let boundary = text[hit.upperBound..<upperCeil].lastIndex(where: { sentenceEnds.contains($0) }) {
+            right = text.index(after: boundary)
+        } else {
+            right = upperCeil
+        }
+        return left..<right
+    }
+
+    private static func trimmedRange(in text: String, within range: Range<String.Index>) -> Range<String.Index> {
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        while lower < upper, text[lower].isWhitespace {
+            lower = text.index(after: lower)
+        }
+        while upper > lower {
+            let prev = text.index(before: upper)
+            if text[prev].isWhitespace { upper = prev } else { break }
+        }
+        return lower..<upper
+    }
+
+    private static func scoreParagraph(_ paragraph: String, matchedCount: Int, primaryKeywordIndex: Int, occurrenceIndex: Int) -> Int {
+        var score = 10
+        if matchedCount > 1 {
+            score += (matchedCount - 1) * 30
+        }
+        if primaryKeywordIndex < 4 {
+            score += 14 - primaryKeywordIndex * 2
+        }
+        var cueHits = 0
+        for cue in loreDensityCues where paragraph.contains(cue) {
+            cueHits += 1
+            if cueHits >= 3 { break }
+        }
+        score += cueHits * 6
+        let length = paragraph.count
+        if (45...380).contains(length) {
+            score += 8
+        } else if length < 24 {
+            let isShortCheer = paragraph.hasPrefix("“") || paragraph.hasPrefix("\"") || paragraph.contains("！") || paragraph.contains("!")
+            score -= isShortCheer ? 14 : 6
+        }
+        // Slight preference for earlier introductions of an entity.
+        score += max(0, 6 - occurrenceIndex)
+        return score
     }
 }
 
@@ -405,17 +704,17 @@ public enum StoryWorldGenre: String, CaseIterable, Codable, Equatable, Sendable 
     public var chineseImageWorldAnchorTokens: String {
         switch self {
         case .xianxia:
-            return "中式修仙玄幻世界观，默认东亚中式面孔与乌发（另有异族设定除外），传统汉服与道袍广袖，飞檐古建与云雾灵山、青石庭院、东方玉佩法器质感，避免西幻城堡或欧美面孔"
+            return "整体世界观与环境基调为中式修仙玄幻：飞檐斗拱古建、云雾灵山、青石庭院、东方玉石法器与山水气韵，避免背景漂移为西幻城堡或欧式教堂；默认东亚中式面孔与传统汉服道袍，若具体角色在原著中有明确的异域、异族或特殊服饰外貌设定则严格按原著保留"
         case .wuxiaHistorical:
-            return "中式古代武侠历史世界观，默认东亚中式面孔与古装发髻，传统中式长衫劲装，古典木构阁楼、青瓦灯笼与竹林山水，避免西方中世纪风格"
+            return "整体世界观与环境基调为中式古代武侠历史：古典木构阁楼、青瓦灯笼、青石街巷与竹林山水，避免背景漂移为西方中世纪建筑；默认东亚中式面孔与传统古装劲装，若具体角色在原著中有明确的异域外貌服饰设定则严格按原著保留"
         case .urbanModern:
-            return "当代东亚现代都市背景，默认东亚现代面孔与日常现代衣着，写实当代城市与室内环境，避免古装或奇幻元素"
+            return "整体世界观与环境基调为当代东亚现代都市：写实当代城市建筑、街道与室内空间，避免古装或奇幻建筑元素；默认东亚现代面孔与日常现代衣着，具体角色特殊设定按原著保留"
         case .westernFantasy:
-            return "西方奇幻世界观，中世纪奇幻风格服饰与建筑，魔幻秘境氛围"
+            return "整体世界观与环境基调为西方奇幻：欧洲中世纪奇幻建筑风貌与秘境魔法氛围，角色外貌与服饰严格按原著设定"
         case .scifiCyber:
-            return "未来科幻赛博世界观，高科技装备与流线型未来建筑环境"
+            return "整体世界观与环境基调为未来科幻赛博：高科技建筑环境、流线型器物与科幻光影，角色外貌与装备严格按原著设定"
         case .mysterySuspense:
-            return "写实克制的悬疑推理背景，富有张力的电影光影与贴合时代的室内外细节"
+            return "整体世界观与环境基调为写实克制的悬疑推理：贴合时代的真实室内外空间与富有张力的电影光影，角色设定严格按原著保留"
         case .general:
             return ""
         }

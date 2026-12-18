@@ -37,33 +37,44 @@ extension StoryPeople {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let encoded = try? encoder.encode(rows) else { return nil }
-        return "人物线索（仅作背景，结合当下情境自然体现，避免复述标签或替玩家行动）\n"
+        return "人物线索与防 OOC 锚点（在场人物各有独立的性格底色、说话方式、利益立场与好感节奏；严禁无故性格突变或为讨好主角强行降智/倒贴，关系推进须有合理剧情过程；结合当下情境自然体现，避免复述标签或替玩家行动）\n"
             + String(decoding: encoded, as: UTF8.self)
     }
 }
 
 private extension StoryPersonDossier {
     func storyCues(scene: String, turn: Int) -> [String: String] {
-        let character: [StoryPersonField] = [
-            .likes, .habits, .personality, .goal, .speech, .dislikes, .values, .innerSelf, .strengths,
+        var result: [String: String] = [:]
+        // Keep each present supporting character's core persona stable across turns
+        // so long sessions never rotate away their personality, speech style, or stance.
+        let corePersona: [StoryPersonField] = [.personality, .speech, .innerSelf, .values]
+        for field in corePersona where !self[field].isEmpty {
+            result[field.title] = self[field]
+        }
+        // Secondary traits surface when relevant to the current scene, or gently rotate one at a time.
+        let secondary: [StoryPersonField] = [
+            .likes, .habits, .goal, .dislikes, .strengths,
             .flaws, .attachment, .skills, .ambition, .obsession, .memories, .past, .regret
         ]
-        let available = character.filter { !self[$0].isEmpty }
-        var result: [String: String] = [:]
+        let available = secondary.filter { !self[$0].isEmpty }
         let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，、。；;·"))
         func relevant(_ value: String) -> Bool {
             value.lowercased().components(separatedBy: separators)
                 .contains { !$0.isEmpty && scene.contains($0) }
         }
+        var matchedSecondary = false
         for field in available where scene.contains(field.title) || relevant(self[field]) {
             result[field.title] = self[field]
+            matchedSecondary = true
         }
         for (key, value) in customFields where !key.isEmpty && !value.isEmpty {
-            if scene.contains(key.lowercased()) || relevant(value) { result["设定 · \(key)"] = value }
+            if scene.contains(key.lowercased()) || relevant(value) {
+                result["设定 · \(key)"] = value
+                matchedSecondary = true
+            }
         }
-        if result.isEmpty, !available.isEmpty {
-            // Give one trait room to surface naturally. The slot advances with
-            // story time, including a quiet beat that leaves room for variation.
+        if !matchedSecondary, !available.isEmpty {
+            // Give one secondary detail room to surface naturally without repeating every trait.
             let slot = (max(1, turn) - 1) % (available.count + 1)
             if slot < available.count {
                 let field = available[slot]

@@ -23,10 +23,21 @@ public enum StoryCinemaModule: String, Codable, CaseIterable, Sendable, Identifi
         public let id: String
         public let title: String
         public let instruction: String
-        init(_ id: String, _ title: String, _ instruction: String) {
+        public let chineseInstruction: String
+        init(_ id: String, _ title: String, _ instruction: String, _ chineseInstruction: String = "") {
             self.id = id
             self.title = title
             self.instruction = instruction
+            self.chineseInstruction = chineseInstruction
+        }
+        public func instruction(for language: StoryIllustrationPromptLanguage) -> String {
+            switch language {
+            case .chinese:
+                let zh = chineseInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+                return zh.isEmpty ? instruction : zh
+            case .english:
+                return instruction
+            }
         }
     }
 
@@ -34,51 +45,103 @@ public enum StoryCinemaModule: String, Codable, CaseIterable, Sendable, Identifi
         switch self {
         case .storyboard:
             [
-                .init("adaptive", "智能电影导演", "Choose a decisive beat, anticipation, or its aftermath for what it reveals. Let relationships, scale or emotional silence determine the instant."),
-                .init("epic", "史诗叙事", "Convey the weight of events through the relationship between the landscape, lived-in structures and the actions taking place."),
-                .init("intimate", "细腻情感", "Find the hesitation, change of distance, interrupted gesture or telling object that carries the emotion."),
-                .init("pov", "沉浸式第一人称", "Experience this beat through the viewpoint character's eyes. Render only what they could see."),
-                .init("documentary", "日常纪实", "Capture the ordinary incident as it unfolds, with incidental details and imperfect timing."),
-                .init("comic", "漫画分镜", "Use the timing and graphic clarity of a comic panel. One continuous image with no panel borders or text."),
-                .init("custom", "自定义导演", "")
+                .init("adaptive", "智能电影导演",
+                      "Choose a decisive beat, anticipation, or its aftermath for what it reveals. Let relationships, scale or emotional silence determine the instant.",
+                      "抓取最具叙事张力的决定瞬间、蓄势前夕或余韵时刻，以人物关系、空间尺度或静默情绪决定取景。"),
+                .init("epic", "史诗叙事",
+                      "Convey the weight of events through the relationship between the landscape, lived-in structures and the actions taking place.",
+                      "通过宏阔地貌、真实建筑空间与人物动作的尺度对比传达事件的厚重感。"),
+                .init("intimate", "细腻情感",
+                      "Find the hesitation, change of distance, interrupted gesture or telling object that carries the emotion.",
+                      "捕捉承载情绪的细微停顿、距离变化、半途而止的手势或关键器物。"),
+                .init("pov", "沉浸式第一人称",
+                      "Experience this beat through the viewpoint character's eyes. Render only what they could see.",
+                      "以视角人物的双眼亲历这一瞬间，只描绘其视野所及之处。"),
+                .init("documentary", "日常纪实",
+                      "Capture the ordinary incident as it unfolds, with incidental details and imperfect timing.",
+                      "以自然纪实感定格正在发生的寻常一幕，保留生活细节与松弛的真实瞬间。"),
+                .init("comic", "漫画分镜",
+                      "Use the timing and graphic clarity of a comic panel. One continuous image with no panel borders or text.",
+                      "借鉴漫画单格的动态节奏与画面张力，呈现单一完整画面，无分格边框与文字。"),
+                .init("custom", "自定义导演", "", "")
             ]
         case .camera:
             [
-                .init("adaptive", "剧情自适应", "Choose the vantage, scale, focus and depth the moment needs. Distance, negative space, reflections, a silhouette, an obscured figure or a completely empty setting can tell the story."),
-                .init("wide", "远景与空间", "A distant viewpoint reveals scale and geography. Figures may be tiny or outside the frame."),
-                .init("detail", "细节特写", "Let a telling detail fill the frame. Crop naturally."),
-                .init("shoulder", "过肩视角", "Look over the observing character's shoulder toward the action."),
-                .init("pov", "第一人称", "Use the viewpoint character's eye line. Keep the observer behind the point of view."),
-                .init("high", "俯视", "Observe from above, preserving the spatial relationship of the subjects."),
-                .init("low", "仰视", "Look up toward the action from a low vantage."),
-                .init("custom", "自定义机位", "")
+                .init("adaptive", "剧情自适应",
+                      "Choose the vantage, scale, focus and depth the moment needs. Distance, negative space, reflections, a silhouette, an obscured figure or a completely empty setting can tell the story.",
+                      "依瞬间需要选取最恰当的机位、景别、焦点与景深，善用距离、留白、倒影、剪影或空镜叙事。"),
+                .init("wide", "远景与空间",
+                      "A distant viewpoint reveals scale and geography. Figures may be tiny or outside the frame.",
+                      "以远景视角展现空间尺度与环境地理，人物可置于远景或退居画外。"),
+                .init("detail", "细节特写",
+                      "Let a telling detail fill the frame. Crop naturally.",
+                      "聚焦最具叙事意味的关键细节，构图自然克制。"),
+                .init("shoulder", "过肩视角",
+                      "Look over the observing character's shoulder toward the action.",
+                      "采用过肩机位，越过观察者肩侧望向核心动作。"),
+                .init("pov", "第一人称",
+                      "Use the viewpoint character's eye line. Keep the observer behind the point of view.",
+                      "沿用视角人物的平视视线，观察者自身不作为画内人物出现。"),
+                .init("high", "俯视",
+                      "Observe from above, preserving the spatial relationship of the subjects.",
+                      "以高角度俯视展现人物与场景的空间站位关系。"),
+                .init("low", "仰视",
+                      "Look up toward the action from a low vantage.",
+                      "以低角度仰视增强主体气势与画面压迫感。"),
+                .init("custom", "自定义机位", "", "")
             ]
         case .lighting:
             [
-                .init("adaptive", "剧情自适应", "Let time, weather and existing light sources set exposure and colour. Preserve motivated darkness and the way unusual phenomena illuminate their surroundings."),
-                .init("natural", "自然环境光", "Use available light and believable reflected colour."),
-                .init("poetic", "东方诗意", "Subtle tonal washes and luminous negative space, with restrained local accents."),
-                .init("cool", "冷峻肃杀", "Cool restrained hues, deep tonal separation and sparse highlights."),
-                .init("warm", "温暖治愈", "Soften the contrasts with warm reflected colour and gentle transitions."),
-                .init("dream", "梦境幻想", "Dreamlike colour echoes and soft light falloff around the actual sources."),
-                .init("custom", "自定义光色", "")
+                .init("adaptive", "剧情自适应",
+                      "Let time, weather and existing light sources set exposure and colour. Preserve motivated darkness and the way unusual phenomena illuminate their surroundings.",
+                      "由当前时间、天气与真实光源决定明暗和色温，保留合乎情境的阴影层次与特殊光效对周围的映照。"),
+                .init("natural", "自然环境光",
+                      "Use available light and believable reflected colour.",
+                      "采用自然环境天光与真实可信的环境反射色。"),
+                .init("poetic", "东方诗意",
+                      "Subtle tonal washes and luminous negative space, with restrained local accents.",
+                      "以温润淡雅的色调层次、通透留白与克制局部点色营造东方诗意光影。"),
+                .init("cool", "冷峻肃杀",
+                      "Cool restrained hues, deep tonal separation and sparse highlights.",
+                      "冷峻克制的色阶、深邃明暗反差与稀疏冷冽的高光。"),
+                .init("warm", "温暖治愈",
+                      "Soften the contrasts with warm reflected colour and gentle transitions.",
+                      "以柔和暖色反光与舒缓明暗过渡营造温润氛围。"),
+                .init("dream", "梦境幻想",
+                      "Dreamlike colour echoes and soft light falloff around the actual sources.",
+                      "围绕真实光源铺展如梦似幻的色光呼应与柔和光晕衰减。"),
+                .init("custom", "自定义光色", "", "")
             ]
         case .performance:
             [
-                .init("natural", "自然抓拍", "People attend to each other and their surroundings, unaware of the camera unless motivated by the story. Express personality with weight, distance, gaze, microexpressions and unfinished or awkward motion. Avoid posing, studio staging and promotional lineups."),
-                .init("quiet", "克制留白", "Let a tiny change of gaze, weight, or physical distance carry restrained emotion."),
-                .init("gesture", "习惯与动作", "Catch a spontaneous gesture that follows from the person's habits, focus and physical situation."),
-                .init("custom", "自定义表演", "")
+                .init("natural", "自然抓拍",
+                      "People attend to each other and their surroundings, unaware of the camera unless motivated by the story. Express personality with weight, distance, gaze, microexpressions and unfinished or awkward motion. Avoid posing, studio staging and promotional lineups.",
+                      "人物专注于彼此与眼前环境，不刻意看镜头，通过重心、距离、视线、微表情与未尽动作自然传递性格，避免摆拍与棚拍站排。"),
+                .init("quiet", "克制留白",
+                      "Let a tiny change of gaze, weight, or physical distance carry restrained emotion.",
+                      "以极细微的视线偏移、重心变化或身距拉扯承载克制深沉的情绪。"),
+                .init("gesture", "习惯与动作",
+                      "Catch a spontaneous gesture that follows from the person's habits, focus and physical situation.",
+                      "捕捉源自人物个人习惯、专注点与当下处境的自然下意识动作。"),
+                .init("custom", "自定义表演", "", "")
             ]
-        case .art: [.init("style", "独立画风", "")]
+        case .art: [.init("style", "独立画风", "", "")]
         case .identity:
-            [.init("current", "按镜头取人物", "Describe only people actually visible, using their exact names or registered aliases. Keep distinct features separate. Anchor identity to facial structure and stable marks; the current instant determines age, form, hair, wardrobe, injuries, expression and pose.")]
+            [.init("current", "按镜头取人物",
+                   "Describe only people actually visible, using their exact names or registered aliases. Keep distinct features separate. Anchor identity to facial structure and stable marks; the current instant determines age, form, hair, wardrobe, injuries, expression and pose.",
+                   "仅描绘实际入画的人物，区分各人独特辨识特征；五官与稳定特征保持一致，年龄状态、发型、服饰、伤势、神情与体态严格按当前瞬间呈现。")]
         case .scene:
-            [.init("setting", "沿用地点档案", "Keep the place recognizable through its layout, materials, landmarks, local culture and recurring objects.")]
+            [.init("setting", "沿用地点档案",
+                   "Keep the place recognizable through its layout, materials, landmarks, local culture and recurring objects.",
+                   "通过空间布局、材质纹理、地标建筑、地域风物与常驻器物保持场景辨识度。")]
         case .continuity:
-            [.init("script", "按分支和时间衔接", "Respect the state at this instant, including damage, weather, costume, props, movement direction and eye lines. Adjacent frames may reveal different aspects of the same event.")]
+            [.init("script", "按分支和时间衔接",
+                   "Respect the state at this instant, including damage, weather, costume, props, movement direction and eye lines. Adjacent frames may reveal different aspects of the same event.",
+                   "严格衔接此刻的伤损、天气、衣着、持物、动势方向与视线关系。")]
         case .references:
-            [.init("labeled", "按用途分别参考", "Use each attached image solely for its stated purpose. Current facts supersede incidental details in any reference.")]
+            [.init("labeled", "按用途分别参考",
+                   "Use each attached image solely for its stated purpose. Current facts supersede incidental details in any reference.",
+                   "每张参考图仅用于其标明的用途，当前镜头的画面描述优先于参考图中的次要细节。")]
         }
     }
 }
@@ -114,10 +177,22 @@ public enum StoryCinemaPace: String, Codable, CaseIterable, Sendable {
         }
     }
     var instruction: String {
-        switch self {
-        case .adaptive: "Let narrative rhythm determine the number and placement of frames."
-        case .highlights: "Choose the one most revealing instant."
-        case .sequence: "When the passage supports it, trace connected beats across successive frames. Give each frame one distinct purpose."
+        instruction(for: .english)
+    }
+    func instruction(for language: StoryIllustrationPromptLanguage) -> String {
+        switch language {
+        case .chinese:
+            switch self {
+            case .adaptive: "依据叙事节奏决定镜头张数与落点。"
+            case .highlights: "只选取最富表现力的一个关键瞬间。"
+            case .sequence: "若段落适合连续展开，依次串联前后承接的分镜，每帧各具独立焦点。"
+            }
+        case .english:
+            switch self {
+            case .adaptive: "Let narrative rhythm determine the number and placement of frames."
+            case .highlights: "Choose the one most revealing instant."
+            case .sequence: "When the passage supports it, trace connected beats across successive frames. Give each frame one distinct purpose."
+            }
         }
     }
 }
@@ -183,15 +258,21 @@ public struct StoryCinemaSettings: Codable, Equatable, Sendable {
 
     /// Detailed direction is for the standalone director or the image request only.
     /// Inline story generation gets a concise preference and the existing tag grammar.
-    public func direction(forStory: Bool = false, excluding: Set<StoryCinemaModule> = [], singleFrame: Bool = false) -> String {
+    public func direction(forStory: Bool = false, excluding: Set<StoryCinemaModule> = [], singleFrame: Bool = false,
+                          language: StoryIllustrationPromptLanguage = .english) -> String {
         var lines: [String] = []
         for module in StoryCinemaModule.allCases where !excluding.contains(module) && self[module].enabled {
             let choice = option(module)
             if !forStory || choice.id != module.options[0].id {
-                if !choice.instruction.isEmpty { lines.append(choice.instruction) }
+                let text = choice.instruction(for: language)
+                if !text.isEmpty { lines.append(text) }
             }
-            if !singleFrame && module == .storyboard && (!forStory || pace != .adaptive) { lines.append(pace.instruction) }
-            if module == .camera, let imageSize, !forStory, !singleFrame { lines.append("Compose for \(imageSize).") }
+            if !singleFrame && module == .storyboard && (!forStory || pace != .adaptive) {
+                lines.append(pace.instruction(for: language))
+            }
+            if module == .camera, let imageSize, !forStory, !singleFrame {
+                lines.append(language == .chinese ? "构图画幅：\(imageSize)。" : "Compose for \(imageSize).")
+            }
             let note = self[module].note.trimmingCharacters(in: .whitespacesAndNewlines)
             if !note.isEmpty { lines.append(note) }
         }

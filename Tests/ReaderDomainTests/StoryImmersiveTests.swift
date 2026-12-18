@@ -142,7 +142,11 @@ struct StoryImmersiveTests {
             let payload = try #require(JSONSerialization.jsonObject(with: draft.body) as? [String: Any])
             let wire = try #require(payload["messages"] as? [[String: String]])
             if selection != nil {
-                #expect(!wire.contains { $0["content"]?.contains("【防穿帮保密红线") == true })
+                let refs = wire.filter { $0["role"] == "system" && $0["content"]?.hasPrefix("【防穿帮保密红线") == true }
+                #expect(refs.count == 1)
+                let reference = try #require(refs.first?["content"])
+                #expect(facts.allSatisfy { reference.contains($0) } && !reference.contains(fourthHit))
+                #expect(reference.contains("一律以本分支已发生的事实为准"))
                 #expect(!wire.contains { $0["content"]?.contains("未知事实留白协议") == true })
                 continue
             }
@@ -819,11 +823,9 @@ struct StoryImmersiveTests {
         let session = try await f.service.startStory(book: book, roleKind: .canon, roleName: "阿宁", premise: "Orion")
         let fresh = try LibraryStore(root: f.managed)
         let rows = try await fresh.storyWorldBookEntries(sessionID: session.id)
-        #expect(rows.allSatisfy { $0.groupName == "原著自动提炼" && $0.sessionID == session.id.uuidString })
-        #expect(rows.contains { $0.content.contains("渡口") && $0.content.contains(session.opening) })
-        #expect(rows.contains { $0.content == premiseFact && $0.keywords.contains("Orion") })
-        #expect(rows.filter { $0.content == roleFact && $0.keywords.contains("阿宁") }.count == 1)
-        #expect(!rows.contains { $0.content.contains("无关正文") })
+        // Opening launch keeps the worldbook clean instead of dumping unbounded raw snippets;
+        // real-time canon retrieval and on-demand manual distillation serve book facts cleanly.
+        #expect(rows.filter { $0.groupName == "原著自动提炼" }.isEmpty)
         #expect(try await fresh.storyWorldBookEntries().isEmpty)
         let epub = try await f.install(f.archive()).book
         let hits = try await StoryBookWorldBookDistiller.extractLocalSnippets(for: ["second"], book: epub, store: fresh)

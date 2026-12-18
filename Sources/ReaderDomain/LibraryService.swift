@@ -96,11 +96,16 @@ public actor LibraryService {
 
     /// Recall only from the action and scene prose, not unchosen suggestions or tips.
     func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?,
-                                  settings: StoryReferenceSettings = .init()) async throws -> [StoryBookSnippet] {
+                                  settings: StoryReferenceSettings = .init(),
+                                  priorityEntities: [String] = []) async throws -> [StoryBookSnippet] {
         guard !session.isStandalone, !session.isPureTavern else { return [] }
         let scene = latestTurn?.narration ?? session.customOpening ?? ""
         let prose = StoryActionSuggestions.extractSmallBlock(from: scene).prose
-        let keywords = StoryBookFactExtractor.extractKeywords(from: [action, prose], roleName: session.roleName)
+        let keywords = StoryBookFactExtractor.extractKeywords(
+            from: [action, prose],
+            roleName: session.roleName,
+            priorityEntities: priorityEntities
+        )
         // A missing local source must not block a saved branch, but cancellation must still propagate.
         let snippets = (try? await storyBookSnippets(for: session, keywords: keywords, settings: settings)) ?? []
         try Task.checkCancellation()

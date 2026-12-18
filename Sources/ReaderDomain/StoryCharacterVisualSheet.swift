@@ -82,17 +82,19 @@ public enum StoryWorldVisualStore {
     public static func applyWorldAnchor(
         to basePrompt: String,
         genre: StoryWorldGenre,
-        profile: StoryWorldVisualProfile? = nil
+        profile: StoryWorldVisualProfile? = nil,
+        language: StoryIllustrationPromptLanguage = .english
     ) -> (prompt: String, appliedLabel: String?) {
         let trimmed = basePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = resolvedAnchorTokens(sessionGenre: genre, profile: profile)
+        let tokens = resolvedAnchorTokens(sessionGenre: genre, profile: profile, language: language)
         guard !tokens.isEmpty else { return (trimmed, nil) }
         let effective = effectiveGenre(sessionGenre: genre, profile: profile)
         let label = effective != .general ? effective.rawValue : "自定义世界观"
         if trimmed.range(of: tokens, options: .caseInsensitive) != nil {
             return (trimmed, label)
         }
-        let finalPrompt = trimmed.isEmpty ? tokens : "\(trimmed), \(tokens)"
+        let separator = language == .chinese ? "。" : ", "
+        let finalPrompt = trimmed.isEmpty ? tokens : "\(trimmed)\(separator)\(tokens)"
         return (finalPrompt, label)
     }
 }
@@ -1147,7 +1149,8 @@ public enum StoryCharacterVisualStore {
     public static func applyConsistencyDetailed(
         to basePrompt: String,
         sheets: [StoryCharacterVisualSheet],
-        explicitCharacterIDs: Set<UUID> = []
+        explicitCharacterIDs: Set<UUID> = [],
+        language: StoryIllustrationPromptLanguage = .english
     ) -> StoryVisualConsistencyResult {
         let original = basePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched = matchedSheets(for: original, in: sheets)
@@ -1216,17 +1219,24 @@ public enum StoryCharacterVisualStore {
                 adaptedNames.append(sheet.name)
             }
             if !parts.isEmpty {
-                let descriptor = parts.joined(separator: ", ")
-                let suffix = yieldedToScene ? " (keep recognizable face; follow scene outfit/props)" : ""
-                blocks.append("\(sheet.name) (\(descriptor))\(suffix)")
+                let descriptor = parts.joined(separator: language == .chinese ? "，" : ", ")
+                let suffix: String
+                if yieldedToScene {
+                    suffix = language == .chinese
+                        ? "（保持五官容貌一致，服饰与器物服从本镜头描述）"
+                        : " (keep recognizable face; follow scene outfit/props)"
+                } else {
+                    suffix = ""
+                }
+                blocks.append(language == .chinese ? "\(sheet.name)（\(descriptor)）\(suffix)" : "\(sheet.name) (\(descriptor))\(suffix)")
             }
         }
 
         guard !blocks.isEmpty else {
             return StoryVisualConsistencyResult(prompt: trimmedBase, appliedNames: names, sceneAdaptedNames: adaptedNames)
         }
-        let constraintText = blocks.joined(separator: "; ")
-        let finalPrompt = trimmedBase.isEmpty ? constraintText : "\(trimmedBase), \(constraintText)"
+        let constraintText = blocks.joined(separator: language == .chinese ? "；" : "; ")
+        let finalPrompt = trimmedBase.isEmpty ? constraintText : (language == .chinese ? "\(trimmedBase)。\(constraintText)" : "\(trimmedBase), \(constraintText)")
         return StoryVisualConsistencyResult(prompt: finalPrompt, appliedNames: names, sceneAdaptedNames: adaptedNames)
     }
 
@@ -1418,7 +1428,8 @@ extension StoryCharacterVisualStore {
     }
 
     public static func resolveSceneVisualContext(for prompt: String, sheets: [StoryCharacterVisualSheet],
-                                                 preserveText: Bool = false)
+                                                 preserveText: Bool = false,
+                                                 language: StoryIllustrationPromptLanguage = .english)
         -> (consistency: StoryVisualConsistencyResult, referenceImagePaths: [String], matchedSheets: [StoryCharacterVisualSheet]) {
         let matched = matchedSheets(for: prompt, in: sheets)
         let ranked: [(index: Int, position: String.Index, path: String?)] = matched.enumerated().map { index, sheet in
@@ -1450,7 +1461,7 @@ extension StoryCharacterVisualStore {
             let ordered = sorted.map { matched[$0.index] }
             return (.init(prompt: prompt, appliedNames: ordered.map(\.name), sceneAdaptedNames: []), paths, ordered)
         }
-        return (applyConsistencyDetailed(to: prompt, sheets: sheets), paths, matched)
+        return (applyConsistencyDetailed(to: prompt, sheets: sheets, language: language), paths, matched)
     }
 
     public static func buildFavorabilityPromptBlock(sheets: [StoryCharacterVisualSheet], presentCharacters: [String], tavernVariables: [String: String]) -> String? {

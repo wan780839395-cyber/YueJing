@@ -481,6 +481,7 @@ extension StoryWorldInference {
                                         at index: Int, quote: String, request: StoryWorldRequest,
                                         people: inout StorySceneCast.Delta) -> Bool {
         var storyFacts = [String: String]()
+        var canonFacts = [String: String]()
         var inferredFacts = [String: String]()
         var updatedTokens = false
 
@@ -527,11 +528,19 @@ extension StoryWorldInference {
             guard let field = StoryPersonField.resolve(trimmedKey),
                   !actor.dossier.isLocked(field) else { continue }
 
+            let existingFact = actor.dossier.fact(field)
+            let canAcceptCanon = existingFact == nil
+                || existingFact?.value.isEmpty == true
+                || existingFact?.origin == .inferred
+
             if identityEvidence.contains(field) {
                 if supported(value, for: actor, evidence: quote, sources: request.publicEvidence) {
                     storyFacts[field.rawValue] = value
+                } else if !request.canonEvidence.isEmpty, canAcceptCanon,
+                          supported(value, for: actor, evidence: quote, sources: request.canonEvidence) {
+                    canonFacts[field.rawValue] = value
                 } else if actor.dossier[field].isEmpty,
-                          isValidContextualValue(value, for: field, actor: actor, evidence: quote, sources: request.publicEvidence) {
+                          isValidContextualValue(value, for: field, actor: actor, evidence: quote, sources: request.publicEvidence + request.canonEvidence) {
                     // Natural contextual judgment (e.g. "她/少女/师兄/半兽人" -> gender/apparentAge/age/species)
                     // stored as `.inferred` so later explicit revelations or player edits can seamlessly refine it.
                     inferredFacts[field.rawValue] = value
@@ -547,6 +556,14 @@ extension StoryWorldInference {
         if !inferredFacts.isEmpty {
             if StoryPeople.apply(.init(personID: actor.id, name: actor.name, turn: request.turn,
                                        fields: inferredFacts, origin: .inferred, evidence: quote),
+                                 to: &people.sheets) {
+                changed = true
+            }
+        }
+        if !canonFacts.isEmpty {
+            if StoryPeople.apply(.init(personID: actor.id, name: actor.name, turn: request.turn,
+                                       fields: canonFacts, origin: .canon,
+                                       evidence: quote.isEmpty ? "原著设定对齐" : quote),
                                  to: &people.sheets) {
                 changed = true
             }

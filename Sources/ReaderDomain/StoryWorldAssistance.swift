@@ -7,7 +7,8 @@ public struct StoryWorldRequest: Identifiable, Sendable {
     public let kind: StoryTaskKind
     public let sessionID: UUID
     public let turn: Int
-    public let instructions, input: String
+    public private(set) var instructions: String
+    public private(set) var input: String
     public var model: String { configuration.model }
     public var host: String { configuration.endpoint.host ?? "" }
     public var includesPeople: Bool { purposes.contains(.people) }
@@ -31,8 +32,47 @@ public struct StoryWorldRequest: Identifiable, Sendable {
     var reviewCast = false
     var isManualRescan = false
     var publicEvidence: [String] = []
+    var canonEvidence: [String] = []
     var knownCast: [UUID: StoryCharacterVisualSheet] = [:]
     public var isAssistanceRetry: Bool { retry != nil }
+
+    /// Attaches local original-book reference paragraphs for canonical NPC initial dossier alignment.
+    /// Never overwrites established branch facts or leaks private markers.
+    func attachingCanonReferences(_ snippets: [StoryBookSnippet]) -> StoryWorldRequest {
+        guard includesPeople, !snippets.isEmpty else { return self }
+        var seen = Set<String>()
+        var items: [[String: Any]] = []
+        var texts: [String] = []
+        for snippet in snippets {
+            let trimmed = snippet.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, StoryWorldInference.publicText(trimmed),
+                  seen.insert(trimmed).inserted else { continue }
+            var entry: [String: Any] = ["text": trimmed]
+            if snippet.spoilerGuard { entry["guarded"] = true }
+            items.append(entry)
+            texts.append(trimmed)
+        }
+        guard !items.isEmpty,
+              var object = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any] else {
+            return self
+        }
+        object["canonReference"] = items
+        guard let updatedBytes = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return self
+        }
+        var copy = self
+        copy.input = String(decoding: updatedBytes, as: UTF8.self)
+        copy.canonEvidence = texts
+        let alignmentRule = """
+        若输入中提供 canonReference（本地检索到的原著参考段落），请用于对齐原著登场角色的初始外貌、服饰、身份、势力、境界、性格与口吻，使其与原著一致。
+        若某条 canonReference 标注 guarded=true，仅可提取该角色已经显露在外的静态基础特征（外貌、服饰、性别、大致外貌年龄、公开头衔与气质口吻），严禁写入尚未揭露的隐藏身份、未来剧情、阴谋秘密或终局命运。
+        若本分支 castEvidence 或已有档案已确立与原著不同的状态或关系，一律以本分支为准，绝不回退或覆盖已改写的剧情事实。
+        """
+        copy.instructions = [instructions, alignmentRule].filter { !$0.isEmpty }.joined(separator: "\n")
+        // Never allow optional canon enrichment to push a cast request over the wire budget.
+        guard (try? copy.body()) != nil else { return self }
+        return copy
+    }
 
     /// A successful edit advances the whole frame, including for a different
     /// purpose. Never pay for two concurrent results against that same frame.
@@ -709,6 +749,7 @@ enum StoryWorldInference {
                 }
                 var inferredFields = [String: String]()
                 var storyFields = [String: String]()
+                var canonFields = [String: String]()
                 var updatedTokens = false
                 for (key, rawValue) in record.fields {
                     let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -734,20 +775,32 @@ enum StoryWorldInference {
                     }
                     guard let field = StoryPersonField.resolve(trimmedKey),
                           !actor.dossier.isLocked(field) else { continue }
+                    let existingFact = actor.dossier.fact(field)
+                    let canAcceptCanon = existingFact == nil
+                        || existingFact?.value.isEmpty == true
+                        || existingFact?.origin == .inferred
                     if identityEvidence.contains(field) {
                         if supported(value, for: actor, evidence: record.evidence, sources: request.publicEvidence) {
                             storyFields[field.rawValue] = value
+                        } else if !request.canonEvidence.isEmpty, canAcceptCanon,
+                                  supported(value, for: actor, evidence: record.evidence, sources: request.canonEvidence) {
+                            canonFields[field.rawValue] = value
                         } else if contextualIdentityFields.contains(field), eligible.contains(field),
-                                  isValidContextualValue(value, for: field, actor: actor, evidence: record.evidence, sources: request.publicEvidence) {
+                                  isValidContextualValue(value, for: field, actor: actor, evidence: record.evidence, sources: request.publicEvidence + request.canonEvidence) {
                             inferredFields[field.rawValue] = value
                         }
                     } else if eligible.contains(field) {
-                        inferredFields[field.rawValue] = value
+                        if !request.canonEvidence.isEmpty, canAcceptCanon,
+                           supported(value, for: actor, evidence: record.evidence, sources: request.canonEvidence) {
+                            canonFields[field.rawValue] = value
+                        } else {
+                            inferredFields[field.rawValue] = value
+                        }
                     } else if !StorySceneCast.appearanceFields.contains(field) || !actor.portraitLocked {
                         // Gentle polishing of existing sparse non-locked dossier fields.
                         // Uses `.story` only when the existing fact is inferred (or same/later turn non-player)
                         // so player-locked / established identity fields stay protected.
-                        if let existingFact = actor.dossier.fact(field), existingFact.origin == .inferred,
+                        if let existingFact, existingFact.origin == .inferred,
                            existingFact.value != value {
                             storyFields[field.rawValue] = value
                         }
@@ -757,6 +810,12 @@ enum StoryWorldInference {
                 if !inferredFields.isEmpty {
                     let event = StoryPersonEvent(personID: record.id, name: actor.name, turn: request.turn,
                                                  fields: inferredFields, origin: .inferred, evidence: "基于已知资料补全与润色")
+                    if StoryPeople.apply(event, to: &people.sheets) { appliedAny = true }
+                }
+                if !canonFields.isEmpty {
+                    let event = StoryPersonEvent(personID: record.id, name: actor.name, turn: request.turn,
+                                                 fields: canonFields, origin: .canon,
+                                                 evidence: record.evidence?.isEmpty == false ? (record.evidence ?? "原著设定对齐") : "原著设定对齐")
                     if StoryPeople.apply(event, to: &people.sheets) { appliedAny = true }
                 }
                 if !storyFields.isEmpty {

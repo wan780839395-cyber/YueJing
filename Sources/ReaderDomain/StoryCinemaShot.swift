@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum StoryCinemaReferencePurpose: String, Codable, CaseIterable, Sendable {
     case identity, costume, style, setting, composition, action, prop
@@ -15,17 +16,35 @@ public enum StoryCinemaReferencePurpose: String, Codable, CaseIterable, Sendable
     }
 
     public func label(for subject: String = "") -> String {
+        label(for: subject, language: .english)
+    }
+
+    public func label(for subject: String = "", language: StoryIllustrationPromptLanguage) -> String {
         let name = subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        let restriction = switch self {
-        case .identity: "Identity only. Match facial structure and stable distinguishing features. This shot determines hair, age, clothing, pose, expression and viewpoint."
-        case .costume: "Costume only. Use the fabric, cut, materials and colours, ignoring the wearer's identity."
-        case .style: "Art style only. Use the medium, stroke texture and palette, ignoring the depicted subjects."
-        case .setting: "Setting only. Maintain architecture and spatial layout. Do not transfer any people, poses or costumes."
-        case .composition: "Composition only. Use the viewpoint, framing and visual balance."
-        case .action: "Action only. Use the gesture, weight and spatial relationship without borrowing identity."
-        case .prop: "Prop only. Match its shape, material and distinctive marks."
+        switch language {
+        case .chinese:
+            let restriction = switch self {
+            case .identity: "仅参考身份容貌。保持面部五官结构与稳定辨识特征，发型、年龄状态、衣着、姿势、神情与机位严格服从本镜头画面描述。"
+            case .costume: "仅参考服饰设计。沿用布料、剪裁、材质与配色，不借用图中人物的长相与身份。"
+            case .style: "仅参考画风媒介。沿用绘画媒介、笔触肌理与整体色调，不借用图中人物与场景内容。"
+            case .setting: "仅参考场景空间。保持建筑风貌与空间布局，不沿用图中人物、姿势或衣着。"
+            case .composition: "仅参考构图视角。沿用机位、景别与画面平衡关系。"
+            case .action: "仅参考动作动态。沿用肢体姿态、重心与空间关系，不借用图中人物长相。"
+            case .prop: "仅参考器物外观。保持该物品的造型、材质与标志性细节。"
+            }
+            return name.isEmpty ? restriction : "「\(name)」——\(restriction)"
+        case .english:
+            let restriction = switch self {
+            case .identity: "Identity only. Match facial structure and stable distinguishing features. This shot determines hair, age, clothing, pose, expression and viewpoint."
+            case .costume: "Costume only. Use the fabric, cut, materials and colours, ignoring the wearer's identity."
+            case .style: "Art style only. Use the medium, stroke texture and palette, ignoring the depicted subjects."
+            case .setting: "Setting only. Maintain architecture and spatial layout. Do not transfer any people, poses or costumes."
+            case .composition: "Composition only. Use the viewpoint, framing and visual balance."
+            case .action: "Action only. Use the gesture, weight and spatial relationship without borrowing identity."
+            case .prop: "Prop only. Match its shape, material and distinctive marks."
+            }
+            return name.isEmpty ? restriction : "\(name) — \(restriction)"
         }
-        return name.isEmpty ? restriction : "\(name) — \(restriction)"
     }
 }
 
@@ -63,17 +82,36 @@ public enum StoryCinemaAction: String, Codable, CaseIterable, Sendable, Identifi
 
     var changesCamera: Bool { self == .viewpoint || self == .closer || self == .wider || self == .firstPerson }
     var instruction: String {
-        switch self {
-        case .redraw: ""
-        case .viewpoint: "Reshoot this same instant from a materially different viewpoint. Preserve the geography and the action."
-        case .moment: "Show the selected beat as a separate instant in the same story."
-        case .closer: "Move closer to what changes in this instant, without changing the event."
-        case .wider: "Pull back to reveal the surrounding space and scale while preserving the event."
-        case .firstPerson: "Reshoot from the viewpoint character's own eyes, without showing that observer as an external subject."
-        case .style: "Replace the previous rendering style with the chosen art direction for this shot."
-        case .correctIdentity: "Reconstruct the correct person from the current identity and approved reference. Ignore the previous rendition."
-        case .edit: "Edit only the requested region of the supplied base image, preserving the rest as closely as possible."
-        case .custom: "Retain the narrative event while applying the following visual changes."
+        instruction(for: .english)
+    }
+    func instruction(for language: StoryIllustrationPromptLanguage) -> String {
+        switch language {
+        case .chinese:
+            switch self {
+            case .redraw: ""
+            case .viewpoint: "改换明显不同的摄影机位重拍同一瞬间，保持空间地理与动作不变。"
+            case .moment: "将所选片段作为同一故事中的独立瞬间呈现。"
+            case .closer: "拉近镜头聚焦此刻最具变化的细节，不改变正在发生的事件。"
+            case .wider: "拉远镜头展现周围环境与空间尺度，同时保留核心事件。"
+            case .firstPerson: "切换为视角人物亲眼所见的第一人称镜头，不把观察者画成外部人物。"
+            case .style: "以当前选定的美术画风重新演绎本镜头，替换原先绘画风格。"
+            case .correctIdentity: "依据当前人物档案与核准定妆照重新还原正确人物形象，忽略旧版偏差。"
+            case .edit: "仅对所提供底图的指定局部进行修改，其余部分尽量保持原貌。"
+            case .custom: "保留原有叙事事件，并按下列视觉修正要求调整画面。"
+            }
+        case .english:
+            switch self {
+            case .redraw: ""
+            case .viewpoint: "Reshoot this same instant from a materially different viewpoint. Preserve the geography and the action."
+            case .moment: "Show the selected beat as a separate instant in the same story."
+            case .closer: "Move closer to what changes in this instant, without changing the event."
+            case .wider: "Pull back to reveal the surrounding space and scale while preserving the event."
+            case .firstPerson: "Reshoot from the viewpoint character's own eyes, without showing that observer as an external subject."
+            case .style: "Replace the previous rendering style with the chosen art direction for this shot."
+            case .correctIdentity: "Reconstruct the correct person from the current identity and approved reference. Ignore the previous rendition."
+            case .edit: "Edit only the requested region of the supplied base image, preserving the rest as closely as possible."
+            case .custom: "Retain the narrative event while applying the following visual changes."
+            }
         }
     }
 }
@@ -231,6 +269,7 @@ public enum StoryCinemaShot {
         var direct: StoryDirectCinema?
         var people: [String] = []
         var film: StoryFilmReport?
+        var bodyIdentities: [UUID: UUID?] = [:]
     }
 
     static func plan(base: String, retake: StoryCinemaRetake, style: StoryImageStylePreset,
@@ -261,12 +300,12 @@ public enum StoryCinemaShot {
         // appending static outfit/weapon keyword overrides from local heuristics, while still
         // binding all matching character portraits cleanly.
         let resolved = StoryCharacterVisualStore.resolveSceneVisualContext(for: cues, sheets: people,
-                                                                            preserveText: direct != nil || isDirectorManaged)
+                                                                            preserveText: direct != nil || isDirectorManaged,
+                                                                            language: language)
         let current = direct == nil ? resolved.consistency.prompt : ""
-        let customWorldTokens = frame.world.customWorldTokens.trimmingCharacters(in: .whitespacesAndNewlines)
         let anchor: String
-        if cinema[.scene].enabled && frame.world.enabled && !customWorldTokens.isEmpty {
-            anchor = StoryWorldVisualStore.applyWorldAnchor(to: current, genre: genre, profile: frame.world).prompt
+        if cinema[.scene].enabled && frame.world.enabled {
+            anchor = StoryWorldVisualStore.applyWorldAnchor(to: current, genre: genre, profile: frame.world, language: language).prompt
         } else {
             anchor = current
         }
@@ -331,18 +370,21 @@ public enum StoryCinemaShot {
                     throw StoryCinemaIssue.ambiguousSubject
                 }
             }
-            labels.append(attachment.purpose.label(for: label))
+            labels.append(attachment.purpose.label(for: label, language: language))
         }
         if usesArt, style.id == "style-reference", !retake.references.contains(where: { $0.purpose == .style }) {
             guard canReference, let styleReference else { throw StoryCinemaIssue.missingStyle }
             paths.append(styleReference)
-            labels.append(StoryCinemaReferencePurpose.style.label())
+            labels.append(StoryCinemaReferencePurpose.style.label(language: language))
         }
         if retake.action == .edit {
             guard canReference, let editBase else { throw StoryCinemaIssue.missingBase }
             paths.append(editBase)
-            labels.append("Base image for a local edit. Follow the requested change only.")
+            labels.append(language == .chinese
+                ? "局部修改底图，仅按要求调整指定局部，其余尽量保持原貌。"
+                : "Base image for a local edit. Follow the requested change only.")
         }
+        var portraitBoundIDs = assigned
         if canReference {
             var missingPortrait = false
             var boundPortraits: [String] = []
@@ -356,8 +398,9 @@ public enum StoryCinemaShot {
                     continue
                 }
                 paths.append(valid)
-                labels.append(StoryCinemaReferencePurpose.identity.label(for: person.name))
+                labels.append(StoryCinemaReferencePurpose.identity.label(for: person.name, language: language))
                 boundPortraits.append(person.name)
+                portraitBoundIDs.insert(person.id)
             }
             if !boundPortraits.isEmpty {
                 let offset = retake.references.count + (retake.action == .edit ? 1 : 0) + (usesArt && style.id == "style-reference" && !retake.references.contains(where: { $0.purpose == .style }) ? 1 : 0)
@@ -382,7 +425,22 @@ public enum StoryCinemaShot {
                !changedBody, direct?.script.crossedScene != true,
                let priorSetting {
                 paths.append(priorSetting)
-                labels.append(StoryCinemaReferencePurpose.setting.label())
+                labels.append(StoryCinemaReferencePurpose.setting.label(language: language))
+            }
+        }
+        // When a matched character has a saved dossier/profile but no portrait photo yet,
+        // supply their canonical appearance dossier so the main illustration stays on-model
+        // without blocking on portrait rendering.
+        if direct == nil, cinema[.identity].enabled {
+            let unportraited = resolved.matchedSheets.filter { !portraitBoundIDs.contains($0.id) }
+            if !unportraited.isEmpty {
+                let profiles = StoryAppearance.directIdentities(in: cues, matching: unportraited, viewpoint: nil)
+                if !profiles.isEmpty {
+                    lines.append((language == .chinese
+                        ? "【入画人物档案参考（尚未定妆，仅参考五官体貌与辨识特征，衣着动作严格服从本镜头描述）】\n"
+                        : "Character appearance dossiers (no portrait yet; match facial and physical identity only, follow this shot for clothes and staging):\n")
+                        + profiles.joined(separator: "\n"))
+                }
             }
         }
         var film: StoryFilmReport?
@@ -440,7 +498,7 @@ public enum StoryCinemaShot {
                     }
                 if !customNotes.isEmpty { lines.append(customNotes.joined(separator: "\n")) }
             } else {
-                let direction = cinema.direction(forStory: direct != nil, excluding: excluded, singleFrame: true)
+                let direction = cinema.direction(forStory: direct != nil, excluding: excluded, singleFrame: true, language: language)
                 if !direction.isEmpty { lines.append(direction) }
             }
             lines.append(language == .chinese
@@ -452,12 +510,15 @@ public enum StoryCinemaShot {
             lines.append(language == .chinese ? "构图画幅：\(requested)。" : "Compose for \(requested).")
         }
         let detail = retake.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !retake.action.instruction.isEmpty { lines.append(retake.action.instruction) }
+        let actionInstruction = retake.action.instruction(for: language)
+        if !actionInstruction.isEmpty { lines.append(actionInstruction) }
         if !detail.isEmpty {
             lines.append((language == .chinese ? "本条重拍修正要求：\n" : "For this take, apply the reader's correction\n") + detail)
         }
+        let bodies = Dictionary(uniqueKeysWithValues: resolved.matchedSheets.map { ($0.id, $0.bodyIdentity) })
         return .init(prompt: lines.joined(separator: "\n"), paths: paths, labels: labels, size: requested,
-                     notes: notes, direct: direct, people: resolved.matchedSheets.map(\.name), film: film)
+                     notes: notes, direct: direct, people: resolved.matchedSheets.map(\.name), film: film,
+                     bodyIdentities: bodies)
     }
 
     /// Local selection is repeated after a queue wait to avoid sending a superseded body,
@@ -511,6 +572,10 @@ public enum StoryCinemaShot {
             carry = nil
         }
         try Task.checkCancellation()
+        if let sessionID, let sequence = scene.source?.sequence {
+            await StoryCastIndexingBarrier.shared.waitIfRunning(sessionID: sessionID, turn: sequence)
+            try Task.checkCancellation()
+        }
         @Sendable func prepare() throws -> Plan {
             let settings = StoryCinemaSettings.load()
             if let direct {
@@ -540,27 +605,33 @@ public enum StoryCinemaShot {
             return candidate
         }
         let prepared = try prepare()
+        let latestPlan = OSAllocatedUnfairLock(initialState: prepared)
         @Sendable func checkSavedSource() async throws {
+            let active = latestPlan.withLock { $0 }
             guard let store, let sessionID else {
-                if prepared.styleSource != nil { throw StoryCinemaIssue.staleStyle }
+                if active.styleSource != nil { throw StoryCinemaIssue.staleStyle }
                 return
             }
-            if let guide = prepared.styleSource, guide != scene.source,
+            if let guide = active.styleSource, guide != scene.source,
                try await store.isCurrentIllustrationSource(guide, sessionID: sessionID) == false {
                 throw StoryCinemaIssue.staleStyle
             }
-            if let priorSource, let priorSetting, prepared.paths.contains(priorSetting),
+            if let priorSource, let priorSetting, active.paths.contains(priorSetting),
                try await store.isCurrentIllustrationSource(priorSource, sessionID: sessionID) == false {
                 throw StoryCinemaIssue.stale
             }
-            if let carry, prepared.film?.previousTurn != nil {
+            if let carry, active.film?.previousTurn != nil {
                 guard let display, let source = scene.source,
                       StoryFilmCarry.allowed(.load()), display.scope != .fragment else { throw StoryCinemaIssue.stale }
                 let previous = await display.previous(before: source, store: store)
                 guard previous == carry else { throw StoryCinemaIssue.stale }
             }
             guard let source = scene.source else { return }
-            if direct != nil || prepared.film != nil {
+            // Only direct-prose cinema shots rely on live display regex projection.
+            // Director/inline shots already froze their scene prose in the turn and only need
+            // the saved turn/candidate source to remain current, so advancing to a new turn
+            // never invalidates a queued earlier illustration.
+            if direct != nil {
                 guard let display, display.sessionID == sessionID,
                       let page = try await store.directCinemaPage(sessionID: sessionID, source: source),
                       direct?.viewpoint == nil || page.player == direct?.viewpoint,
@@ -569,26 +640,40 @@ public enum StoryCinemaShot {
                 throw StoryCinemaIssue.stale
             }
         }
-        // Admission and the actual POST both recheck disclosure. After a
-        // successful POST the receipt belongs to that submitted shot. The
-        // archive owns cancellation, deletion and any proven relinks under
-        // its write lock. Requiring the old text again would discard the file.
+        // Rebuild the shot dynamically after queue waits so newly completed cast dossiers,
+        // same-body portraits, or scene journals enrich the outgoing request instead of
+        // aborting it as stale. Still reject deleted sessions, revoked permissions, stale
+        // style guides, or a full bodyIdentity swap on an already-bound character.
+        let resolveLive: @Sendable () throws -> Plan = {
+            if let sessionID, StoryImageGalleryArchive.isDeleted(sessionID: sessionID) { throw CancellationError() }
+            try checkLinks()
+            let live = try prepare()
+            for (personID, priorBody) in prepared.bodyIdentities {
+                if let currentBody = live.bodyIdentities[personID], currentBody != priorBody {
+                    throw StoryCinemaIssue.stale
+                }
+            }
+            latestPlan.withLock { $0 = live }
+            return live
+        }
         return try await submit(prepared, base: base, retake: retake, configuration: configuration, automatic: automatic,
                                 sessionID: sessionID, turn: scene.source?.sequence, onQueueStateChange: onQueueStateChange,
                                 sourceCheck: checkSavedSource, preflight: {
                                     if let sessionID, StoryImageGalleryArchive.isDeleted(sessionID: sessionID) { throw CancellationError() }
-                                    guard try prepare() == prepared else { throw StoryCinemaIssue.stale }
                                     try checkLinks()
-                                }, fetch: fetch)
+                                }, resolvePlan: resolveLive, fetch: fetch)
     }
 
     static func submit(_ prepared: Plan, base: String, retake: StoryCinemaRetake, configuration: StoryImageModelConfiguration,
                        automatic: Bool, sessionID: UUID?, turn: Int?,
                        onQueueStateChange: (@Sendable (Bool) async -> Void)? = nil,
                        sourceCheck: (@Sendable () async throws -> Void)? = nil,
-                       preflight: @escaping @Sendable () throws -> Void, fetch: StoryImageGenerator.Fetch?) async throws -> StoryCinemaRender {
+                       preflight: @escaping @Sendable () throws -> Void,
+                       resolvePlan: (@Sendable () throws -> Plan)? = nil,
+                       fetch: StoryImageGenerator.Fetch?) async throws -> StoryCinemaRender {
         var config = configuration
         config.size = prepared.size
+        let finalPlan = OSAllocatedUnfairLock(initialState: prepared)
         // Admission runs synchronously on the shared task scheduler. Only check the
         // permission there. Rebuild the full historical shot off the actor before sending.
         let attachesImages = !prepared.labels.isEmpty
@@ -597,18 +682,36 @@ public enum StoryCinemaShot {
                 throw StoryCinemaIssue.disabledReferences
             }
         }
+        let dynamicPayload: (@Sendable () throws -> StoryImageGenerator.DynamicPayload)? = resolvePlan.map { resolver in
+            {
+                let live = try resolver()
+                if !live.labels.isEmpty,
+                   !StoryInlineImageGuidance.sendReferenceImages() || !StoryCinemaSettings.load()[.references].enabled {
+                    throw StoryCinemaIssue.disabledReferences
+                }
+                finalPlan.withLock { $0 = live }
+                return StoryImageGenerator.DynamicPayload(
+                    prompt: live.prompt,
+                    referenceImagePaths: live.paths,
+                    labels: live.labels,
+                    size: live.size
+                )
+            }
+        }
         let delivery = try await StoryImageGenerator.generateDetailed(
             prompt: prepared.prompt, referenceImagePaths: prepared.paths, referenceImageData: retake.references.map(\.data),
             configuration: config, onQueueStateChange: onQueueStateChange, referenceLabels: prepared.labels,
-            automatic: automatic, sessionID: sessionID, turn: turn, admissionCheck: admission, sourceCheck: sourceCheck, preflight: preflight, fetch: fetch
+            automatic: automatic, sessionID: sessionID, turn: turn, admissionCheck: admission, sourceCheck: sourceCheck,
+            preflight: preflight, resolvePayload: dynamicPayload, fetch: fetch
         )
         try Task.checkCancellation()
-        let evidence = prepared.direct.flatMap {
-            StoryCinemaEvidence(scope: $0.scope, people: prepared.people, excerpt: $0.script.excerpt, submitted: delivery.submittedPrompt)
+        let active = finalPlan.withLock { $0 }
+        let evidence = active.direct.flatMap {
+            StoryCinemaEvidence(scope: $0.scope, people: active.people, excerpt: $0.script.excerpt, submitted: delivery.submittedPrompt)
         }
-        let take = StoryCinemaTake(action: retake.action, offset: retake.offset, labels: prepared.labels,
-                                   receipt: delivery.referenceReceipt, size: prepared.size,
-                                   notes: prepared.notes.isEmpty ? nil : prepared.notes, evidence: evidence, film: prepared.film)
-        return .init(prompt: delivery.submittedPrompt, basePrompt: base, size: prepared.size, imageData: delivery.imageData, take: take)
+        let take = StoryCinemaTake(action: retake.action, offset: retake.offset, labels: active.labels,
+                                   receipt: delivery.referenceReceipt, size: active.size,
+                                   notes: active.notes.isEmpty ? nil : active.notes, evidence: evidence, film: active.film)
+        return .init(prompt: delivery.submittedPrompt, basePrompt: base, size: active.size, imageData: delivery.imageData, take: take)
     }
 }

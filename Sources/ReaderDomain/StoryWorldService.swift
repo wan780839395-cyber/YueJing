@@ -235,14 +235,24 @@ extension LibraryStore {
         let byID = Dictionary(people.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if request.reviewCast, !request.isManualRescan, StoryContinuityLedgerStore.loadStateAnchor(sessionID: id)
             .manuallyEditedFields.contains("presentCharacters") { throw StoryTaskProblem.changed }
-        for actor in request.actors.merging(request.knownCast, uniquingKeysWith: { first, _ in first }).values {
+        // Validate target actors strictly on text/identity fields while allowing concurrent
+        // same-body portrait creation or lock changes (portraits are preserved during merge).
+        for actor in request.actors.values {
             guard let person = byID[actor.id], person.dossier == actor.dossier,
                   person.aliases == actor.aliases,
-                  person.portraitDisplayPath == actor.portraitDisplayPath ||
-                    (actor.portraitDisplayPath == nil && person.activePortrait?.automatic == true),
-                  person.portraitLocked == actor.portraitLocked, person.isProtagonist == actor.isProtagonist,
+                  person.isProtagonist == actor.isProtagonist,
                   person.name == actor.name, person.bodyIdentity == actor.bodyIdentity,
                   person.appearanceTokens == actor.appearanceTokens, person.outfitTokens == actor.outfitTokens else {
+                throw StoryTaskProblem.changed
+            }
+        }
+        // Background knownCast entries are read-only context; only reject if an entry was
+        // deleted, renamed, or replaced its body identity while the request was in flight.
+        for actor in request.knownCast.values where request.actors[actor.id] == nil {
+            guard let person = byID[actor.id],
+                  person.isProtagonist == actor.isProtagonist,
+                  person.name == actor.name,
+                  person.bodyIdentity == actor.bodyIdentity else {
                 throw StoryTaskProblem.changed
             }
         }
@@ -536,6 +546,8 @@ extension LibraryService {
                                    completion: @escaping StoryCompletion) async throws {
         let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, settings.enabled else { return }
+        let barrierToken = StoryCastIndexingBarrier.shared.begin(sessionID: id, turn: 0)
+        defer { StoryCastIndexingBarrier.shared.end(sessionID: id, turn: 0, token: barrierToken) }
         let request: StoryWorldRequest?
         do {
             request = try await store.preparePrologueCastRequest(
@@ -564,6 +576,52 @@ extension LibraryService {
         if runningWorldJobs[scope] == attempt { runningWorldJobs[scope] = nil }
     }
 
+    /// Locally enriches a cast-indexing request with 1–2 early descriptive original-book paragraphs
+    /// for named canonical characters so their initial dossiers match the novel without spoiling secrets.
+    func attachCanonReferencesIfNeeded(_ request: StoryWorldRequest) async -> StoryWorldRequest {
+        guard request.includesPeople else { return request }
+        guard let session = try? await store.storyCastSnapshot(request.sessionID),
+              !session.isStandalone, !session.isPureTavern, !session.bookID.isEmpty else {
+            return request
+        }
+        let divergence = StoryDivergenceStore.load(sessionID: session.id)
+        let settings = divergence.references ?? .init()
+        guard settings.scope != .openingOnly else { return request }
+        let evidenceText = request.publicEvidence.joined(separator: "\n")
+        var names: [String] = []
+        var seen = Set<String>()
+        func addName(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, !StoryBookFactExtractor.isGenericTriggerWord(trimmed),
+                  seen.insert(trimmed.lowercased()).inserted else { return }
+            names.append(trimmed)
+        }
+        let candidateSheets = Array(request.actors.values) + Array(request.knownCast.values)
+        for sheet in candidateSheets {
+            if sheet.isProtagonist && session.roleKind != .canon { continue }
+            guard sheet.firstPublicTitle == nil else { continue }
+            let mentioned = request.targets.contains(sheet.id)
+                || evidenceText.contains(sheet.name)
+                || sheet.aliases.contains(where: { !$0.isEmpty && evidenceText.contains($0) })
+            if mentioned {
+                addName(sheet.name)
+            }
+        }
+        if request.reviewCast, !request.publicEvidence.isEmpty {
+            let extracted = StoryBookFactExtractor.extractKeywords(
+                from: request.publicEvidence,
+                roleName: session.roleKind == .canon ? session.roleName : ""
+            )
+            for term in extracted.prefix(6) {
+                addName(term)
+            }
+        }
+        guard !names.isEmpty else { return request }
+        let snippets = (try? await canonCharacterReferences(for: Array(names.prefix(6)), session: session, settings: settings, maxPerName: 2)) ?? []
+        guard !snippets.isEmpty else { return request }
+        return request.attachingCanonReferences(snippets)
+    }
+
     func runWorldRequest(_ request: StoryWorldRequest, scheduler: StoryTaskScheduler = .shared,
                          readSettings: @escaping @Sendable () -> StoryWorldSettings = { .load() },
                          completion: @escaping StoryCompletion) async throws -> StoryWorldBookSuggestion? {
@@ -577,23 +635,24 @@ extension LibraryService {
         // so a second queued tap could otherwise pay again after the first.
         if !request.automatic { try claimWorldRequest(scope, attempt:attempt) }
         defer { releaseWorldRequest(scope, attempt: attempt) }
-        let body = try request.body()
-        try await store.validateWorldRequest(request, readSettings:readSettings)
+        let enriched = await attachCanonReferencesIfNeeded(request)
+        let body = try enriched.body()
+        try await store.validateWorldRequest(enriched, readSettings:readSettings)
         let writer = store
-        return try await scheduler.run(request.kind, sessionID:id, turn:request.turn, automatic:request.automatic,
+        return try await scheduler.run(enriched.kind, sessionID:id, turn:enriched.turn, automatic:enriched.automatic,
             admissionCheck: {
                 // A paused background job has no claim on this frame. When it
                 // resumes, validate it again before reserving its first attempt.
                 try await self.claimWorldRequest(scope, attempt:attempt)
-                _ = try await writer.validateWorldRequest(request, readSettings:readSettings)
+                _ = try await writer.validateWorldRequest(enriched, readSettings:readSettings)
             }, releaseForWait: {
                 await self.releaseWorldRequest(scope, attempt: attempt)
             }) {
-                try await writer.validateWorldRequest(request, readSettings:readSettings)
-                let reply = try await completion(request.configuration, body)
+                try await writer.validateWorldRequest(enriched, readSettings:readSettings)
+                let reply = try await completion(enriched.configuration, body)
                 try Task.checkCancellation()
                 guard reply.utf8.count <= StoryBuffer.maxBytes else { throw StoryGenerationError.budget }
-                return try await writer.finishWorldRequest(request, reply:reply, readSettings:readSettings)
+                return try await writer.finishWorldRequest(enriched, reply:reply, readSettings:readSettings)
             }
     }
 }

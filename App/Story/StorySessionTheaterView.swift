@@ -738,8 +738,8 @@ struct StorySessionTheaterView: View {
                         refreshActionSuggestions()
                         StoryHaptics.success()
                         if let opening = Self.normalizedOptionalText(updatedSession.displayOpening) {
-                            triggerAutoIllustrateOpeningIfNeeded(opening)
                             triggerPrologueCastIndexingIfNeeded(opening)
+                            triggerAutoIllustrateOpeningIfNeeded(opening)
                         }
                     },
                     onSkip: {
@@ -3118,7 +3118,14 @@ struct StorySessionTheaterView: View {
         let signature = targetSessionID.uuidString + StoryIllustrationSource(opening: openingText).contentDigest
         guard autoIndexedPrologueSignatures.insert(signature).inserted else { return }
         let fallbackConfig = modelConfig
+        let settings = StoryWorldSettings.load()
+        let barrierToken = settings.enabled ? StoryCastIndexingBarrier.shared.begin(sessionID: targetSessionID, turn: 0) : nil
         Task {
+            defer {
+                if let barrierToken {
+                    StoryCastIndexingBarrier.shared.end(sessionID: targetSessionID, turn: 0, token: barrierToken)
+                }
+            }
             await service.indexPrologueCastIfNeeded(sessionID: targetSessionID, openingText: openingText, fallback: fallbackConfig)
         }
     }
@@ -5432,19 +5439,26 @@ struct StorySessionTheaterView: View {
                     judgedInput = currentSession.heardTurn(tip).userText ?? ""
                 } else { judgedInput = actionText }
                 var diceRuling: StoryFateDiceRollResult? = nil
+                var diceArbiterNotice: String? = nil
                 if pluginTurn == nil, fateDiceEnabled, !currentSession.isPureTavern, !usesHistoryOnly, !judgedInput.isEmpty,
                    tavern.hookWorkspace?.quickReplyChangedInput != true {
                     if StoryFateDiceSettings.executionMode() == .inlineSingleRequest {
-                        diceRuling = StoryFateDiceJudge.inlineRuling(profile: currentSession.profile)
+                        diceRuling = StoryFateDiceJudge.inlineRuling(
+                            profile: currentSession.profile,
+                            sessionID: currentSession.id
+                        )
                     } else {
                         submitBannerMessage = "正在判定局势…"
                         let history = currentSession.heardTurns(turnsForHooks)
                         let previous = history.last(where: { !$0.isSystem && $0.assistantText != nil })
-                        let previousEnding = String((previous?.assistantText ?? currentSession.displayOpening ?? "").suffix(400))
-                        diceRuling = await StoryFateDiceJudge.judge(
-                            previousEnding: previousEnding,
+                        let rawPrevious = previous?.assistantText ?? currentSession.displayOpening ?? ""
+                        let anchorItems = StoryContinuityLedgerStore.loadStateAnchor(sessionID: currentSession.id).keyItems
+                        let outcome = await StoryFateDiceJudge.evaluate(
+                            previousEnding: rawPrevious,
                             action: judgedInput,
-                            profile: currentSession.profile
+                            profile: currentSession.profile,
+                            sessionID: currentSession.id,
+                            keyItems: anchorItems
                         )
                         guard !Task.isCancelled,
                               activePrepareID == reqID,
@@ -5454,7 +5468,19 @@ struct StorySessionTheaterView: View {
                         if submitBannerMessage == "正在判定局势…" {
                             submitBannerMessage = nil
                         }
+                        switch outcome {
+                        case .ruled(let result):
+                            diceRuling = result
+                        case .skippedTrivial:
+                            diceRuling = nil
+                        case .failed(let message):
+                            diceRuling = nil
+                            diceArbiterNotice = "独立裁判未完成（\(message)），本轮按常理推进。"
+                        }
                     }
+                }
+                if let diceArbiterNotice, submitBannerMessage == nil {
+                    submitBannerMessage = diceArbiterNotice
                 }
                 if tavern.vectorMemory.remote != nil {
                     pendingRetrieval = "正在检索 · " + tavern.vectorMemory.retrievalSummary
@@ -5735,7 +5761,7 @@ struct StorySessionTheaterView: View {
             }
             do {
                 try Task.checkCancellation()
-                if let result = effectiveDraft.diceRuling, fateDiceEnabled,
+                if let result = effectiveDraft.diceRuling, !result.isInlineMerged, fateDiceEnabled,
                    StoryFateDiceSettings.displayMode() == .overlay, !blocksDicePresentation,
                    !settingsPresentationHolder.store.ownsSheet {
                     dicePresentation = DicePresentation(sessionID: targetSessionID, requestID: reqID, result: result)
@@ -5804,8 +5830,17 @@ struct StorySessionTheaterView: View {
                     turns.append(newTurn)
                     turns.sort { $0.sequence < $1.sequence }
                 }
-                if let badge = effectiveDraft.diceRuling?.badgeText {
-                    fateDiceBadgesByTurnID[newTurn.id] = badge
+                if let ruling = effectiveDraft.diceRuling, !ruling.isInlineMerged {
+                    fateDiceBadgesByTurnID[newTurn.id] = ruling.badgeText
+                }
+                if fateDiceEnabled, !effectiveSession.isPureTavern, intent.pluginTurn == nil {
+                    let committedQuadrant = effectiveDraft.diceRuling?.quadrant ?? .calm
+                    let wonderUsed = effectiveDraft.diceRuling?.wonderOffered ?? false
+                    StoryFateMomentumStore.recordTurn(
+                        sessionID: targetSessionID,
+                        quadrant: committedQuadrant,
+                        wonderTriggered: wonderUsed
+                    )
                 }
                 refreshSwipeCandidates()
                 refreshStateAnchorAndShifts()
@@ -5950,10 +5985,10 @@ struct StorySessionTheaterView: View {
                     queueQuickReplies(events)
                 }
                 if initial, turns.isEmpty, let customOpening = displayedCustomOpening {
+                    triggerPrologueCastIndexingIfNeeded(customOpening)
                     if entry == .created {
                         triggerAutoIllustrateOpeningIfNeeded(customOpening)
                     }
-                    triggerPrologueCastIndexingIfNeeded(customOpening)
                 }
             } catch {
                 guard !Task.isCancelled,

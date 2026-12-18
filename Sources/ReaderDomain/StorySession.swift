@@ -310,14 +310,9 @@ extension LibraryService {
             }
             excerpt = digest.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !excerpt.isEmpty else { throw StoryLaunchError.missingOpening }
-            if profile?.pureTavernPreference != true {
-                let keywords = StoryBookFactExtractor.extractKeywords(from: [detail], roleName: name)
-                let outline = (digest.chapterTitles + [excerpt]).joined(separator: "\n")
-                // A selected chapter is explicit. Never seed it with excerpts from other chapters.
-                var snippets = [outline]
-                if chapter == nil { snippets += try await localBookSnippets(for: keywords, book: book) }
-                entries += StoryBookWorldBookDistiller.localEntries(keywords: keywords, snippets: snippets)
-            }
+            // Keep the worldbook clean at launch: real-time canon retrieval delivers fresh,
+            // ranked original-book paragraphs on demand without dumping hundreds of raw snippets
+            // into the worldbook. Users can still distill targeted entries manually on demand.
         } else if chapter != nil { throw LibraryError.missingBook }
         profile?.cast?.openingChapter = chapter
         if profile?.cast != nil { profile?.cast?.discardCreationBooks() }

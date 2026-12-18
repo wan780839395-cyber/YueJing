@@ -8,44 +8,76 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "castEvidenceRetainsSourceOrderAndDoesNotMergeSharedTitlesOrOldPhotos"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "queuedCinemaShotAdoptsSameBodyPortraitInsteadOfFailingStaleAndStillRejectsBodySwap"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "unnamedCrossParagraphCastAttestationAcceptsBlondeAstrologerAndRejectsHallucinatedNamed"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "castIndexingBarrierCoordinatesDownstreamWaitersWithoutDeadlock"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "threeLayerAutoDepartureTransitionsAwayAndProtectsProtagonistAndTravellingPartner"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "chineseCinemaPromptsAnchorWorldviewInjectUnportraitedDossiersAndEmitZeroEnglishBoilerplate"
     },
     {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "castReviewAcceptsTrailingEllipsisQuoteVariantsStitchedQuotesAndUnnamedCueCoreference"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "referenceUploadPreparationPreservesSmallAndSyntheticData"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "castReviewRejectsInventedLinksAndKeepsThePureAndDisabledPathsSilent"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "supportingCharacterCorePersonaPersistsEveryTurnAgainstOOC"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "manualSceneCastRescanWorksOnPrologueAndLaterTurnsWithoutOverwritingLockedOrPortraits"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "rationalFateEngineLinksFortunePreventsFixedCyclesAndStripsPresetTrailers"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCBookLaunchKeepsWorldBookCleanWithoutUnboundedScraping"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCRealTimeRetrievalRanksFullParagraphsAcrossMultipleEntitiesAndAvoidsOpeningRepeat"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCDistillStrictStripsThinkingBlocksFiltersGenericTriggersAndSurfacesInvalidOutput"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCCanonCharacterAlignmentAttachesBookReferenceAndPreservesBranchPrecedence"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "continuationInjectsGuardedLocalFactsFromActionSceneAndRole"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "txtProgressRoutesOnlyMatchedExcerptsThroughCurrentChapter"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "startStorySeedsLocalOutlineAndDistinctRoleAndPremiseFacts"
+    },
+    {
+      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
+      "name": "explicitDistillationParsesModelRowsAndFallsBackToDistinctSnippets"
     },
     {
       "file": "ReaderDomainTests/StoryCinemaTests.swift",
       "name": "referenceImageUsesStandardMultipartEditsAndFallsBackToJSONOn404"
     },
     {
-      "file": "ReaderDomainTests/StoryCinemaTests.swift",
-      "name": "fallbackRoutingSwitchesAcrossTextAndImageBackupsAndAppliesZeroOOCArtistic400Retry"
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "manualSceneCastRescanWorksOnPrologueAndLaterTurnsWithoutOverwritingLockedOrPortraits"
     },
     {
-      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
-      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
-    },
-    {
-      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
-      "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
+      "file": "YueJingHostTests/InteractionPerformanceTests.swift",
+      "name": "portraitQueueKeepsAppearanceOrderAcrossFailureAndOverlappingEdits"
     }
   ]
 }

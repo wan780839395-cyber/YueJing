@@ -854,6 +854,7 @@ struct StoryFateDiceSettingsRows: View {
     @AppStorage(StoryFateDiceSettings.enabledKey) private var fateDiceEnabled = false
     @AppStorage(StoryFateDiceSettings.executionModeKey) private var fateDiceExecutionModeRaw = StoryFateDiceExecutionMode.inlineSingleRequest.rawValue
     @AppStorage(StoryFateDiceSettings.modeKey) private var fateDiceModeRaw = StoryFateDiceMode.hybrid.rawValue
+    @AppStorage(StoryFateDiceSettings.intensityKey) private var fateIntensityRaw = StoryFateIntensity.balanced.rawValue
     @AppStorage(StoryFateDiceSettings.displayModeKey) private var diceDisplayRaw = StoryFateDiceSettings.displayMode().rawValue
     @State private var showFineTuning = false
 
@@ -862,10 +863,14 @@ struct StoryFateDiceSettingsRows: View {
     }
 
     private var activeSummaryText: String {
-        let timing = isSeparatePrecheck ? "独立裁判" : "合并判定"
-        let mode = fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue ? "纯 AI 写实" : "胜算与骰子"
-        let badge = diceDisplayRaw == "hidden" ? "关闭显示" : (diceDisplayRaw == "badgeOnly" ? "仅徽章" : "浮层动画")
-        return "\(timing) · \(mode) · \(badge)"
+        let timing = isSeparatePrecheck ? "独立裁判" : "合并暗流"
+        let mode = fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue ? "纯 AI 写实" : "因果变数"
+        let intensity = (StoryFateIntensity(rawValue: fateIntensityRaw) ?? .balanced).title
+        if !isSeparatePrecheck {
+            return "\(timing) · \(mode) · \(intensity)"
+        }
+        let badge = diceDisplayRaw == "hidden" ? "关闭显示" : (diceDisplayRaw == "badgeOnly" ? "仅微标" : "浮层动画")
+        return "\(timing) · \(mode) · \(intensity) · \(badge)"
     }
 
     var body: some View {
@@ -917,6 +922,7 @@ struct StoryFateDiceSettingsRows: View {
                     accessibilityPrefix: accessibilityPrefix,
                     fateDiceExecutionModeRaw: $fateDiceExecutionModeRaw,
                     fateDiceModeRaw: $fateDiceModeRaw,
+                    fateIntensityRaw: $fateIntensityRaw,
                     diceDisplayRaw: diceDisplayRaw,
                     isSeparatePrecheck: isSeparatePrecheck
                 )
@@ -931,6 +937,7 @@ private struct StoryFateDiceFineTuning: View {
     let accessibilityPrefix: String
     @Binding var fateDiceExecutionModeRaw: String
     @Binding var fateDiceModeRaw: String
+    @Binding var fateIntensityRaw: String
     let diceDisplayRaw: String
     let isSeparatePrecheck: Bool
 
@@ -944,7 +951,7 @@ private struct StoryFateDiceFineTuning: View {
             StoryFittingRow(spacing: 6) {
                 ForEach(StoryFateDiceExecutionMode.allCases, id: \.rawValue) { timing in
                     StorySettingChoice(
-                        title: timing == .inlineSingleRequest ? "合并判定" : "独立裁判",
+                        title: timing == .inlineSingleRequest ? "合并暗流" : "独立裁判",
                         selected: fateDiceExecutionModeRaw == timing.rawValue,
                         appearance: appearance
                     ) { fateDiceExecutionModeRaw = timing.rawValue }
@@ -954,8 +961,8 @@ private struct StoryFateDiceFineTuning: View {
             .accessibilityLabel("执行时机")
             .accessibilityIdentifier("\(accessibilityPrefix).executionMode")
             Text(isSeparatePrecheck
-                 ? "发送前先请求快速裁判模型；适合高速小模型"
-                 : "推荐：由主对话模型同时完成判定，不额外发送请求。")
+                 ? "发送前先由独立裁判对照场景、六维、特质与随身物做合理性判定，再展示签象。"
+                 : "推荐：0 额外请求。由主模型在思考阶段结合场景、六维、特质与随身物自然演绎，暗流无痕不打断阅读。")
                 .font(.caption2)
                 .foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -972,7 +979,7 @@ private struct StoryFateDiceFineTuning: View {
             StoryFittingRow(spacing: 6) {
                 ForEach(StoryFateDiceMode.allCases, id: \.rawValue) { mode in
                     StorySettingChoice(
-                        title: mode == .hybrid ? "胜算与骰子" : "纯 AI 写实",
+                        title: mode == .hybrid ? "因果变数" : "纯 AI 写实",
                         selected: fateDiceModeRaw == mode.rawValue,
                         appearance: appearance
                     ) { fateDiceModeRaw = mode.rawValue }
@@ -982,23 +989,51 @@ private struct StoryFateDiceFineTuning: View {
             .accessibilityLabel("判定方式")
             .accessibilityIdentifier("\(accessibilityPrefix).mode")
             Text(fateDiceModeRaw == StoryFateDiceMode.aiRealismOnly.rawValue
-                 ? "仅由 AI 判断局势，不加入随机骰点。" : "AI 评估胜算后，用随机骰点微调结果。")
+                 ? "完全按客观实力与常理推进，不叠加随机因果偏折。"
+                 : "严守场景与角色合理性，有悬念时在顺遂、得中有患、失中得机与受阻间弹性波动，偶有稀缺机缘。")
                 .font(.caption).foregroundStyle(appearance.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
 
+        if fateDiceModeRaw == StoryFateDiceMode.hybrid.rawValue {
+            StoryConfigRowDivider(appearance: appearance)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("波澜烈度")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(appearance.foreground)
+                StoryFittingRow(spacing: 6) {
+                    ForEach(StoryFateIntensity.allCases, id: \.rawValue) { level in
+                        StorySettingChoice(
+                            title: level.title,
+                            selected: fateIntensityRaw == level.rawValue,
+                            appearance: appearance
+                        ) { StoryFateDiceSettings.setIntensity(level) }
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("波澜烈度")
+                .accessibilityIdentifier("\(accessibilityPrefix).intensity")
+                Text((StoryFateIntensity(rawValue: fateIntensityRaw) ?? .balanced).detail)
+                    .font(.caption).foregroundStyle(appearance.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+
         StoryConfigRowDivider(appearance: appearance)
 
         VStack(alignment: .leading, spacing: 8) {
-            Text("战报显示")
+            Text("签象显示（独立裁判模式生效）")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(appearance.foreground)
             StoryFittingRow(spacing: 6) {
                 ForEach(StoryFateDiceSettings.DisplayMode.allCases, id: \.rawValue) { display in
                     StorySettingChoice(
-                        title: display == .overlay ? "浮层动画" : (display == .badgeOnly ? "仅徽章" : "关闭显示"),
+                        title: display == .overlay ? "浮层动画" : (display == .badgeOnly ? "仅微标" : "关闭显示"),
                         selected: diceDisplayRaw == display.rawValue,
                         appearance: appearance
                     ) { StoryFateDiceSettings.setDisplayMode(display) }

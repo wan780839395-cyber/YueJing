@@ -1255,6 +1255,11 @@ private struct DistillDraftEntry: Identifiable {
     var isSelected: Bool = true
 }
 
+private enum DistillModelChoice: String, CaseIterable {
+    case summary
+    case main
+}
+
 private enum ResolvedDistillModel {
     case summary(StoryModelConfiguration)
     case main(StoryModelConfiguration)
@@ -1286,6 +1291,9 @@ struct StoryBookWorldBookDistillSheet: View {
     @State private var snippets: [DistillSnippetItem] = []
     @State private var hasExtractedSnippets = false
     @State private var isExtracting = false
+    @State private var summaryModelConfig: StoryModelConfiguration?
+    @State private var mainModelConfig: StoryModelConfiguration?
+    @State private var preferredModelChoice: DistillModelChoice = .summary
     @State private var resolvedModel: ResolvedDistillModel = .unconfigured
     @State private var draftEntries: [DistillDraftEntry] = []
     @State private var hasDistilled = false
@@ -1363,13 +1371,19 @@ struct StoryBookWorldBookDistillSheet: View {
                     StoryDistillModelActionSection(
                         appearance: appearance,
                         resolvedModel: resolvedModel,
+                        canSwitchModel: summaryModelConfig != nil && mainModelConfig != nil,
+                        modelChoice: $preferredModelChoice,
                         selectedSnippetCount: selectedSnippetTexts.count,
                         isDistilling: isDistilling,
                         isDisabled: resolvedModel.configuration == nil
                             || selectedBook == nil
                             || selectedSnippetTexts.isEmpty
                             || isBusy,
+                        isKeepRawDisabled: selectedBook == nil
+                            || selectedSnippetTexts.isEmpty
+                            || isBusy,
                         onDistill: { startDistillEntries() },
+                        onKeepRaw: { keepSelectedSnippetsAsRawEntries() },
                         onCancelActive: { cancelActiveTask() }
                     )
 
@@ -1408,6 +1422,9 @@ struct StoryBookWorldBookDistillSheet: View {
             }
             .task {
                 loadInitialState()
+            }
+            .onChange(of: preferredModelChoice) { _ in
+                applyResolvedModelChoice()
             }
             .onChange(of: selectedBookID) { _ in
                 if hasExtractedSnippets || !snippets.isEmpty || hasDistilled || !draftEntries.isEmpty {
@@ -1454,13 +1471,52 @@ struct StoryBookWorldBookDistillSheet: View {
     }
 
     private func refreshModelConfiguration() {
-        if let summary = try? StoryModelVault.loadSummaryConfiguration() {
-            resolvedModel = .summary(summary)
-        } else if let main = try? StoryModelVault.load() {
-            resolvedModel = .main(main)
-        } else {
-            resolvedModel = .unconfigured
+        summaryModelConfig = try? StoryModelVault.loadSummaryConfiguration()
+        mainModelConfig = try? StoryModelVault.load()
+        applyResolvedModelChoice()
+    }
+
+    private func applyResolvedModelChoice() {
+        switch preferredModelChoice {
+        case .summary:
+            if let summaryModelConfig {
+                resolvedModel = .summary(summaryModelConfig)
+            } else if let mainModelConfig {
+                resolvedModel = .main(mainModelConfig)
+            } else {
+                resolvedModel = .unconfigured
+            }
+        case .main:
+            if let mainModelConfig {
+                resolvedModel = .main(mainModelConfig)
+            } else if let summaryModelConfig {
+                resolvedModel = .summary(summaryModelConfig)
+            } else {
+                resolvedModel = .unconfigured
+            }
         }
+    }
+
+    private func keepSelectedSnippetsAsRawEntries() {
+        let chosenSnippets = selectedSnippetTexts
+        guard !chosenSnippets.isEmpty else { return }
+        let entries = StoryBookWorldBookDistiller.localEntries(
+            keywords: parsedKeywords,
+            snippets: chosenSnippets
+        )
+        draftEntries = entries.map { entry in
+            DistillDraftEntry(
+                name: entry.name,
+                keywords: entry.keywords,
+                content: entry.content,
+                constant: entry.constant,
+                groupName: entry.groupName,
+                spoilerGuard: entry.spoilerGuard,
+                isSelected: true
+            )
+        }
+        hasDistilled = true
+        errorMessage = nil
     }
 
     private func loadBooks() {
@@ -1555,7 +1611,7 @@ struct StoryBookWorldBookDistillSheet: View {
                 activeTask = nil
             }
             do {
-                let entries = try await StoryBookWorldBookDistiller.distill(
+                let entries = try await StoryBookWorldBookDistiller.distillStrict(
                     bookTitle: book.title,
                     keywords: keywords,
                     snippets: chosenSnippets,
@@ -2045,10 +2101,14 @@ private struct StoryDistillSnippetRow: View {
 private struct StoryDistillModelActionSection: View {
     let appearance: LibraryAppearance
     let resolvedModel: ResolvedDistillModel
+    let canSwitchModel: Bool
+    @Binding var modelChoice: DistillModelChoice
     let selectedSnippetCount: Int
     let isDistilling: Bool
     let isDisabled: Bool
+    let isKeepRawDisabled: Bool
     let onDistill: () -> Void
+    let onKeepRaw: () -> Void
     let onCancelActive: () -> Void
 
     private var primaryButtonForeground: Color {
@@ -2059,10 +2119,20 @@ private struct StoryDistillModelActionSection: View {
         VStack(alignment: .leading, spacing: 12) {
             StoryDistillStepHeader(
                 stepCode: "02",
-                title: "模型提炼世界书",
+                title: "整理为世界书",
                 trailingText: selectedSnippetCount > 0 ? "已选 \(selectedSnippetCount) 段原文" : nil,
                 appearance: appearance
             )
+
+            if canSwitchModel {
+                Picker("提炼模型", selection: $modelChoice) {
+                    Text("摘要模型").tag(DistillModelChoice.summary)
+                    Text("主对话模型").tag(DistillModelChoice.main)
+                }
+                .pickerStyle(.segmented)
+                .disabled(isDistilling)
+                .accessibilityIdentifier("story.worldbook.distill.modelChoice")
+            }
 
             modelStatusCard
             distillActionRow
@@ -2118,7 +2188,7 @@ private struct StoryDistillModelActionSection: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.foreground)
                         .lineLimit(1)
-                    Text("未单独配置摘要模型，将使用主对话模型进行提炼")
+                    Text(canSwitchModel ? "已切换为主对话模型进行提炼" : "未单独配置摘要模型，将使用主对话模型进行提炼")
                         .font(.caption2)
                         .foregroundStyle(appearance.secondary)
                 }
@@ -2153,40 +2223,68 @@ private struct StoryDistillModelActionSection: View {
     }
 
     private var distillActionRow: some View {
-        HStack(spacing: 8) {
-            Button(action: onDistill) {
-                HStack(spacing: 6) {
-                    if isDistilling {
-                        ProgressView()
-                            .tint(primaryButtonForeground)
-                            .scaleEffect(0.8)
-                        Text("正在提炼世界书条目…")
-                    } else {
-                        Image(systemName: "wand.and.stars")
-                            .accessibilityHidden(true)
-                        Text("提炼为世界书条目")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: onDistill) {
+                    HStack(spacing: 6) {
+                        if isDistilling {
+                            ProgressView()
+                                .tint(primaryButtonForeground)
+                                .scaleEffect(0.8)
+                            Text("正在提炼世界书条目…")
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                                .accessibilityHidden(true)
+                            Text("AI 提炼条目")
+                        }
                     }
-                }
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 40)
-            }
-            .buttonStyle(AppControlButtonStyle(
-                foreground: primaryButtonForeground,
-                surface: appearance.accent,
-                cornerRadius: 12
-            ))
-            .disabled(isDisabled)
-            .accessibilityIdentifier("story.worldbook.distill.run")
-
-            if isDistilling {
-                Button("取消", action: onCancelActive)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(appearance.sealAccent)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 40)
-                    .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(AppControlButtonStyle(
+                    foreground: primaryButtonForeground,
+                    surface: appearance.accent,
+                    cornerRadius: 12
+                ))
+                .disabled(isDisabled)
+                .accessibilityIdentifier("story.worldbook.distill.run")
+
+                if isDistilling {
+                    Button("取消", action: onCancelActive)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.sealAccent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background(appearance.sealSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .buttonStyle(.plain)
+                } else {
+                    Button(action: onKeepRaw) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "text.quote")
+                                .accessibilityHidden(true)
+                            Text("直接保留原句")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appearance.foreground)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background(appearance.subtleSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(appearance.edge.opacity(0.65), lineWidth: 0.7)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .buttonStyle(.plain)
+                    .disabled(isKeepRawDisabled)
+                    .accessibilityIdentifier("story.worldbook.distill.keepRaw")
+                }
             }
+
+            Text("提示：平时游玩已会自动实时检索原著原句直喂主模型；此处仅用于将常用总纲或精选原文长期存进世界书。")
+                .font(.caption2)
+                .foregroundStyle(appearance.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

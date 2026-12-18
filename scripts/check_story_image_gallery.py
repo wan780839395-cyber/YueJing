@@ -120,7 +120,7 @@ class ImageGalleryOffline(unittest.TestCase):
                        "StoryInlineImageGuidance.sendReferenceImages(", "person.portraitReferencePath",
                        "StoryImageGenerator.generateDetailed(", "referenceImagePaths: prepared.paths",
                        "referenceLabels: prepared.labels", "preflight:", "delivery.submittedPrompt",
-                       "delivery.referenceReceipt", "label(for: person.name)"]:
+                       "delivery.referenceReceipt", "label(for: person.name, language: language)"]:
             self.assertIn(marker, SHOT)
         self.assertNotIn("allowTextFallback: true", SHOT)
         self.assertNotIn("prefix(2)", SHOT)

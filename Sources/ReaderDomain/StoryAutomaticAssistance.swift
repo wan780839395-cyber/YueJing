@@ -13,8 +13,16 @@ extension LibraryService {
         let active = settings == environment.settings() && !owner.isPureTavern ? settings : nil
         do {
             guard let batch = try await store.registerAutomaticWork(owner:owner, turn:turn, rules:rules, settings:active) else { return }
+            let hasPeopleWork = batch.tickets.contains { $0.kind == .people }
+            let castBarrierToken = hasPeopleWork ? StoryCastIndexingBarrier.shared.begin(sessionID: id, turn: turn.sequence) : nil
             storyPluginHost.enqueueAnalysis(sessionID:id, automatic:true) { [weak self] in
-                await self?.runAutomaticAssistance(batch, fallback:fallback, environment:environment, completion:completion)
+                defer {
+                    if let castBarrierToken {
+                        StoryCastIndexingBarrier.shared.end(sessionID: id, turn: turn.sequence, token: castBarrierToken)
+                    }
+                }
+                await self?.runAutomaticAssistance(batch, fallback:fallback, environment:environment,
+                                                   castBarrierToken: castBarrierToken, completion:completion)
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -25,9 +33,16 @@ extension LibraryService {
 
     func runAutomaticAssistance(_ batch: StoryAutomaticBatch, fallback: StoryModelConfiguration?,
                                 environment: StoryAutomaticEnvironment,
+                                castBarrierToken: UUID? = nil,
                                 completion: @escaping StoryCompletion) async -> StorySummaryDraft? {
         let planner = StoryAutomaticPlanner(batch:batch, store:store, environment:environment, fallback:fallback)
         let scheduler = environment.scheduler, id = batch.sessionID, turn = batch.turn.sequence
+        var activeCastToken = castBarrierToken
+        defer {
+            if let token = activeCastToken {
+                StoryCastIndexingBarrier.shared.end(sessionID: id, turn: turn, token: token)
+            }
+        }
         guard var open = try? await store.currentAutomaticWork(batch) else { return nil }
         var draft: StorySummaryDraft?
         while let primary = batch.lead(in:open) {
@@ -49,6 +64,10 @@ extension LibraryService {
                     let later = Set(batch.tickets.filter { $0.kind == .people && open.contains($0.slot) }.map(\.slot))
                     open.subtract(later)
                     await planner.deferWork(later, status:.context)
+                    if let token = activeCastToken {
+                        StoryCastIndexingBarrier.shared.end(sessionID: id, turn: turn, token: token)
+                        activeCastToken = nil
+                    }
                 }
             } catch is CancellationError {
                 if Task.isCancelled { break }

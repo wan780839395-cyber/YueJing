@@ -74,8 +74,9 @@ struct StoryAutomaticPlanner: Sendable {
             let other = try environment.resolve(kind, settings, fallback)
             guard StoryAutomaticEnvironment.canCombine(model, other) else { throw StoryTaskProblem.changed }
         }
-        return try await store.prepareWorldRequest(job, sessionID:batch.sessionID, settings:settings,
-                                                   configuration:model, automatic:true, expected:batch.turn.id)
+        let prepared = try await store.prepareWorldRequest(job, sessionID:batch.sessionID, settings:settings,
+                                                           configuration:model, automatic:true, expected:batch.turn.id)
+        return await LibraryService(store: store).attachCanonReferencesIfNeeded(prepared)
     }
 
     func next(_ primary: StoryAutomaticTicket, open: Set<String>) async throws -> StoryAutomaticRequest {
