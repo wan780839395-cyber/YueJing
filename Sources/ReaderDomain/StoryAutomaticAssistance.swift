@@ -21,8 +21,8 @@ extension LibraryService {
                         StoryCastIndexingBarrier.shared.end(sessionID: id, turn: turn.sequence, token: castBarrierToken)
                     }
                 }
-                await self?.runAutomaticAssistance(batch, fallback:fallback, environment:environment,
-                                                   castBarrierToken: castBarrierToken, completion:completion)
+                return await self?.runAutomaticAssistance(batch, fallback:fallback, environment:environment,
+                                                          castBarrierToken: castBarrierToken, completion:completion)
             }
         } catch {
             guard !Task.isCancelled else { return }

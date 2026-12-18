@@ -682,8 +682,9 @@ public enum StoryCinemaShot {
                 throw StoryCinemaIssue.disabledReferences
             }
         }
-        let dynamicPayload: (@Sendable () throws -> StoryImageGenerator.DynamicPayload)? = resolvePlan.map { resolver in
-            {
+        let dynamicPayload: (@Sendable () throws -> StoryImageGenerator.DynamicPayload)?
+        if let resolver = resolvePlan {
+            dynamicPayload = {
                 let live = try resolver()
                 if !live.labels.isEmpty,
                    !StoryInlineImageGuidance.sendReferenceImages() || !StoryCinemaSettings.load()[.references].enabled {
@@ -697,6 +698,8 @@ public enum StoryCinemaShot {
                     size: live.size
                 )
             }
+        } else {
+            dynamicPayload = nil
         }
         let delivery = try await StoryImageGenerator.generateDetailed(
             prompt: prepared.prompt, referenceImagePaths: prepared.paths, referenceImageData: retake.references.map(\.data),
