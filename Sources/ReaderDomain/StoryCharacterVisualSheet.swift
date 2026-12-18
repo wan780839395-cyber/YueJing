@@ -880,7 +880,8 @@ public enum StoryCharacterVisualStore {
                 let live = list[index]
                 if let expected = oldByID[id], live.portrait != expected.portrait {
                     var preservedPortrait = live.portrait
-                    if preservedPortrait.firstRequest == nil && preservedPortrait.versions.isEmpty,
+                    if preservedPortrait.firstRequest == nil && preservedPortrait.accepted == nil &&
+                        preservedPortrait.candidate == nil && preservedPortrait.history.isEmpty,
                        let plannedFirst = update.portrait.firstRequest {
                         preservedPortrait.firstRequest = plannedFirst
                         if preservedPortrait.pendingSessionID == nil {
