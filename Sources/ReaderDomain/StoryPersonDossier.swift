@@ -307,6 +307,7 @@ public struct StoryPersonDossier: Codable, Equatable, Sendable {
     }
     func hasStatus(_ key: String) -> Bool { facts[key] != nil }
     func hasStatusValue(_ key: String, _ value: String) -> Bool { facts[key]?.value == value }
+    func isStatusLocked(_ key: String) -> Bool { lockedFields.contains(key) }
     public func isLocked(_ field: StoryPersonField) -> Bool { lockedFields.contains(field.rawValue) }
 
     public mutating func setLocked(_ locked: Bool, for field: StoryPersonField) {

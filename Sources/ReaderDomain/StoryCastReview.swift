@@ -192,7 +192,7 @@ extension StoryWorldInference {
                   person.dossier.isKnown,
                   person.dossier.life != .deceased,
                   person.dossier.presence == .present,
-                  !person.dossier.lockedFields.contains("presence"),
+                  !person.dossier.isStatusLocked("presence"),
                   !isPresenceStated(person),
                   person.effectiveTurnIndex <= request.turn else { return false }
             let event = StoryPersonEvent(personID: person.id, name: person.name, turn: request.turn,
