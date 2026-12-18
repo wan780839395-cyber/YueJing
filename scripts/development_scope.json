@@ -9,14 +9,6 @@
   "cases": [
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "prologueCastIndexingRunsOncePerDigestAndRespectsPureTavern"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "prologueCastIndexingSurvivesConcurrentOpeningIllustrationAndPopulatesCast"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight"
     },
     {
@@ -26,26 +18,6 @@
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "sceneCommitPreservesConcurrentPortraitLifecycleUpdatesWhileRejectingFactEdits"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "illustrationAndAssistanceKeepBothResultsInEitherOrderAndAcrossAWait"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "editingAnIllustratedTurnStillRejectsTheEarlierResponse"
-    },
-    {
-      "file": "ReaderDomainTests/StoryCinemaTests.swift",
-      "name": "openingIllustrationsPreserveGreetingMacrosAndCannotRaceAnEditOrFirstTurn"
-    },
-    {
-      "file": "ReaderDomainTests/StoryWorldServiceTests.swift",
-      "name": "normalTurnSendsOnceAndManualProfileCompletionChangesTheNextRequestOnly"
-    },
-    {
-      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
-      "name": "lockedManualAnchorWinsAndLateSceneCannotUndoAnEdit"
     }
   ]
 }

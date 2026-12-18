@@ -1216,8 +1216,9 @@ struct StoryAutomaticAssistanceTests {
     @Test func prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
+        let cast = StoryCast(playerName: "林舟", characterName: "苏清影", isPureTavern: false)
         let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
-            profile: nil, customOpening: "雨夜码头上，白衣女子苏清影独自守在灯火旁。", title: "雨夜码头")
+            profile: cast.applying(to: .init()), customOpening: "雨夜码头上，白衣女子苏清影独自守在灯火旁。", title: "雨夜码头")
         let id = session.id
         defer { clearFixtures(id) }
         let opening = try #require(session.displayOpening)
@@ -1247,8 +1248,9 @@ struct StoryAutomaticAssistanceTests {
     @Test func manualPrologueCastSyncWorksEvenInLeanStrategyAndIsIdempotent() async throws {
         let f = try EPUBLibraryFixture()
         defer { f.remove() }
+        let cast = StoryCast(playerName: "林舟", characterName: "慧明", isPureTavern: false)
         let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
-            profile: nil, customOpening: "古寺山门前，老僧慧明合十迎客，眉间一点朱砂。", title: "古寺")
+            profile: cast.applying(to: .init()), customOpening: "古寺山门前，老僧慧明合十迎客，眉间一点朱砂。", title: "古寺")
         let id = session.id
         defer { clearFixtures(id) }
         let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
@@ -1288,8 +1290,12 @@ struct StoryAutomaticAssistanceTests {
         let baseline = StoryCharacterVisualStore.load(sessionID: id, defaults: defaults)
 
         // Simulate concurrent automatic portrait completion landing before cast review commits.
+        let wasStored = try StoryCharacterVisualStore.beginPortrait(
+            protagonist, sessionID: id, profile: nil, stylePreset: nil, automatic: false, defaults: defaults
+        )
+        defer { StoryCharacterVisualStore.endPortrait(protagonist, sessionID: id) }
         let withPortrait = try StoryCharacterVisualStore.finishPortrait(
-            protagonist, sessionID: id, profile: nil, stylePreset: nil, wasStored: true,
+            protagonist, sessionID: id, profile: nil, stylePreset: nil, wasStored: wasStored,
             path: "/tmp/protagonist-auto.png", turn: 0, automatic: true, defaults: defaults
         )
         #expect(withPortrait.portraitDisplayPath == "/tmp/protagonist-auto.png")
