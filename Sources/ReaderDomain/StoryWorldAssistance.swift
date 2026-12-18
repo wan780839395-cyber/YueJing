@@ -464,7 +464,7 @@ enum StoryWorldInference {
         }
         var evidence: [String] = []
         var known = [UUID: StoryCharacterVisualSheet]()
-        if wantsPeople, assisted, let frame {
+        if wantsPeople, (assisted || work.reviewCast), let frame {
             let subjects = sheets.filter { work.targets.contains($0.id) }
             evidence = excerpts(frame.stage, settings: settings, reviewCast: work.reviewCast, subjects: subjects)
             if !evidence.isEmpty { context["castEvidence"] = evidence }
