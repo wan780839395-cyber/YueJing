@@ -211,6 +211,7 @@ struct StorySessionTheaterView: View {
     @State private var illustratingTurnID: UUID?
     @State private var isIllustratingOpening = false
     @State private var autoIllustratedOpeningSignatures: Set<String> = []
+    @State private var autoIndexedPrologueSignatures: Set<String> = []
     @State private var openingAdvice: StoryOpeningAdvice?
     @State private var openingConfiguration: StoryDirectorRouting.Role?
     @State private var installedQuickActions: [StoryQuickAction] = []
@@ -3114,6 +3115,8 @@ struct StorySessionTheaterView: View {
         guard !trimmed.isEmpty, !effectiveSession.isPureTavern, turns.isEmpty,
               let service = model.service else { return }
         let targetSessionID = session.id
+        let signature = targetSessionID.uuidString + StoryIllustrationSource(opening: openingText).contentDigest
+        guard autoIndexedPrologueSignatures.insert(signature).inserted else { return }
         let fallbackConfig = modelConfig
         Task {
             await service.indexPrologueCastIfNeeded(sessionID: targetSessionID, openingText: openingText, fallback: fallbackConfig)
@@ -4532,6 +4535,7 @@ struct StorySessionTheaterView: View {
         afterFailureSheet = nil
         isShowingProgressDetails = false
         autoIllustratedOpeningSignatures.removeAll()
+        autoIndexedPrologueSignatures.removeAll()
         openingAdvice = nil
         openingConfiguration = nil
         illustratingTurnID = nil
@@ -5945,8 +5949,10 @@ struct StorySessionTheaterView: View {
                     triggerChatChangedHooksIfNeeded()
                     queueQuickReplies(events)
                 }
-                if initial && entry == .created, turns.isEmpty, let customOpening = displayedCustomOpening {
-                    triggerAutoIllustrateOpeningIfNeeded(customOpening)
+                if initial, turns.isEmpty, let customOpening = displayedCustomOpening {
+                    if entry == .created {
+                        triggerAutoIllustrateOpeningIfNeeded(customOpening)
+                    }
                     triggerPrologueCastIndexingIfNeeded(customOpening)
                 }
             } catch {

@@ -36,6 +36,7 @@ private struct StoryWorldDocument: FileDocument, Sendable {
 
 struct StoryWorldTransfer: View {
     @Binding var settings: StoryWorldSettings
+    let appearance: LibraryAppearance
     @StateObject private var picker = StoryDocumentPickerHandoff()
     @State private var modules = Set(StoryWorldSettings.Module.allCases)
     @State private var cinema = true
@@ -53,8 +54,9 @@ struct StoryWorldTransfer: View {
                     .disabled(processing != nil || picker.isPresenting || sending)
                     .accessibilityIdentifier("story.world.import")
                 if processing != nil { ProgressView(progress) }
-                if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                if let message { Text(message).font(.footnote).foregroundStyle(appearance.secondary) }
             } footer: { Text("先预览内容，再决定应用哪些模块。原有的模型绑定、预算与自动请求开关保持不变。") }
+            .listRowBackground(appearance.surface)
             Section {
                 StoryWorldSelection(modules:$modules,cinema:$cinema)
                     .disabled(processing != nil)
@@ -63,7 +65,10 @@ struct StoryWorldTransfer: View {
                     .accessibilityIdentifier("story.world.export")
             } header: { Text("组合分享") }
               footer: { Text("包括自定义提示和提取规则。请先检查这些文字中的私人设定。不会包含故事、相册、角色档案或密钥。") }
+              .listRowBackground(appearance.surface)
         }
+        .storyToolSurface(appearance)
+        .tint(appearance.accent)
         .navigationTitle("分享方案")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item:$picker.pickerAttempt,onDismiss:{ picker.handleSheetDismissed() }) { attempt in

@@ -187,7 +187,7 @@ struct StoryCinemaSettingsSheet: View {
 
                 Section {
                     NavigationLink {
-                        StoryCinemaTransferView {
+                        StoryCinemaTransferView(appearance: appearance) {
                             styles.reload()
                             settings = StoryCinemaSettings.load()
                         }

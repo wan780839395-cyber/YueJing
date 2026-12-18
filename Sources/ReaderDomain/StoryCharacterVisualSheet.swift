@@ -852,18 +852,45 @@ public enum StoryCharacterVisualStore {
 
     /// Computation and file staging occur off the visual-store lock. Check only touched people here,
     /// so an unrelated card edit never gets clobbered by a late result.
+    /// Concurrent portrait lifecycle updates (`willSendPortrait` / `finishPortrait` / `failPortrait`)
+    /// do not invalidate a completed cast/world scene commit; live portrait state is preserved.
     static func commitScene(_ delta: StorySceneCast.Delta, replacing baseline: [StoryCharacterVisualSheet],
                             sessionID: UUID, defaults: UserDefaults) throws {
         guard !delta.ids.isEmpty else { return }
         try lock.withLock {
             var list = try editableList(sessionID: sessionID, defaults: defaults)
-            let old = baseline.filter { delta.ids.contains($0.id) }
-            guard list.filter({ delta.ids.contains($0.id) }) == old else { throw EditFailure.changed }
+            let oldByID = Dictionary(baseline.filter { delta.ids.contains($0.id) }.map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first })
+            let currentTouched = list.filter { delta.ids.contains($0.id) }
+            guard currentTouched.count == oldByID.count else { throw EditFailure.changed }
+            for live in currentTouched {
+                guard let expected = oldByID[live.id] else { throw EditFailure.changed }
+                if live == expected { continue }
+                var normalizedLive = live
+                normalizedLive.portrait = expected.portrait
+                normalizedLive.effectiveTurnIndex = expected.effectiveTurnIndex
+                guard normalizedLive == expected else { throw EditFailure.changed }
+            }
             let edits = Dictionary(delta.sheets.filter { delta.ids.contains($0.id) }.map { ($0.id, $0) },
                                    uniquingKeysWith: { first, _ in first })
             let existing = Set(list.map(\.id))
             for index in list.indices {
-                if let update = edits[list[index].id] { list[index] = update }
+                let id = list[index].id
+                guard var update = edits[id] else { continue }
+                let live = list[index]
+                if let expected = oldByID[id], live.portrait != expected.portrait {
+                    var preservedPortrait = live.portrait
+                    if preservedPortrait.firstRequest == nil && preservedPortrait.versions.isEmpty,
+                       let plannedFirst = update.portrait.firstRequest {
+                        preservedPortrait.firstRequest = plannedFirst
+                        if preservedPortrait.pendingSessionID == nil {
+                            preservedPortrait.pendingSessionID = update.portrait.pendingSessionID
+                        }
+                    }
+                    update.portrait = preservedPortrait
+                    update.effectiveTurnIndex = max(update.effectiveTurnIndex, live.effectiveTurnIndex)
+                }
+                list[index] = update
             }
             list += delta.sheets.filter { !existing.contains($0.id) && delta.ids.contains($0.id) }
             StoryTurnHistory.save(list, key: storageKey(for: sessionID), turn: \.effectiveTurnIndex, defaults: defaults)

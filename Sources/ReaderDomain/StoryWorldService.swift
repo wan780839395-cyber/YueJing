@@ -21,9 +21,14 @@ public final class StoryWorldTarget: Identifiable, Equatable, Sendable {
                  scene: StoryWorldFrame? = nil) -> Bool {
         guard replyID == tip?.id, turn == (tip?.sequence ?? 0), owner.isSameCast(as: session) else { return false }
         if self.revision == revision { return true }
-        guard let scene, let tip else { return false }
-        return StoryWorldJournal.isDirectorAnnotation(tip, in: scene, sessionID: session.id,
-                                                      from: self.revision, to: revision)
+        guard let scene else { return false }
+        if let tip {
+            return StoryWorldJournal.isDirectorAnnotation(tip, in: scene, sessionID: session.id,
+                                                          from: self.revision, to: revision)
+        }
+        guard turn == 0 else { return false }
+        return StoryWorldJournal.isOpeningDirectorAnnotation(session, in: scene,
+                                                             from: self.revision, to: revision)
     }
     public static func == (lhs: StoryWorldTarget, rhs: StoryWorldTarget) -> Bool {
         lhs.revision == rhs.revision && lhs.replyID == rhs.replyID && lhs.turn == rhs.turn && lhs.owner == rhs.owner
@@ -65,7 +70,7 @@ extension LibraryStore {
 
     private func editableWorld(_ id: UUID, expected: StoryWorldTarget? = nil) throws -> StoryWorldFrame {
         let (session, turn, revision, current) = try currentWorld(id)
-        if let expected, !expected.matches(session, turn, revision) { throw StoryTaskProblem.changed }
+        if let expected, !expected.matches(session, turn, revision, scene: current) { throw StoryTaskProblem.changed }
         if let current, current.cursor.turn == (turn?.sequence ?? 0) { return current }
         return StoryWorldFrame(turn: turn?.sequence ?? 0, prior: current, stage: .init(),
                                source: nil, settings: .load())
@@ -210,8 +215,19 @@ extension LibraryStore {
                       StoryWorldJournal.positions(current, frame:frame, sessionID:id) != nil else { throw StoryTaskProblem.changed }
             }
         } else if tip == nil, let source = request.source {
-            guard let frame, frame.cursor.turn == 0, frame.source?.contentDigest == source.contentDigest else {
+            guard let frame, frame.cursor.turn == 0,
+                  frame.source?.contentDigest == source.contentDigest ||
+                    StoryWorldJournal.positions(source, frame: frame, sessionID: id) != nil else {
                 throw StoryTaskProblem.changed
+            }
+            if let openingText = session.displayOpening ?? session.customOpening,
+               !openingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let chapterTitle = session.profile?.cast?.openingChapter?.title
+                let currentOpening = StoryIllustrationSource(opening: openingText, chapterTitle: chapterTitle)
+                guard currentOpening.contentDigest == source.contentDigest ||
+                        StoryWorldJournal.positions(currentOpening, frame: frame, sessionID: id) != nil else {
+                    throw StoryTaskProblem.changed
+                }
             }
         }
         let saved = StoryCharacterVisualStore.load(sessionID:id)
@@ -223,8 +239,7 @@ extension LibraryStore {
             guard let person = byID[actor.id], person.dossier == actor.dossier,
                   person.aliases == actor.aliases,
                   person.portraitDisplayPath == actor.portraitDisplayPath ||
-                    (actor.portraitDisplayPath == nil && person.activePortrait?.automatic == true &&
-                     person.activePortrait?.turn == request.turn),
+                    (actor.portraitDisplayPath == nil && person.activePortrait?.automatic == true),
                   person.portraitLocked == actor.portraitLocked, person.isProtagonist == actor.isProtagonist,
                   person.name == actor.name, person.bodyIdentity == actor.bodyIdentity,
                   person.appearanceTokens == actor.appearanceTokens, person.outfitTokens == actor.outfitTokens else {
@@ -271,20 +286,26 @@ extension LibraryStore {
 
     func preparePrologueCastRequest(sessionID id: UUID, openingText: String,
                                     settings: StoryWorldSettings,
+                                    automatic: Bool = true,
                                     fallback: StoryModelConfiguration? = nil,
                                     explicitConfiguration: StoryModelConfiguration? = nil) throws -> StoryWorldRequest? {
         let (session, tip, _, _) = try currentWorld(id)
         guard tip == nil, !session.isPureTavern, settings.enabled else { return nil }
-        guard let frame = try StoryWorldProcessor.recordOpening(session: session, openingText: openingText, settings: settings) else {
+        let liveOpening = (session.displayOpening ?? session.customOpening)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? openingText
+        guard !liveOpening.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let frame = try StoryWorldProcessor.recordOpening(session: session, openingText: liveOpening, settings: settings) else {
             return nil
         }
-        guard settings.people, settings.automaticPeople, settings.strategy != .lean,
-              frame.cursor.turn == 0, !frame.assists.contains(.people) else { return nil }
+        guard settings.people, frame.cursor.turn == 0, !frame.assists.contains(.people) else { return nil }
+        if automatic {
+            guard settings.automaticPeople, settings.strategy != .lean else { return nil }
+        }
         let sheets = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: id))
         let jobs = StoryWorldInference.jobs(settings: settings, frame: frame, people: sheets)
         guard let job = jobs.first(where: { $0.purposes.contains(.people) }) else { return nil }
         let config = try explicitConfiguration ?? StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
-        return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: true)
+        return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: automatic)
     }
 
     func finishAutomaticWorld(_ request: StoryWorldRequest, reply: String,
@@ -407,6 +428,32 @@ extension LibraryService {
         }
     }
 
+    /// Manual trigger from the World panel at turn 0 to extract or retry prologue characters immediately.
+    /// Returns `true` when a prologue indexing request ran and persisted, or `false` when already indexed.
+    @discardableResult
+    public func syncPrologueCastNow(sessionID id: UUID, fallback: StoryModelConfiguration? = nil) async throws -> Bool {
+        try await syncPrologueCastNow(sessionID: id, fallback: fallback, explicitConfiguration: nil,
+                                      settings: StoryWorldSettings.load(), scheduler: .shared) { configuration, data in
+            try await StoryModelTransport.complete(configuration: configuration, body: data) { _ in }
+        }
+    }
+
+    @discardableResult
+    func syncPrologueCastNow(sessionID id: UUID,
+                             fallback: StoryModelConfiguration? = nil,
+                             explicitConfiguration: StoryModelConfiguration? = nil,
+                             settings: StoryWorldSettings,
+                             scheduler: StoryTaskScheduler,
+                             completion: @escaping StoryCompletion) async throws -> Bool {
+        guard settings.enabled, settings.people else { throw StoryTaskProblem.disabled }
+        guard let request = try await store.preparePrologueCastRequest(
+            sessionID: id, openingText: "", settings: settings, automatic: false,
+            fallback: fallback, explicitConfiguration: explicitConfiguration
+        ) else { return false }
+        _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
+        return true
+    }
+
     func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,
                                    fallback: StoryModelConfiguration? = nil,
                                    explicitConfiguration: StoryModelConfiguration? = nil,
@@ -415,10 +462,21 @@ extension LibraryService {
                                    completion: @escaping StoryCompletion) async throws {
         let trimmed = openingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, settings.enabled else { return }
-        guard let request = try await store.preparePrologueCastRequest(
-            sessionID: id, openingText: openingText, settings: settings,
-            fallback: fallback, explicitConfiguration: explicitConfiguration
-        ) else { return }
+        let request: StoryWorldRequest?
+        do {
+            request = try await store.preparePrologueCastRequest(
+                sessionID: id, openingText: openingText, settings: settings, automatic: true,
+                fallback: fallback, explicitConfiguration: explicitConfiguration
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let problem as StoryTaskProblem where problem == .disabled || problem == .noEvidence || problem == .changed {
+            throw problem
+        } catch {
+            await scheduler.noteFailure(.people, sessionID: id, turn: 0, error: error)
+            throw error
+        }
+        guard let request else { return }
         guard await scheduler.automaticTextAvailability(sessionID: id, turn: 0) != .textDisabled else { return }
         _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
     }

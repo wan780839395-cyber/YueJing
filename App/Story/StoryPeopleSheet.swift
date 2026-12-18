@@ -175,8 +175,7 @@ private struct StoryPeopleList: View {
         }
         .sheet(isPresented: $filters) {
             if let current = model.snapshot {
-                StoryPeopleFilters(query: $query, source: current)
-                    .tint(model.appearance.accent)
+                StoryPeopleFilters(query: $query, source: current, appearance: model.appearance)
             }
         }
     }
@@ -318,23 +317,33 @@ private struct StoryPersonRow: View {
 private struct StoryPeopleFilters: View {
     @Binding var query: StoryPersonQuery
     let source: StoryPeopleSnapshot
+    let appearance: LibraryAppearance
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("人物") {
-                    if !source.directory.factions.isEmpty { choices("势力", source.directory.factions, $query.faction) }
-                    if !source.directory.relations.isEmpty { choices("关系", source.directory.relations, $query.relation) }
-                    if !source.directory.groups.isEmpty { choices("分组", source.directory.groups, $query.group) }
+                if !source.directory.factions.isEmpty || !source.directory.relations.isEmpty || !source.directory.groups.isEmpty {
+                    Section("人物") {
+                        if !source.directory.factions.isEmpty { choices("势力", source.directory.factions, $query.faction) }
+                        if !source.directory.relations.isEmpty { choices("关系", source.directory.relations, $query.relation) }
+                        if !source.directory.groups.isEmpty { choices("分组", source.directory.groups, $query.group) }
+                    }
+                    .listRowBackground(appearance.surface)
                 }
                 Section("近况") {
                     status("生死", $query.life)
                     status("在场", $query.presence)
                     status("同行", $query.companionship)
                 }
-                Button("清除筛选") { query = .init() }
+                .listRowBackground(appearance.surface)
+                Section {
+                    Button("清除筛选") { query = .init() }
+                }
+                .listRowBackground(appearance.surface)
             }
+            .storyToolSurface(appearance)
+            .tint(appearance.accent)
             .navigationTitle("筛选人物")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

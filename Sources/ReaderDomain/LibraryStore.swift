@@ -110,16 +110,22 @@ public actor LibraryStore {
     public func attachOpeningIllustrations(_ result: StoryIllustrationDirector.Result,
                                            expected: StorySession) throws -> StorySession {
         let annotated = try result.annotatedGreeting(for: expected)
-        return try queue.write { db in
+        let (updated, before): (StorySession, Int) = try queue.write { db in
             try Task.checkCancellation()
             try Self.verifyOpening(expected, in: db)
+            guard let before = try Int.fetchOne(db, sql: "SELECT historyRevision FROM storySessions WHERE id=?",
+                                                arguments: [expected.id.uuidString]) else {
+                throw StoryTurnError.unavailableSession
+            }
             try db.execute(sql: "UPDATE storySessions SET customOpening=? WHERE id=?",
                            arguments: [annotated, expected.id.uuidString])
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM storySessions WHERE id=?",
                                              arguments: [expected.id.uuidString]) else { throw StoryTurnError.unavailableSession }
             try Task.checkCancellation()
-            return try StoryRows.decode(row)
+            return (try StoryRows.decode(row), before)
         }
+        StoryWorldJournal.associateOpening(updated, with: expected, previousRevision: before)
+        return updated
     }
 
     /// A nil profile edits only the prologue; never erase an existing character dossier implicitly.

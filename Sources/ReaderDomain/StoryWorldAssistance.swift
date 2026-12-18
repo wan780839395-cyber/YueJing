@@ -339,7 +339,8 @@ enum StoryWorldInference {
         let wantsPeople = work.purposes.contains(.people), wantsWorld = work.purposes.contains(.world)
         guard settings.enabled, !wantsWorld || settings.world, !wantsPeople || settings.people else { throw StoryTaskProblem.disabled }
         if work.reviewCast {
-            guard assisted, wantsPeople, let frame, needsCastReview(frame, settings: settings, people: sheets) else {
+            guard (assisted || frame?.cursor.turn == 0), wantsPeople, let frame,
+                  needsCastReview(frame, settings: settings, people: sheets) else {
                 throw StoryTaskProblem.changed
             }
         }

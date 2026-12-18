@@ -89,7 +89,9 @@ enum StoryWorldProcessor {
         guard cursor == nil || latest != nil else { throw StoryTaskProblem.changed }
         if let latest {
             if latest.cursor.turn > 0 { return nil }
-            if latest.cursor.turn == 0 && latest.source?.contentDigest == source.contentDigest {
+            if latest.cursor.turn == 0 &&
+                (latest.source?.contentDigest == source.contentDigest ||
+                 StoryWorldJournal.positions(source, frame: latest, sessionID: id, root: root) != nil) {
                 return latest
             }
         }

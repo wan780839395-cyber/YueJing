@@ -8,20 +8,44 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
-      "name": "allSillyTavernPromptPostProcessingModesTransformMessagesDeterministically"
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "prologueCastIndexingRunsOncePerDigestAndRespectsPureTavern"
     },
     {
-      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
-      "name": "presetParserAndRuntimeSettingsPreservePromptPostProcessing"
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "prologueCastIndexingSurvivesConcurrentOpeningIllustrationAndPopulatesCast"
     },
     {
-      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
-      "name": "globalRegexBridgeLenientWriteAndSillyTavernJSONImportWork"
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight"
     },
     {
-      "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
-      "name": "ecosystemDetectorAndGitHubArchiveFastPathWorkWithFallback"
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "manualPrologueCastSyncWorksEvenInLeanStrategyAndIsIdempotent"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "sceneCommitPreservesConcurrentPortraitLifecycleUpdatesWhileRejectingFactEdits"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "illustrationAndAssistanceKeepBothResultsInEitherOrderAndAcrossAWait"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "editingAnIllustratedTurnStillRejectsTheEarlierResponse"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "openingIllustrationsPreserveGreetingMacrosAndCannotRaceAnEditOrFirstTurn"
+    },
+    {
+      "file": "ReaderDomainTests/StoryWorldServiceTests.swift",
+      "name": "normalTurnSendsOnceAndManualProfileCompletionChangesTheNextRequestOnly"
+    },
+    {
+      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
+      "name": "lockedManualAnchorWinsAndLateSceneCannotUndoAnEdit"
     }
   ]
 }

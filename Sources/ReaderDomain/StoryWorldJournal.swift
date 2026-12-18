@@ -446,6 +446,37 @@ enum StoryWorldJournal {
         return note.previousRevision == previous && note.sessionID == sessionID && note.turnID == tip.id
     }
 
+    /// Mirrors `associate(_:with:)` for prologue (turn 0) director image insertions.
+    /// Keeps the rendered opening paragraphs invariant while letting concurrent turn-0
+    /// cast indexing recognize that the revision increment came only from image tags.
+    static func associateOpening(_ updated: StorySession, with original: StorySession,
+                                 previousRevision: Int? = nil, defaults: UserDefaults = .standard, root: URL? = nil) {
+        let id = original.id
+        let chapterTitle = original.profile?.cast?.openingChapter?.title
+        guard let originalText = original.displayOpening ?? original.customOpening,
+              let updatedText = updated.displayOpening ?? updated.customOpening,
+              let frame = latest(id, through: 0, defaults: defaults, root: root),
+              frame.cursor.turn == 0,
+              frame.source?.contentDigest == StoryIllustrationSource(opening: originalText, chapterTitle: chapterTitle).contentDigest,
+              let parsed = try? StorySceneRecorder.parse(text: updatedText, sheets: [], settings: .load(defaults: defaults)),
+              parsed.paragraphs == frame.stage.paragraphs,
+              let data = try? JSONEncoder().encode(ImageIndex(positions: parsed.images, order: parsed.imageOrder,
+                  annotation: previousRevision.map { Annotation(sessionID: id, turnID: id, previousRevision: $0) }))
+        else { return }
+        let url = imageIndex(for: StoryIllustrationSource(opening: updatedText, chapterTitle: chapterTitle), sessionID: id, root: root)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func isOpeningDirectorAnnotation(_ session: StorySession, in frame: StoryWorldFrame,
+                                            from previous: Int, to current: Int, root: URL? = nil) -> Bool {
+        guard current > previous, current - 1 == previous, frame.cursor.turn == 0,
+              let updatedText = session.displayOpening ?? session.customOpening else { return false }
+        let chapterTitle = session.profile?.cast?.openingChapter?.title
+        let source = StoryIllustrationSource(opening: updatedText, chapterTitle: chapterTitle)
+        guard let note = index(source, frame: frame, sessionID: session.id, root: root)?.annotation else { return false }
+        return note.previousRevision == previous && note.sessionID == session.id && note.turnID == session.id
+    }
+
     private static func imageIndex(for source: StoryIllustrationSource, sessionID id: UUID, root: URL?) -> URL {
         let digest = StoryIllustrationSource.digest(source.contentDigest).replacingOccurrences(of: "/", with: "_")
         return directory(id, root: root).appendingPathComponent("\(source.sequence)-images-\(digest).json")

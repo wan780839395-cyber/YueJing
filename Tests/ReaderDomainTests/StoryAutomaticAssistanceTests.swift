@@ -1141,4 +1141,180 @@ struct StoryAutomaticAssistanceTests {
                                                       settings: settings, scheduler: scheduler, completion: fakeCompletion)
         #expect(await counter.count == 1)
     }
+
+    @Test func prologueCastIndexingSurvivesConcurrentOpeningIllustrationAndPopulatesCast() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(playerName: "林舟", characterName: "沈晚星", isPureTavern: false)
+        let template = "细雨落入青石巷，{{user}}停步回望。\n{{char}}在檐下回眸，身旁的掌柜老周正收起门板。"
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
+            profile: cast.applying(to: .init()), customOpening: template, title: "青石巷")
+        let id = session.id
+        defer { clearFixtures(id) }
+        let opening = try #require(session.displayOpening)
+        let plan = try #require(try StoryIllustrationDirector.plan(opening, limit: 1))
+        let local = try plan.directImage(pace: .sequence)
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        var config = StoryModelConfiguration(endpoint: endpoint, model: "offline")
+        config.directStorySend = true
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+        let scheduler = StoryTaskScheduler(policy: policy(1))
+        actor Counter {
+            var count = 0
+            func bump() { count += 1 }
+        }
+        let counter = Counter()
+        let planTarget = try await f.store.worldPlanTarget(sessionID: id, turn: 0)
+        try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                      explicitConfiguration: config,
+                                                      settings: settings, scheduler: scheduler) { _, _ in
+            await counter.bump()
+            // Simulate opening auto-illustration landing while prologue cast review is in flight,
+            // bumping `historyRevision` via the SQLite trigger.
+            _ = try await f.store.attachOpeningIllustrations(local, expected: session)
+            return """
+            {"cast":[
+              {"name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
+               "evidence":"沈晚星在檐下回眸",
+               "fields":{"gender":"女","appearance":"青衣执伞的姑娘"}},
+              {"name":"老周","named":true,"importance":"minor","present":true,"kind":"person",
+               "evidence":"身旁的掌柜老周正收起门板",
+               "fields":{"gender":"男","occupation":"掌柜","appearance":"微胖和善的中年掌柜"}}
+            ],
+             "scene":{"location":"青石巷","weather":"细雨"}}
+            """
+        }
+        #expect(await counter.count == 1)
+        let saved = StoryCharacterVisualStore.load(sessionID: id)
+        let shen = try #require(saved.first(where: { $0.name == "沈晚星" }))
+        let zhou = try #require(saved.first(where: { $0.name == "老周" }))
+        #expect(shen.dossier.gender == "女")
+        #expect(zhou.dossier.occupation == "掌柜")
+        let snapshot = try await f.service.worldSnapshot(sessionID: id)
+        #expect(snapshot.assists.contains(.people))
+
+        // Planning an event with a pre-illustration target must also survive the director annotation.
+        try await f.store.planWorldEvent(sessionID: id, title: "明日卯时赴约", subjects: ["沈晚星"],
+                                         afterMinutes: 60, certain: false, channel: "约定",
+                                         expectedTurn: 0, expected: planTarget)
+        #expect(try await f.service.worldSnapshot(sessionID: id).plans.contains(where: { $0.title == "明日卯时赴约" }))
+
+        // Re-running with the annotated opening text must be idempotent (zero extra requests).
+        let annotatedOpening = try #require((try await f.store.storySession(id: id))?.displayOpening)
+        try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: annotatedOpening, fallback: config,
+                                                      explicitConfiguration: config,
+                                                      settings: settings, scheduler: scheduler) { _, _ in
+            await counter.bump()
+            return "{}"
+        }
+        #expect(await counter.count == 1)
+    }
+
+    @Test func prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
+            profile: nil, customOpening: "雨夜码头上，白衣女子苏清影独自守在灯火旁。", title: "雨夜码头")
+        let id = session.id
+        defer { clearFixtures(id) }
+        let opening = try #require(session.displayOpening)
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        var config = StoryModelConfiguration(endpoint: endpoint, model: "offline")
+        config.directStorySend = true
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+        let scheduler = StoryTaskScheduler(policy: policy(1))
+        await #expect(throws: StoryTaskProblem.changed) {
+            try await f.service.indexPrologueCastIfNeeded(sessionID: id, openingText: opening, fallback: config,
+                                                          explicitConfiguration: config,
+                                                          settings: settings, scheduler: scheduler) { _, _ in
+                _ = try await f.store.updateStoryProfileAndOpening(sessionID: id, profile: nil,
+                    customOpening: "晴朗的集市里，铁匠正在打铁。")
+                return """
+                {"cast":[{"name":"苏清影","named":true,"importance":"major","present":true,"kind":"person",
+                  "evidence":"白衣女子苏清影独自守在灯火旁","fields":{"gender":"女"}}]}
+                """
+            }
+        }
+        #expect(StoryCharacterVisualStore.load(sessionID: id).first(where: { $0.name == "苏清影" }) == nil)
+    }
+
+    @Test func manualPrologueCastSyncWorksEvenInLeanStrategyAndIsIdempotent() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
+            profile: nil, customOpening: "古寺山门前，老僧慧明合十迎客，眉间一点朱砂。", title: "古寺")
+        let id = session.id
+        defer { clearFixtures(id) }
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        var config = StoryModelConfiguration(endpoint: endpoint, model: "offline")
+        config.directStorySend = true
+        var settings = StoryWorldSettings()
+        settings.strategy = .lean
+        settings.automaticPeople = false
+        let scheduler = StoryTaskScheduler(policy: policy(1))
+        let ranFirst = try await f.service.syncPrologueCastNow(sessionID: id, fallback: config,
+                                                               explicitConfiguration: config,
+                                                               settings: settings, scheduler: scheduler) { _, _ in
+            """
+            {"cast":[{"name":"慧明","named":true,"importance":"major","present":true,"kind":"person",
+              "evidence":"老僧慧明合十迎客，眉间一点朱砂",
+              "fields":{"gender":"男","occupation":"僧人","appearance":"眉间一点朱砂的老僧"}}]}
+            """
+        }
+        #expect(ranFirst)
+        #expect(StoryCharacterVisualStore.load(sessionID: id).contains(where: { $0.name == "慧明" }))
+        let ranSecond = try await f.service.syncPrologueCastNow(sessionID: id, fallback: config,
+                                                                explicitConfiguration: config,
+                                                                settings: settings, scheduler: scheduler) { _, _ in
+            Issue.record("Manual prologue sync must not fire again after prologue cast is already indexed")
+            return "{}"
+        }
+        #expect(!ranSecond)
+    }
+
+    @Test func sceneCommitPreservesConcurrentPortraitLifecycleUpdatesWhileRejectingFactEdits() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = UUID()
+        let protagonist = StoryCharacterVisualSheet(name: "林舟", isProtagonist: true, appearanceTokens: "黑发书生", outfitTokens: "青衫")
+        StoryCharacterVisualStore.save([protagonist], sessionID: id, defaults: defaults)
+        let baseline = StoryCharacterVisualStore.load(sessionID: id, defaults: defaults)
+
+        // Simulate concurrent automatic portrait completion landing before cast review commits.
+        let withPortrait = try StoryCharacterVisualStore.finishPortrait(
+            protagonist, sessionID: id, profile: nil, stylePreset: nil, wasStored: true,
+            path: "/tmp/protagonist-auto.png", turn: 0, automatic: true, defaults: defaults
+        )
+        #expect(withPortrait.portraitDisplayPath == "/tmp/protagonist-auto.png")
+
+        var updatedProtagonist = protagonist
+        updatedProtagonist.appearanceTokens = "黑发清瘦的年轻书生"
+        let companion = StoryCharacterVisualSheet(name: "沈晚星", isProtagonist: false, appearanceTokens: "青衣女子", outfitTokens: "素色长裙")
+        let delta = StorySceneCast.Delta(sheets: [updatedProtagonist, companion],
+                                         ids: [updatedProtagonist.id, companion.id])
+        try StoryCharacterVisualStore.commitScene(delta, replacing: baseline, sessionID: id, defaults: defaults)
+        let committed = StoryCharacterVisualStore.load(sessionID: id, defaults: defaults)
+        let savedProtagonist = try #require(committed.first(where: { $0.id == protagonist.id }))
+        #expect(savedProtagonist.appearanceTokens == "黑发清瘦的年轻书生")
+        #expect(savedProtagonist.portraitDisplayPath == "/tmp/protagonist-auto.png")
+        #expect(committed.contains(where: { $0.name == "沈晚星" }))
+
+        // Genuine concurrent fact edits (e.g. user changed outfit) must still be rejected.
+        var userEdited = savedProtagonist
+        userEdited.outfitTokens = "玄色大氅"
+        StoryCharacterVisualStore.save([userEdited, companion], sessionID: id, defaults: defaults)
+        var staleUpdate = savedProtagonist
+        staleUpdate.appearanceTokens = "旧版本外貌"
+        let staleDelta = StorySceneCast.Delta(sheets: [staleUpdate], ids: [staleUpdate.id])
+        #expect(throws: StoryCharacterVisualStore.EditFailure.changed) {
+            try StoryCharacterVisualStore.commitScene(staleDelta, replacing: committed, sessionID: id, defaults: defaults)
+        }
+    }
 }

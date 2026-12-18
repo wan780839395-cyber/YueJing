@@ -37,22 +37,27 @@ struct StoryPersonForm: View {
                     .accessibilityIdentifier("story.people.groups")
                 TextField("角色定位", text: $draft.sheet.roleTag, axis: .vertical)
             }
+            .listRowBackground(model.appearance.surface)
             Section("人物近况") {
                 status("生死", $draft.sheet.dossier.life)
                 status("在场", $draft.sheet.dossier.presence)
                 if !page.sheet.isProtagonist { status("同行", $draft.sheet.dossier.companionship) }
             }
+            .listRowBackground(model.appearance.surface)
             Section("外貌与装扮") {
                 TextField("整体外貌描写（无需逐项拆分五官发色，直接写整段即可）", text: $draft.sheet.appearanceTokens, axis: .vertical)
                 TextField("常驻服饰", text: $draft.sheet.outfitTokens, axis: .vertical)
                 TextField("武器与随身物品", text: $draft.sheet.weaponAndPropsTokens, axis: .vertical)
             }
+            .listRowBackground(model.appearance.surface)
             Section {
                 StoryPersonDossierEditor(dossier: $draft.sheet.dossier, appearance: model.appearance)
             }
+            .listRowBackground(model.appearance.surface)
             Section("经历") {
                 TextField("公开记录这次变化的原因（选填）", text: $draft.reason, axis: .vertical)
             }
+            .listRowBackground(model.appearance.surface)
         }
     }
 
@@ -101,6 +106,7 @@ struct StoryPersonBondForm: View {
                 }
                 .accessibilityIdentifier("story.people.choosePerson")
             }
+            .listRowBackground(model.appearance.surface)
             if target != nil {
                 Section("可以同时信任与戒备，留空表示未记录") {
                     ForEach(StoryPersonAxis.allCases, id: \.self) { axis in
@@ -111,13 +117,15 @@ struct StoryPersonBondForm: View {
                         .accessibilityIdentifier("story.people.bond." + axis.rawValue)
                     }
                 }
+                .listRowBackground(model.appearance.surface)
                 Section("经历") {
                     TextField("关系变化的原因（选填）", text: $reason, axis: .vertical)
                 }
+                .listRowBackground(model.appearance.surface)
             }
         }
         .sheet(isPresented: $choosing) {
-            StoryPersonChooser(page: page) { id in
+            StoryPersonChooser(page: page, appearance: model.appearance) { id in
                 if target != id {
                     target = id
                     fields = Self.values(page, id)
@@ -138,6 +146,7 @@ struct StoryPersonBondForm: View {
 @MainActor
 private struct StoryPersonChooser: View {
     let page: StoryPersonPage
+    let appearance: LibraryAppearance
     let choose: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -149,11 +158,14 @@ private struct StoryPersonChooser: View {
                 Button { choose(item.id) } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.name).font(.headline)
-                        if !item.subtitle.isEmpty { Text(item.subtitle).font(.footnote).foregroundStyle(.secondary) }
-                        if let first = item.firstSeen { Text("初识 · 第\(first)幕").font(.caption).foregroundStyle(.secondary) }
+                        if !item.subtitle.isEmpty { Text(item.subtitle).font(.footnote).foregroundStyle(appearance.secondary) }
+                        if let first = item.firstSeen { Text("初识 · 第\(first)幕").font(.caption).foregroundStyle(appearance.secondary) }
                     }
                 }
+                .listRowBackground(appearance.surface)
             }
+            .storyToolSurface(appearance)
+            .tint(appearance.accent)
             .searchable(text: $search, prompt: "姓名或已知别名")
             .navigationTitle("选择人物")
             .navigationBarTitleDisplayMode(.inline)
@@ -187,6 +199,8 @@ private struct StoryPersonEditFrame<Content: View>: View {
         NavigationStack {
             Form { content() }
                 .scrollDismissesKeyboard(.interactively)
+                .storyToolSurface(model.appearance)
+                .tint(model.appearance.accent)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

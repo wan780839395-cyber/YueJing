@@ -404,27 +404,47 @@ struct StoryWorldQueueSection: View {
                 }
                 .accessibilityIdentifier("story.world.pause")
             }
-        } header: { Text("请求队列") }
-          footer: { Text("暂停会保留排队中的自动任务。已经发出的请求会继续，正文和手动操作照常可用。") }
+        } header: { Text("后台任务") }
+        .listRowBackground(appearance.surface)
     }
 
     private var summary: some View {
-        VStack(alignment:.leading,spacing:5) {
-            Label("任务详情", systemImage:"list.bullet.rectangle").font(.headline)
+        VStack(alignment:.leading,spacing:4) {
+            HStack {
+                Label("任务与用量", systemImage:"list.bullet.rectangle")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 0)
+                if let report, report.sessionID == sessionID, report.turn == turn {
+                    let status = report.status
+                    if status.paused {
+                        Text("已暂停")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.secondary)
+                    } else if status.running > 0 || status.waiting > 0 {
+                        Text("进行中 \(status.running) · 排队 \(status.waiting)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(appearance.accent)
+                    } else {
+                        Text("空闲")
+                            .font(.caption)
+                            .foregroundStyle(appearance.secondary)
+                    }
+                }
+            }
             if let report, report.sessionID == sessionID, report.turn == turn {
                 let status = report.status
-                Text("进行中 \(status.running) · 排队 \(status.waiting)")
-                if let pending = report.pending {
-                    if !pending.isEmpty {
-                        Text("本局有 \(pending.count) 类待办").font(.subheadline)
-                    }
+                let pendingCount = report.pending?.count ?? 0
+                if pendingCount > 0 {
+                    Text("有 \(pendingCount) 类待办可查看或重试")
+                        .font(.footnote)
+                        .foregroundStyle(appearance.accent)
                 } else {
-                    Text("暂未读到本局待办").font(.subheadline)
+                    Text("本幕已用自动额度 · 文字 \(status.textAttempts) 次 · 图片 \(status.imageAttempts) 次")
+                        .font(.caption)
+                        .foregroundStyle(appearance.secondary)
                 }
-                Text("本幕已用自动额度 · 文字 \(status.textAttempts) 次 · 图片 \(status.imageAttempts) 次")
-                    .font(.footnote).foregroundStyle(.secondary)
             } else {
-                ProgressView("读取本局请求")
+                ProgressView("读取本局任务").controlSize(.small)
             }
         }
     }
@@ -450,22 +470,26 @@ struct StoryWorldTaskList: View {
                 pendingSection(report.pending)
                 Section {
                     if report.status.entries.isEmpty {
-                        Text("本次使用还没有请求记录。").foregroundStyle(.secondary)
+                        Text("本次使用还没有请求记录。").foregroundStyle(appearance.secondary)
                     }
                     ForEach(report.status.entries) { job in StoryWorldTaskRow(job:job) }
-                } header: { Text("本次使用 · 请求记录") } footer: {
-                    Text("这里保留最近 100 条结束记录。顺延的任务后来可能已经完成，请以上方待办为准。获准的重试也占自动额度，手动操作另计。用量来自服务回执，失败或取消仍可能产生费用，请以服务商账单为准。插件自行发出的请求请到插件查看。")
+                } header: { Text("近期请求记录") } footer: {
+                    Text("保留最近 100 条记录，待办状态以上方为准；实际费用请以服务商账单为准。")
                 }
+                .listRowBackground(appearance.surface)
             } else {
                 ProgressView("读取本局任务")
+                    .listRowBackground(appearance.surface)
             }
         }
         .storyToolSurface(appearance)
+        .tint(appearance.accent)
         .navigationTitle("任务与用量")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(StoryWorldTaskFeed(sessionID:sessionID, turn:turn, report:$report))
         .sheet(item:$retry) { item in
             StoryAssistanceRetrySheet(sessionID:sessionID, item:item)
+                .tint(appearance.accent)
         }
     }
 
@@ -481,8 +505,8 @@ struct StoryWorldTaskList: View {
                 HStack(spacing: 12) {
                     StorySettingIcon(name: "slider.horizontal.3", appearance: appearance)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("请求策略与模型")
-                        Text("\(settings.strategy.title) · 自动辅助、每幕预算与重试")
+                        Text("模型与策略")
+                        Text("\(settings.strategy.title) · 自动辅助、预算与重试")
                             .font(.footnote).foregroundStyle(appearance.secondary)
                     }
                 }
@@ -496,7 +520,7 @@ struct StoryWorldTaskList: View {
             }
             .accessibilityIdentifier("story.activity.pause")
         } footer: {
-            Text("暂停保留自动队列。已发请求会继续，正文与手动重试不受影响。")
+            Text("暂停后已发请求会继续，正文对话与手动操作不受影响。")
         }
         .listRowBackground(appearance.surface)
     }
@@ -509,14 +533,21 @@ struct StoryWorldTaskList: View {
                     ForEach(pending) { item in
                         StoryWorldPendingRow(sessionID:sessionID, item:item, retry:{ retry = item })
                     }
-                } header: { Text("本局待办 · 按类别") } footer: {
-                    Text("待办会随剧情、开关和预算重新核对。查看记录不会发出请求。")
+                } header: { Text("待处理项") } footer: {
+                    Text("待办会随剧情与设置重新核对，点开查看不会发送请求。")
                 }
+                .listRowBackground(appearance.surface)
             } else {
-                Text("本局暂无待办。").foregroundStyle(.secondary)
+                Section {
+                    Text("本局暂无待办。").foregroundStyle(appearance.secondary)
+                }
+                .listRowBackground(appearance.surface)
             }
         } else {
-            Text("暂时无法读取本局待办，请返回后重新打开。").foregroundStyle(.secondary)
+            Section {
+                Text("暂时无法读取本局待办，请返回后重新打开。").foregroundStyle(appearance.secondary)
+            }
+            .listRowBackground(appearance.surface)
         }
     }
 }
