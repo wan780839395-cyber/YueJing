@@ -21,11 +21,12 @@ struct StoryBuild79RegressionTests {
             "演武场上，方盈凌空一踢，衣袂翻飞。\n[img: 方盈立于青石演武场中央]",
             kind: .assistant, session: session, after: nil
         )
-        var actor = StoryCharacterVisualSheet(
+        var mutableActor = StoryCharacterVisualSheet(
             name: "方盈", isProtagonist: false,
             appearanceTokens: "古铜色肌肤，高束黑马尾", outfitTokens: "暗红短褶短裙"
         )
-        actor.effectiveTurnIndex = 1
+        mutableActor.effectiveTurnIndex = 1
+        let actor = mutableActor
         StoryCharacterVisualStore.upsert(actor, sessionID: sid)
 
         let portraitDir = f.managed.appendingPathComponent("portraits", isDirectory: true)
@@ -179,7 +180,7 @@ struct StoryBuild79RegressionTests {
             opening: "演武场上灵气涌动。", presetID: nil, createdAt: Date()
         )
         let directorPlan = try #require(try StoryIllustrationDirector.plan("占星师立于看台。", limit: 1))
-        let display = StoryCinemaDisplay(sessionID: sid, pipeline: .init(), turns: [])
+        let display = StoryCinemaDisplay(sessionID: sid, pipeline: .init(), turns: [], defaults: defaults)
         let body = try StoryIllustrationDirector.requestBody(
             model: "director-m", plan: directorPlan, session: session, turn: 1,
             priorTurns: [], display: display, sheets: [unportraited], cinema: .init(), defaults: defaults
@@ -345,7 +346,7 @@ struct StoryBuild79RegressionTests {
         let book = try await f.install(url).book
         let config = StoryModelConfiguration(
             endpoint: try #require(URL(string: "https://example.com/v1/chat/completions")),
-            model: "test-main", apiKey: "secret"
+            model: "test-main"
         )
         let presetJSON = #"{"prompts":[{"identifier":"main","name":"Main","role":"system","content":"主预设。"}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true}]}]}"#
         let preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "测试预设")
@@ -376,7 +377,7 @@ struct StoryBuild79RegressionTests {
     @Test func blockCDistillStrictStripsThinkingBlocksFiltersGenericTriggersAndSurfacesInvalidOutput() async throws {
         let config = StoryModelConfiguration(
             endpoint: try #require(URL(string: "https://example.com/v1/chat/completions")),
-            model: "test-summary", apiKey: "secret"
+            model: "test-summary"
         )
         let snippet = "舒雪柔乃是东洲归墟境宗主，与极北女祭司并称学院双白。"
         let entries = try await StoryBookWorldBookDistiller.distillStrict(
@@ -404,7 +405,7 @@ struct StoryBuild79RegressionTests {
         let sid = UUID()
         let config = StoryModelConfiguration(
             endpoint: try #require(URL(string: "https://example.com/v1/chat/completions")),
-            model: "test-summary", apiKey: "secret"
+            model: "test-summary"
         )
         var npc = StoryCharacterVisualSheet(name: "方盈")
         npc.dossier.firstSeenTurn = 1
