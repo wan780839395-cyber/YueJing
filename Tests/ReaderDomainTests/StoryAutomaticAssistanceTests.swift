@@ -1359,7 +1359,8 @@ struct StoryAutomaticAssistanceTests {
         var shen = try #require(saved.first(where: { $0.name == "沈晚星" }))
         shen.dossier.setLocked(true, for: .gender)
         shen.referenceImagePath = "/tmp/shen-portrait.png"
-        StoryCharacterVisualStore.save(saved.map { $0.id == shen.id ? shen : $0 }, sessionID: id)
+        let shenID = shen.id
+        StoryCharacterVisualStore.save(saved.map { $0.id == shenID ? shen : $0 }, sessionID: id)
 
         // Manual rescan at turn 0 runs even though .people assist is already recorded; it adds the missed 金发占星师
         // without clobbering 沈晚星's locked gender or existing portrait!
@@ -1369,7 +1370,7 @@ struct StoryAutomaticAssistanceTests {
         ) { _, _ in
             return """
             {"cast":[
-              {"id":"\(shen.id.uuidString)","name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
+              {"id":"\(shenID.uuidString)","name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
                "evidence":"沈晚星在檐下回眸",
                "fields":{"gender":"男","mood":"沉静"}},
               {"name":"金发占星师","named":false,"importance":"major","present":true,"kind":"person",
@@ -1381,7 +1382,7 @@ struct StoryAutomaticAssistanceTests {
         }
         #expect(updatedTurn0 >= 1)
         let afterTurn0 = StoryCharacterVisualStore.load(sessionID: id)
-        let shenAfter = try #require(afterTurn0.first(where: { $0.id == shen.id }))
+        let shenAfter = try #require(afterTurn0.first(where: { $0.id == shenID }))
         #expect(shenAfter.dossier.gender == "女") // Locked gender preserved
         #expect(shenAfter.referenceImagePath == "/tmp/shen-portrait.png") // Portrait preserved
         #expect(afterTurn0.contains(where: { $0.name == "金发占星师" }))
