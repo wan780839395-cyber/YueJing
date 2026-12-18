@@ -40,7 +40,7 @@ struct StoryPromptPostProcessingTests {
         #expect(single[0].content.contains("Reply1"))
 
         #expect(StoryPromptPostProcessing(tavernValue: "strict_tools") == .strictTools)
-        #expect(StoryPromptPostProcessing(tavernValue: "none") == .none)
+        #expect(StoryPromptPostProcessing(tavernValue: "none") == StoryPromptPostProcessing.none)
         #expect(StoryPromptPostProcessing(tavernValue: "unknown_mode") == nil)
 
         #expect(StoryPromptPostProcessing.resolve(

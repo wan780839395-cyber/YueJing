@@ -22,50 +22,6 @@
     {
       "file": "ReaderDomainTests/StoryPromptPostProcessingTests.swift",
       "name": "ecosystemDetectorAndGitHubArchiveFastPathWorkWithFallback"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "name": "firstImportAndManualSelectionRespectPresetRegexDecisions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "name": "presetExtensionsRoundTripWithoutConnectionAuthority"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "name": "presetTaskScheduleUsesVisibleMessageBoundaries"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetRoundTripTests.swift",
-      "name": "consoleExtensionNamespaceTopPSentinelAndImageTagShieldingWorkAcrossPresets"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetDirectiveTests.swift",
-      "name": "permissionControlsTheActualWireWithoutChangingInputOrRuleSwitches"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetDirectiveTests.swift",
-      "name": "enhancedPresetKeepsAssistantPrologueGameTagsAndSystemContextBlocksAligned"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetDependencyTests.swift",
-      "name": "logUploadIsOnlyANoticeEvenWhenExternalNetworkIsEnabled"
-    },
-    {
-      "file": "ReaderDomainTests/StoryPresetDependencyTests.swift",
-      "name": "taskDispatchMatchesHostButtonsBootAndNativeModelGates"
-    },
-    {
-      "file": "ReaderDomainTests/StoryHostAgentRequestTests.swift",
-      "name": "parametersAndURLAreAssertionsOnlyAndBodyIsTheFinalNonStreamingPayload"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernHostPlanTests.swift",
-      "name": "regexChangesRequireCurrentSessionSnapshotAndRepresentableOptions"
-    },
-    {
-      "file": "ReaderDomainTests/StoryTavernLiveImportTests.swift",
-      "name": "helperURLInstallPinsHostModulesAndSharesTranslations"
     }
   ]
 }
