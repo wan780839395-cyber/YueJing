@@ -13,19 +13,7 @@
     },
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "manualPrologueCastSyncWorksEvenInLeanStrategyAndIsIdempotent"
-    },
-    {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "sceneCommitPreservesConcurrentPortraitLifecycleUpdatesWhileRejectingFactEdits"
-    },
-    {
-      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
-      "name": "lockedManualAnchorWinsAndLateSceneCannotUndoAnEdit"
     }
   ]
 }

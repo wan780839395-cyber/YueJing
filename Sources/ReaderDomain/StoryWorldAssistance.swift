@@ -551,7 +551,7 @@ enum StoryWorldInference {
         // A partially saved reply may already have marked this purpose on
         // the frame. Only a validated, explicit retry can revisit its missing slots.
         guard request.cursor == frame.cursor, request.turn == frame.cursor.turn,
-              request.isAssistanceRetry || (request.automatic && request.purposes.isDisjoint(with:frame.assists))
+              request.isAssistanceRetry || ((request.automatic || request.turn == 0) && request.purposes.isDisjoint(with:frame.assists))
         else { throw StoryTaskProblem.changed }
         let object = try StoryAutomaticSections.object(raw)
         let peopleRows = request.includesPeople && StoryStagePrivacy.visible(object) ? object["people"] as? [Any] : nil
