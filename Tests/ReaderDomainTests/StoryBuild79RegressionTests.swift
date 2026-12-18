@@ -348,7 +348,7 @@ struct StoryBuild79RegressionTests {
             endpoint: try #require(URL(string: "https://example.com/v1/chat/completions")),
             model: "test-main"
         )
-        let presetJSON = #"{"prompts":[{"identifier":"main","name":"Main","role":"system","content":"主预设。"}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true}]}]}"#
+        let presetJSON = #"{"temperature":0.4,"prompts":[{"identifier":"main","role":"system","content":"主预设。"},{"identifier":"chatHistory","marker":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"main","enabled":true},{"identifier":"chatHistory","enabled":true}]}]}"#
         let preset = try StoryPresetParser.parse(Data(presetJSON.utf8), fallbackName: "测试预设")
 
         let enhanced = try await f.service.startStory(book: book, roleKind: .original, roleName: "旅人", premise: "")
@@ -359,7 +359,7 @@ struct StoryBuild79RegressionTests {
         let wire = try #require(payload["messages"] as? [[String: String]])
         let guarded = try #require(wire.first { $0["content"]?.hasPrefix("【防穿帮保密红线") == true }?["content"])
         #expect(guarded.contains(secretFact))
-        #expect(guarded.contains("一律以本分支已发生的事实为准"))
+        #expect(guarded.contains("以本分支为准") && guarded.contains("严禁把已改写剧情回退成原著"))
 
         var pureProfile = StoryCharacterProfile()
         pureProfile.cast = StoryCast(playerName: "旅人", characterName: "占星师", isPureTavern: true)

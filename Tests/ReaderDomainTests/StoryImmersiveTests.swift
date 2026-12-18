@@ -146,7 +146,7 @@ struct StoryImmersiveTests {
                 #expect(refs.count == 1)
                 let reference = try #require(refs.first?["content"])
                 #expect(facts.allSatisfy { reference.contains($0) } && !reference.contains(fourthHit))
-                #expect(reference.contains("一律以本分支已发生的事实为准"))
+                #expect(reference.contains("以本分支为准") && reference.contains("严禁把已改写剧情回退成原著"))
                 #expect(!wire.contains { $0["content"]?.contains("未知事实留白协议") == true })
                 continue
             }
