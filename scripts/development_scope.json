@@ -8,12 +8,56 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "prologueCastIndexingSurvivesConcurrentOpeningIllustrationAndPopulatesCast"
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "directOpeningSendsVisibleSceneAndOneIdentityWithNoTextRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "cinemaShotUsesCurrentHairAndOneMatchingFaceInActualImageRequest"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "staleStyleGuideNeverSentWithALaterReply"
+    },
+    {
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "referenceImageUsesStandardMultipartEditsAndFallsBackToJSONOn404"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPortraitTests.swift",
+      "name": "correctionNeverUsesOldImageAndRestyleRequiresTheAdoptedFace"
+    },
+    {
+      "file": "ReaderDomainTests/StoryContinuityAndVisualConsistencyTests.swift",
+      "name": "portraitRetriesRejectedReferenceAndBindsSavedBytes"
+    },
+    {
+      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
+      "name": "adoptedPhotosFollowTheCorrectTurnAndBranchOnTheImageWire"
+    },
+    {
+      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
+      "name": "laterPortraitBackfillsEarlierTurnWithoutOverwritingHistoricalPortrait"
+    },
+    {
+      "file": "ReaderDomainTests/StoryPresetPresentationTests.swift",
+      "name": "portraitCompositionUsesTheSameMainStyleForBothRoles"
+    },
+    {
+      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "name": "castReviewInfersContextualGenderUpdatesFullDossierPostPortraitAndIndexesPrologueIdempotently"
+    },
+    {
+      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "name": "unnamedCrossParagraphCastAttestationAcceptsBlondeAstrologerAndRejectsHallucinatedNamed"
+    },
+    {
+      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "name": "threeLayerAutoDepartureTransitionsAwayAndProtectsProtagonistAndTravellingPartner"
     },
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "manualPrologueCastSyncWorksEvenInLeanStrategyAndIsIdempotent"
+      "name": "manualSceneCastRescanWorksOnPrologueAndLaterTurnsWithoutOverwritingLockedOrPortraits"
     }
   ]
 }

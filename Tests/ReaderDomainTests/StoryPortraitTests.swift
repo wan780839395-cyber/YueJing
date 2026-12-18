@@ -12,6 +12,7 @@ struct StoryPortraitTests {
     private actor Wire {
         let reply: Data
         var submissions: [Data] = []
+        var requests: [URLRequest] = []
         var downloads = 0
         init(image: Data) throws {
             reply = try JSONSerialization.data(withJSONObject: ["data": [["b64_json": image.base64EncodedString()]]])
@@ -20,6 +21,7 @@ struct StoryPortraitTests {
             #expect(request.httpMethod == "POST")
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
             submissions.append(try #require(request.httpBody))
+            requests.append(request)
             if let reject { throw StoryModelTransportError.http(reject) }
             return reply
         }
@@ -363,12 +365,15 @@ struct StoryPortraitTests {
         let unlocked = try f.apply(.lock(false), locked, turn: 3)
         let restyled = try await f.generate(unlocked, method: .restyle, styling: "换上青衫", candidate: true, turn: 3)
         let sent = await f.wire.submissions
-        try #require(sent.count == 2)
+        let requests = await f.wire.requests
+        try #require(sent.count == 2 && requests.count == 2)
         let first = try #require(try JSONSerialization.jsonObject(with: sent[0]) as? [String: Any])
-        let second = try #require(try JSONSerialization.jsonObject(with: sent[1]) as? [String: Any])
+        #expect(requests[0].url?.path.hasSuffix("/v1/images/generations") == true)
         #expect(first["reference_images"] == nil)
-        #expect(second["reference_images"] as? [String] == ["data:image/png;base64," + f.photo.base64EncodedString()])
-        let text = try #require(second["prompt"] as? String)
+        #expect(requests[1].url?.path.hasSuffix("/v1/images/edits") == true)
+        let secondParsed = try StoryMultipartRequestParser.parse(requests[1])
+        #expect(secondParsed.images == [f.photo])
+        let text = try #require(secondParsed.fields["prompt"])
         #expect(text.contains("换上青衫") && !text.contains("红衣"))
         #expect(restyled.portraitCandidate?.prompt == text && restyled.portraitCandidate?.referenceReceipt?.accepted == true)
         let discarded = try f.apply(.discardCandidate, restyled, turn: 3)

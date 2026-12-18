@@ -617,4 +617,143 @@ struct StoryWorldInferenceAutomaticTests {
         #expect(suAfter2.referenceImagePath == "portrait-su.jpg")
         #expect(!res2.delta.portraitIDs.contains(su.id))
     }
+
+    @Test func unnamedCrossParagraphCastAttestationAcceptsBlondeAstrologerAndRejectsHallucinatedNamed() throws {
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+        var hero = StoryCharacterVisualSheet(name: "张玄", isProtagonist: true)
+        hero.dossier.firstSeenTurn = 0
+        let prose = """
+        月光洒进广场，一名有着金色长发的年轻女子站在石阶高处，肩章印着帝国观星台的徽记，掌中捧着一只铜质星盘。
+        人群稍稍退开，那位金发紫瞳的占星师轻声开口，似乎看穿了张玄身上的气运。
+        """
+        let stage = try StorySceneRecorder.parse(text: prose, sheets: [hero], settings: settings)
+        var frame = StoryWorldFrame(turn: 1, prior: nil, stage: stage, source: nil, settings: settings)
+        let request = try prepare(frame, [hero], using: settings)
+        let reply = """
+        {"cast":[
+            {"name":"金发占星师","named":false,"importance":"major","present":true,"kind":"person",
+             "aliases":["占星师","紫眸占星师"],
+             "evidence":"一名有着金色长发的年轻女子站在石阶高处，肩章印着帝国观星台的徽记，掌中捧着一只铜质星盘。",
+             "fields":{"gender":"女","faction":"帝国观星台","appearance":"金色长发与紫瞳的优雅年轻占星师","weapon":"铜质星盘"}},
+            {"name":"完全捏造的林无名","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"人群稍稍退开，那位金发紫瞳的占星师轻声开口",
+             "fields":{"gender":"男","appearance":"凭空编造的陌生人"}}
+        ]}
+        """
+        let result = try StoryWorldInference.mergeAutomatic(reply, for: request, frame: &frame, current: [hero])
+        let astrologer = try #require(result.delta.sheets.first(where: { $0.name == "金发占星师" }))
+        #expect(astrologer.dossier.gender == "女")
+        #expect(astrologer.dossier.faction == "帝国观星台")
+        #expect(astrologer.dossier.presence == .present)
+        #expect(astrologer.aliases.contains("占星师"))
+        #expect(!result.delta.sheets.contains(where: { $0.name == "完全捏造的林无名" }))
+    }
+
+    @Test func threeLayerAutoDepartureTransitionsAwayAndProtectsProtagonistAndTravellingPartner() throws {
+        var settings = StoryWorldSettings()
+        settings.strategy = .balanced
+        settings.automaticPeople = true
+        settings.perTurnCastReview = true
+
+        var hero = StoryCharacterVisualSheet(name: "陆尘", isProtagonist: true)
+        hero.dossier.firstSeenTurn = 0
+        hero.dossier.presence = .present
+
+        var travelling = StoryCharacterVisualSheet(name: "苏青瓷", isProtagonist: false)
+        travelling.dossier.firstSeenTurn = 1
+        travelling.dossier.recordAppearance(1)
+        travelling.dossier.presence = .present
+        travelling.dossier.companionship = .travelling
+
+        var chasedOff = StoryCharacterVisualSheet(name: "赵阔", isProtagonist: false)
+        chasedOff.dossier.firstSeenTurn = 1
+        chasedOff.dossier.recordAppearance(1)
+        chasedOff.dossier.presence = .present
+
+        var leftBehind = StoryCharacterVisualSheet(name: "店掌柜", isProtagonist: false)
+        leftBehind.dossier.firstSeenTurn = 1
+        leftBehind.dossier.recordAppearance(1)
+        leftBehind.dossier.presence = .present
+
+        var silentMinor = StoryCharacterVisualSheet(name: "巡夜差役", isProtagonist: false)
+        silentMinor.dossier.firstSeenTurn = 1
+        silentMinor.dossier.recordAppearance(1)
+        silentMinor.dossier.presence = .present
+        silentMinor.dossier.significance = .minor
+        silentMinor.dossier.isArchived = true
+
+        var silentSupporting = StoryCharacterVisualSheet(name: "白衣剑客", isProtagonist: false)
+        silentSupporting.dossier.firstSeenTurn = 1
+        silentSupporting.dossier.recordAppearance(1)
+        silentSupporting.dossier.presence = .present
+        silentSupporting.dossier.significance = .supporting
+
+        let initial = [hero, travelling, chasedOff, leftBehind, silentMinor, silentSupporting]
+        var prior = StoryWorldFrame(turn: 1, prior: nil, stage: .init(summary: "众人聚在青石客栈", location: "青石客栈", present: initial.map(\.name)), source: nil, settings: settings)
+        prior.state.location = "青石客栈"
+
+        // Layer 1 (explicit AI present: false) + Layer 2 (clear location change to 云海藏经阁):
+        let turn2Prose = "赵阔见势不妙转身离去。陆尘带着人离开客栈，来到云海藏经阁翻阅古籍。"
+        var stage2 = try StorySceneRecorder.parse(text: turn2Prose, sheets: initial, settings: settings)
+        stage2.location = "云海藏经阁"
+        var frame2 = StoryWorldFrame(turn: 2, prior: prior, stage: stage2, source: nil, settings: settings)
+        frame2.state.location = "云海藏经阁"
+        let req2 = try prepare(frame2, initial, using: settings)
+        #expect(req2.input.contains("currentlyPresent"))
+        #expect(req2.knownCast[chasedOff.id] != nil)
+        let reply2 = """
+        {"cast":[
+            {"id":"\(chasedOff.id.uuidString)","name":"赵阔","kind":"person","present":false,
+             "evidence":"赵阔见势不妙转身离去。"},
+            {"id":"\(hero.id.uuidString)","name":"陆尘","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"陆尘带着人离开客栈，来到云海藏经阁翻阅古籍。","fields":{"location":"云海藏经阁"}}
+        ]}
+        """
+        let res2 = try StoryWorldInference.mergeAutomatic(reply2, for: req2, frame: &frame2, current: initial)
+        let byName2 = Dictionary(uniqueKeysWithValues: res2.delta.sheets.map { ($0.name, $0) })
+        #expect(byName2["陆尘"]?.dossier.presence == .present)
+        #expect(byName2["苏青瓷"]?.dossier.presence == .present) // Travelling partner is NEVER auto-departed by location switch.
+        #expect(byName2["赵阔"]?.dossier.presence == .away) // Layer 1 explicit departure.
+        #expect(byName2["店掌柜"]?.dossier.presence == .away) // Layer 2 location-change departure.
+        #expect(frame2.state.present?.contains("赵阔") != true)
+        #expect(frame2.state.present?.contains("店掌柜") != true)
+
+        // Layer 3 (same location, consecutive silent turns: minor >= 2, supporting >= 5):
+        var minorAt3 = silentMinor
+        var supportAt3 = silentSupporting
+        let sheetsSameLoc = [hero, travelling, minorAt3, supportAt3]
+        var priorSameLoc = StoryWorldFrame(turn: 2, prior: nil, stage: .init(summary: "云海藏经阁内", location: "云海藏经阁", present: sheetsSameLoc.map(\.name)), source: nil, settings: settings)
+        priorSameLoc.state.location = "云海藏经阁"
+        let turn3Prose = "陆尘静静翻过下一卷竹简，阁内鸦雀无声。"
+        var stage3 = try StorySceneRecorder.parse(text: turn3Prose, sheets: sheetsSameLoc, settings: settings)
+        stage3.location = "云海藏经阁"
+        var frame3 = StoryWorldFrame(turn: 3, prior: priorSameLoc, stage: stage3, source: nil, settings: settings)
+        frame3.state.location = "云海藏经阁"
+        let req3 = try prepare(frame3, sheetsSameLoc, using: settings)
+        let reply3 = """
+        {"cast":[
+            {"id":"\(hero.id.uuidString)","name":"陆尘","named":true,"importance":"major","present":true,"kind":"person",
+             "evidence":"陆尘静静翻过下一卷竹简，阁内鸦雀无声。","fields":{}}
+        ]}
+        """
+        let res3 = try StoryWorldInference.mergeAutomatic(reply3, for: req3, frame: &frame3, current: sheetsSameLoc)
+        let byName3 = Dictionary(uniqueKeysWithValues: res3.delta.sheets.map { ($0.name, $0) })
+        #expect(byName3["巡夜差役"]?.dossier.presence == .away) // Minor departs after 2 silent turns (3 - 1 == 2).
+        #expect(byName3["白衣剑客"]?.dossier.presence == .present) // Supporting stays until 5 silent turns.
+
+        minorAt3 = try #require(byName3["巡夜差役"])
+        supportAt3 = try #require(byName3["白衣剑客"])
+        let sheetsTurn6 = [hero, travelling, minorAt3, supportAt3]
+        var frame6 = StoryWorldFrame(turn: 6, prior: frame3, stage: stage3, source: nil, settings: settings)
+        frame6.state.location = "云海藏经阁"
+        let req6 = try prepare(frame6, sheetsTurn6, using: settings)
+        let res6 = try StoryWorldInference.mergeAutomatic(reply3, for: req6, frame: &frame6, current: sheetsTurn6)
+        let byName6 = Dictionary(uniqueKeysWithValues: res6.delta.sheets.map { ($0.name, $0) })
+        #expect(byName6["白衣剑客"]?.dossier.presence == .away) // Supporting departs after 5 silent turns (6 - 1 == 5).
+        #expect(byName6["苏青瓷"]?.dossier.presence == .present) // Travelling partner still protected.
+        #expect(byName6["陆尘"]?.dossier.presence == .present) // Protagonist still protected.
+    }
 }

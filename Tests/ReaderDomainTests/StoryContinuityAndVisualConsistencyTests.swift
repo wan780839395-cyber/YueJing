@@ -481,19 +481,28 @@ extension StoryContinuityAndVisualConsistencyTests {
             Issue.record("Unexpected success for denied portrait")
         } catch StoryModelTransportError.http(403) { }
         #expect(await denied.seen == ["call"])
+        let expectedEditsURL = try #require(URL(string: config.endpoint.absoluteString.replacingOccurrences(of: "/images/generations", with: "/images/edits")))
         let result = try await StoryImageGenerator.generateCharacterPortrait(
             for: sheet, stylePrompt: "ink", configuration: config, sessionID: id, effectiveTurnIndex: 5,
             directory: dir, defaults: defaults, method: .retainIdentity, allowTextFallback: true,
             fetch: { request in
-                #expect(request.httpMethod == "POST" && request.url == config.endpoint)
+                #expect(request.httpMethod == "POST")
                 #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                if request.url == expectedEditsURL {
+                    let parsed = try StoryMultipartRequestParser.parse(request)
+                    #expect(parsed.fields["size"] == "768x1024")
+                    #expect(parsed.fields["prompt"]?.contains("silver hair") == true)
+                    let refs = parsed.images.map { "data:image/png;base64," + $0.base64EncodedString() }
+                    await attempts.record(refs)
+                    throw StoryModelTransportError.http(422)
+                }
+                #expect(request.url == config.endpoint)
                 let data = try #require(request.httpBody)
                 let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
                 let refs = json["reference_images"] as? [String] ?? []
                 #expect(json["size"] as? String == "768x1024")
                 await attempts.record(refs)
                 #expect((json["prompt"] as? String)?.contains("silver hair") == true)
-                if !refs.isEmpty { throw StoryModelTransportError.http(422) }
                 return response
             }
         )

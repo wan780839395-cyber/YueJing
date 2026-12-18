@@ -420,13 +420,13 @@ public enum StoryImageGenerator {
             var parts: [String]
             if custom.isEmpty {
                 parts = [
-                    "85mm 平视半身定妆照，人物为「\(sheet.name)」，微侧身四分之三角度，面部清晰无遮挡，双手自然放松。",
-                    "竖构图 3:4 人物定妆卡（画幅比例 3:4）。",
-                    "柔和主光塑造面部立体感，肩侧一缕轻柔轮廓光，衣褶连贯自然、高光克制，主体轮廓清晰可辨。"
+                    "85mm 平视半身定妆照，人物为「\(sheet.name)」，微侧身四分之三角度，眼神灵动有神、仪态优雅松弛，面部清晰无遮挡，双手自然舒展。",
+                    "竖构图 3:4 人物定妆艺术卡（画幅比例 3:4），精致美术设定与电影级氛围肖像质感。",
+                    "柔和立体主光勾勒精致五官与发丝光泽，肩颈与发梢带一缕通透轮廓光，服饰垂坠剪裁与织物肌理细腻自然，背景简洁虚化烘托角色魅力与气质，画面雅致无文字水印。"
                 ]
             } else {
                 parts = [
-                    "竖构图 3:4 人物身份定妆照，人物为「\(sheet.name)」，保持主体形象鲜明可辨。",
+                    "竖构图 3:4 人物身份定妆照，人物为「\(sheet.name)」，保持主体形象鲜明可辨与电影级肖像美感。",
                     "以下自定义指导仅用于构图、神态、姿势、背景与光影：\(custom)"
                 ]
             }
@@ -453,11 +453,11 @@ public enum StoryImageGenerator {
         case .english:
             var parts: [String]
             if custom.isEmpty {
-                parts = ["85mm eye-level waist-up portrait of \(sheet.name), torso turned three quarters, face in the clear, relaxed hands with naturally separated fingers.",
-                             "Vertical 3:4 portrait card framing (aspect ratio 3:4).",
-                             "One broad key shapes the face, with a narrow rim light on the shoulder; continuous cloth folds and quiet highlights keep the silhouette legible."]
+                parts = ["85mm eye-level waist-up artistic portrait of \(sheet.name), graceful three-quarter poise, expressive captivating gaze, face clearly visible, relaxed natural hands.",
+                             "Vertical 3:4 fine character portrait card framing (aspect ratio 3:4), refined editorial and cinematic illustration aesthetic.",
+                             "Soft sculptural key light across the face and luminous hair strands with a delicate rim light along the shoulder; tactile draped fabrics, tasteful atmospheric bokeh, clean composition free of text or watermarks."]
             } else {
-                parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable.",
+                parts = ["Vertical 3:4 identity portrait of \(sheet.name). Keep the subject recognizable with refined cinematic artistry.",
                          "Use this direction only for framing, expression, pose, background and lighting. \(custom)"]
             }
             func add(_ label: String, _ value: String) {
@@ -639,7 +639,46 @@ public enum StoryImageGenerator {
 
     /// Only a rejected generation POST can authorize a second attempt.
     /// Never reinterpret a failed download or a bad response as a generation refusal.
-    private enum AuthorizedFallback: Error { case text(Int), originalSize }
+    private enum AuthorizedFallback: Error { case text(Int), originalSize, jsonReferenceImages }
+
+    /// Derive the standard OpenAI `/images/edits` URL from an `/images/generations` endpoint,
+    /// preserving scheme, host, port, path prefix, and query parameters.
+    static func editsEndpoint(for endpoint: URL) -> URL? {
+        guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        let suffix = "/images/generations"
+        guard parts.percentEncodedPath.hasSuffix(suffix) else { return nil }
+        parts.percentEncodedPath = String(parts.percentEncodedPath.dropLast(suffix.count)) + "/images/edits"
+        return parts.url
+    }
+
+    /// Encode a standard OpenAI `POST /v1/images/edits` multipart/form-data payload using `image[]`
+    /// binary parts so `gpt-image-*` and OpenAI-compatible proxies actually consume reference images.
+    static func multipartEditsBody(boundary: String, model: String, prompt: String,
+                                   size: String, quality: String?, images: [Data]) -> Data {
+        var data = Data()
+        func appendTextField(_ name: String, _ value: String) {
+            data.append(Data("--\(boundary)\r\n".utf8))
+            data.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            data.append(Data("\(value)\r\n".utf8))
+        }
+        appendTextField("model", model)
+        appendTextField("prompt", prompt)
+        appendTextField("size", size)
+        if let quality = quality?.trimmingCharacters(in: .whitespacesAndNewlines), !quality.isEmpty {
+            appendTextField("quality", quality)
+        }
+        for (index, image) in images.enumerated() {
+            let ext = imageFormat(image)
+            let mime = ext == "jpeg" ? "image/jpeg" : "image/\(ext)"
+            data.append(Data("--\(boundary)\r\n".utf8))
+            data.append(Data("Content-Disposition: form-data; name=\"image[]\"; filename=\"reference-\(index + 1).\(ext)\"\r\n".utf8))
+            data.append(Data("Content-Type: \(mime)\r\n\r\n".utf8))
+            data.append(image)
+            data.append(Data("\r\n".utf8))
+        }
+        data.append(Data("--\(boundary)--\r\n".utf8))
+        return data
+    }
 
     private static func perform<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,
                                 fetch: Fetch?, probeKey: String? = nil, referenceImageData: [Data] = [],
@@ -665,7 +704,7 @@ public enum StoryImageGenerator {
         }
         let requested = referenceImageData.count + referenceImagePaths.count
         let chat = endpoint.path.hasSuffix("/chat/completions")
-        func post(attach: Bool, size: String, rejectedStatus: Int? = nil) async throws -> Output {
+        func post(attach: Bool, size: String, rejectedStatus: Int? = nil, useMultipartEdits: Bool = true) async throws -> Output {
             let work: @Sendable () async throws -> Data = {
                 await onSubmission?()
                 try Task.checkCancellation()
@@ -677,22 +716,37 @@ public enum StoryImageGenerator {
                     images.allSatisfy({ !$0.isEmpty && (!portrait || StoryPortraitFiles.isImage($0)) })) else {
                     throw StoryPortraitIssue.missing
                 }
-                let bytes = try body(including: images, size: size)
+                let editsURL = (!chat && attach && !images.isEmpty && useMultipartEdits) ? editsEndpoint(for: endpoint) : nil
+                let targetURL = editsURL ?? endpoint
+                let contentType: String
+                let bytes: Data
+                if editsURL != nil {
+                    let boundary = "YueJingBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+                    contentType = "multipart/form-data; boundary=\(boundary)"
+                    let fullPrompt = ([prompt] + images.indices.map(label)).joined(separator: "\n")
+                    bytes = multipartEditsBody(boundary: boundary, model: configuration.model, prompt: fullPrompt,
+                                               size: size, quality: configuration.quality, images: images)
+                } else {
+                    contentType = "application/json"
+                    bytes = try body(including: images, size: size)
+                }
                 try await sourceCheck?()
                 try Task.checkCancellation()
                 // A queued job must not keep using a credential after a configuration change.
                 let key = try probeKey ?? (fetch == nil || needsApproval ? StoryImageModelVault.credential(for: configuration) : "")
-                var request = StoryModelSessionPolicy.request(to: endpoint, key: fetch == nil ? key : "")
+                var request = StoryModelSessionPolicy.request(to: targetURL, key: fetch == nil ? key : "")
                 request.timeoutInterval = 120
                 request.httpMethod = "POST"
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(contentType, forHTTPHeaderField: "Content-Type")
                 request.httpBody = bytes
                 try beforeSend?()
                 if automatic && !portrait && !StoryImageRuntimeSettings.autoGenerateEnabled() { throw CancellationError() }
                 let response: Data
                 portraitTrace?.dispatched()
                 do { response = try await send(request) }
-                catch StoryModelTransportError.http(let status) where attach && [400, 413, 415, 422].contains(status) {
+                catch StoryModelTransportError.http(let status) where editsURL != nil && [404, 405, 501].contains(status) {
+                    throw AuthorizedFallback.jsonReferenceImages
+                } catch StoryModelTransportError.http(let status) where attach && [400, 413, 415, 422].contains(status) {
                     guard allowTextFallback else { throw StoryPortraitIssue.rejected(status) }
                     throw AuthorizedFallback.text(status)
                 } catch StoryModelTransportError.http(let status)
@@ -701,7 +755,7 @@ public enum StoryImageGenerator {
                 }
                 try Task.checkCancellation()
                 portraitTrace?.imageResponse()
-                let image = try await decodeImage(response, endpoint: endpoint, chat: chat, probing: probeKey != nil,
+                let image = try await decodeImage(response, endpoint: targetURL, chat: chat, probing: probeKey != nil,
                                                   send: send, trace: portraitTrace)
                 guard !portrait || StoryPortraitFiles.isImage(image) else { throw StoryPortraitIssue.invalidImage }
                 return image
@@ -754,8 +808,13 @@ public enum StoryImageGenerator {
             }
             return try JSONSerialization.data(withJSONObject: json)
         }
-        do { return try await post(attach: requested > 0, size: configuration.size) }
-        catch AuthorizedFallback.text(let status) {
+        do {
+            do { return try await post(attach: requested > 0, size: configuration.size) }
+            catch AuthorizedFallback.jsonReferenceImages {
+                try Task.checkCancellation()
+                return try await post(attach: true, size: configuration.size, useMultipartEdits: false)
+            }
+        } catch AuthorizedFallback.text(let status) {
             try Task.checkCancellation()
             return try await post(attach: false, size: configuration.size, rejectedStatus: status)
         } catch AuthorizedFallback.originalSize {

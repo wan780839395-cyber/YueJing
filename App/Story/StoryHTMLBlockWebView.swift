@@ -3996,6 +3996,7 @@ struct StoryInlineImageCard: View {
     @State private var isEditingPrompt = false
     @State private var overrideStyleID: String?
     @State private var isStyleStripExpanded = false
+    @State private var isControlsExpanded = false
     @State private var isPresentingStyleManager = false
     @State private var isPresentingVisualManager = false
     @State private var preview: StoryCinemaPreview?
@@ -4106,7 +4107,38 @@ struct StoryInlineImageCard: View {
         )
     }
 
+    private var isImmersiveMinimal: Bool {
+        generatedImage != nil && !isGenerating && !isEditingPrompt && !isStyleStripExpanded
+            && !isControlsExpanded && errorMessage == nil && galleryReadError == nil
+            && pendingLinks?.includes(source?.sequence) != true
+    }
+
     var body: some View {
+        Group {
+            if isImmersiveMinimal {
+                illustrationFrame
+                    .overlay(alignment: .bottomTrailing) {
+                        Button {
+                            StoryHaptics.selection()
+                            onWillMutateInlineLayout()
+                            let expand = { isControlsExpanded = true }
+                            if reduceMotion { expand() } else { withAnimation(.easeOut(duration: 0.18), expand) }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.38), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .bottomTrailing)
+                        .padding(6)
+                        .accessibilityLabel("展开插画选项")
+                        .accessibilityIdentifier("story.inlineImage.toolsToggle")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: StorySafeSymbol.resolved("photo.artframe", fallback: "photo"))
@@ -4154,6 +4186,26 @@ struct StoryInlineImageCard: View {
                 .accessibilityIdentifier("story.inlineImage.styleToggle")
 
                 Spacer(minLength: 4)
+                if generatedImage != nil && !isGenerating && !isEditingPrompt && errorMessage == nil && galleryReadError == nil {
+                    Button {
+                        StoryHaptics.selection()
+                        onWillMutateInlineLayout()
+                        let collapse = {
+                            isStyleStripExpanded = false
+                            isControlsExpanded = false
+                        }
+                        if reduceMotion { collapse() } else { withAnimation(.easeOut(duration: 0.18), collapse) }
+                    } label: {
+                        Text("收起")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(style.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(style.surface.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("story.inlineImage.toolsCollapse")
+                }
                 if isGenerating {
                     HStack(spacing: 5) {
                         if isQueued {
@@ -4292,6 +4344,8 @@ struct StoryInlineImageCard: View {
                 .strokeBorder(style.edge.opacity(0.65), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+            }
+        }
         .onChange(of: generatedImage != nil) { hasImage in
             if hasImage { onWillMutateInlineLayout() }
         }
@@ -4362,6 +4416,8 @@ struct StoryInlineImageCard: View {
             preview = nil
             hasAutoTriggered = false
             isEditingPrompt = false
+            isStyleStripExpanded = false
+            isControlsExpanded = false
             draftPrompt = ""
             errorMessage = nil
             syncFromGalleryStore(for: composedPrompt)

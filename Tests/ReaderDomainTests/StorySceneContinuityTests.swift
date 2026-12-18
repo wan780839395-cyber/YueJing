@@ -114,13 +114,12 @@ struct StorySceneContinuityTests {
             let rendered = try await StoryCinemaShot.submit(plan,base:base,retake:.init(),
                 configuration:.init(endpoint:endpoint,model:"fixture"),automatic:false,sessionID:branch,
                 turn:row.sequence,preflight:{},fetch:{ request in
-                    let bytes = try #require(request.httpBody)
-                    let payload = try #require(try JSONSerialization.jsonObject(with:bytes) as? [String:Any])
-                    let prompt = try #require(payload["prompt"] as? String)
-                    let references = try #require(payload["reference_images"] as? [String])
+                    #expect(request.url?.path.hasSuffix("/v1/images/edits") == true)
+                    let parsed = try StoryMultipartRequestParser.parse(request)
+                    let prompt = try #require(parsed.fields["prompt"])
                     #expect(prompt.contains(hair) && prompt.contains("女性") && !prompt.contains("男子"))
                     if hair == "白发" { #expect(!prompt.contains("黑发")) }
-                    #expect(references == ["data:image/png;base64," + expected.base64EncodedString()])
+                    #expect(parsed.images == [expected])
                     return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
                 })
             #expect(rendered.take.receipt.sent == 1)
@@ -364,5 +363,43 @@ struct StorySceneContinuityTests {
         _ = try f.save(#"<scene>{"location":"另一个地点","present":["林月"]}</scene>"#,at:1)
         #expect(StoryWorldJournal.latest(f.id,defaults:f.defaults,root:f.root)?.state.location == "玩家指定")
         #expect(f.load().first?.dossier.likes == "红茶")
+    }
+
+    @Test func laterPortraitBackfillsEarlierTurnWithoutOverwritingHistoricalPortrait() throws {
+        let f = try Scene()
+        defer { f.reset() }
+        var sheet = StoryCharacterVisualSheet(name: "方盈", appearanceTokens: "古铜肤色，高马尾", outfitTokens: "旧青长袍")
+        sheet.dossier.gender = "女"
+        sheet.dossier.firstSeenTurn = 1
+        StoryCharacterVisualStore.save([sheet], sessionID: f.id, defaults: f.defaults)
+        let first = try f.save("方盈立于石阶前。\n[img: 方盈立于石阶前]", at: 1)
+
+        // At turn 1 there is no portrait yet.
+        let beforePortrait = StorySceneContinuity.shot(sessionID: f.id, source: .init(turn: first), imageIndex: 0,
+                                                       prompt: "方盈立于石阶前", defaults: f.defaults, root: f.root)
+        #expect(beforePortrait.sheets.first?.portraitDisplayPath == nil)
+
+        // At turn 2 a portrait is generated and adopted for the same bodyIdentity.
+        let portraitURL = f.root.appendingPathComponent("fangying-turn2.png")
+        try EPUBTestSupport.pngData(width: 8, height: 8).write(to: portraitURL)
+        let liveSheet = try #require(f.load().first)
+        let withPortrait = StoryCharacterVisualStore.bindReferenceImage(
+            sessionID: f.id, characterID: liveSheet.id, name: liveSheet.name,
+            referenceImagePath: portraitURL.path, effectiveTurnIndex: 2, defaults: f.defaults
+        )
+        #expect(withPortrait.portraitDisplayPath == portraitURL.path)
+
+        // Re-evaluating turn 1 now backfills the live portrait because turn 1 had none and bodyIdentity matches.
+        let afterPortrait = StorySceneContinuity.shot(sessionID: f.id, source: .init(turn: first), imageIndex: 0,
+                                                      prompt: "方盈立于石阶前", defaults: f.defaults, root: f.root)
+        #expect(afterPortrait.sheets.first?.portraitDisplayPath == portraitURL.path)
+
+        // If the character later replaces bodies (different bodyIdentity), turn 1 must NOT borrow the new body's face.
+        var replacedBody = try #require(f.load().first)
+        replacedBody.bodyIdentity = UUID()
+        StoryCharacterVisualStore.save([replacedBody], sessionID: f.id, defaults: f.defaults)
+        let afterBodySwap = StorySceneContinuity.shot(sessionID: f.id, source: .init(turn: first), imageIndex: 0,
+                                                      prompt: "方盈立于石阶前", defaults: f.defaults, root: f.root)
+        #expect(afterBodySwap.sheets.first?.portraitDisplayPath == nil)
     }
 }

@@ -117,14 +117,15 @@ struct StoryCinemaTests {
         #expect(plan.labels == [StoryCinemaReferencePurpose.identity.label(for: student.name)])
         let count = Counter()
         let url = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let expectedEditsURL = try #require(URL(string: "https://fixture.invalid/v1/images/edits"))
+        let expectedBytes = try #require(Data(base64Encoded: Self.tiny))
         let render = try await StoryCinemaShot.submit(plan, base: instant, retake: .init(),
             configuration: .init(endpoint: url, model: "fixture"), automatic: false, sessionID: session.id, turn: 0,
             preflight: {}, fetch: { request in
                 await count.increment()
-                #expect(request.url == url && request.value(forHTTPHeaderField: "Authorization") == nil)
-                let data = try #require(request.httpBody)
-                let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-                let prompt = try #require(body["prompt"] as? String)
+                #expect(request.url == expectedEditsURL && request.value(forHTTPHeaderField: "Authorization") == nil)
+                let parsed = try StoryMultipartRequestParser.parse(request)
+                let prompt = try #require(parsed.fields["prompt"])
                 for line in [clothes, gesture, mockery, instant, "嘲称不作定名", "意图不作已发生的动作", "不合并", "女性", "杏眼"] {
                     #expect(prompt.contains(line))
                 }
@@ -134,8 +135,7 @@ struct StoryCinemaTests {
                 for hidden in ["捡起糖纸", "师妹捡起", "华丽白袍", "苏荷", "翠发", "随后", "机密", "不可见", "privateState", "私密备注", "阅境直绘"] {
                     #expect(!prompt.contains(hidden))
                 }
-                let attachments = try #require(body["reference_images"] as? [String])
-                #expect(attachments.count == 1 && attachments.first?.hasSuffix(Self.tiny) == true)
+                #expect(parsed.images == [expectedBytes])
                 return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
             })
         #expect(await count.total() == 1)
@@ -646,19 +646,20 @@ struct StoryCinemaTests {
         #expect(corrected.paths.isEmpty && corrected.labels == chosen.labels)
         let count = Counter()
         let endpoint = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let expectedEditsURL = try #require(URL(string: "https://fixture.invalid/v1/images/edits"))
+        let expectedBytes = try #require(Data(base64Encoded: Self.tiny))
         let rendered = try await StoryCinemaShot.submit(chosen, base: base, retake: retake,
             configuration: .init(endpoint: endpoint, model: "test"), automatic: false, sessionID: UUID(), turn: 7,
             preflight: {}, fetch: { request in
                 await count.increment()
-                let body = try #require(request.httpBody)
-                let payload = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-                let prompt = try #require(payload["prompt"] as? String)
+                #expect(request.url == expectedEditsURL)
+                let parsed = try StoryMultipartRequestParser.parse(request)
+                let prompt = try #require(parsed.fields["prompt"])
                 #expect(prompt.contains("白发") && !prompt.contains("黑发"))
                 #expect(prompt.contains("女性") && prompt.contains("渡口") && !prompt.contains("林衣"))
                 #expect(prompt.contains("Identity only") && prompt.contains("Pull back"))
-                #expect(payload["size"] as? String == "1536x1024")
-                let attached = try #require(payload["reference_images"] as? [String])
-                #expect(attached.count == 1 && attached.first?.hasSuffix(Self.tiny) == true)
+                #expect(parsed.fields["size"] == "1536x1024")
+                #expect(parsed.images == [expectedBytes])
                 #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
                 return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
             })
@@ -779,12 +780,12 @@ struct StoryCinemaTests {
         let endpoint = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
         let config = StoryImageModelConfiguration(endpoint: endpoint, model: "test")
         let count = Counter()
+        let expectedEditsURL = try #require(URL(string: "https://fixture.invalid/v1/images/edits"))
         let send: StoryImageGenerator.Fetch = { request in
             await count.increment()
-            let data = try #require(request.httpBody)
-            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let attached = try #require(json["reference_images"] as? [String])
-            #expect(attached.count == 1 && attached.first?.hasSuffix(Self.tiny) == true)
+            #expect(request.url == expectedEditsURL)
+            let parsed = try StoryMultipartRequestParser.parse(request)
+            #expect(parsed.images == [pixels])
             return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
         }
         let valid = try await StoryCinemaShot.render(sessionID: id, scene: scene, base: "bell", style: style,
@@ -1328,5 +1329,99 @@ struct StoryCinemaTests {
         // Director mode trusts the director's exact staging without forcing stale outfit/weapon boilerplate.
         #expect(!shot.prompt.contains("旧青色宗门长袍") && !shot.prompt.contains("玄铁长枪"))
         #expect(shot.film?.acting.isEmpty == true)
+    }
+
+    @Test func referenceImageUsesStandardMultipartEditsAndFallsBackToJSONOn404() async throws {
+        let key = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let bytes = try #require(Data(base64Encoded: Self.tiny))
+        let retake = StoryCinemaRetake(references: [.init(purpose: .identity, subject: "方盈", data: bytes)])
+        let plan = try StoryCinemaShot.plan(base: "方盈立于檐下。", retake: retake, style: .builtInPresets[0],
+                                             genre: .general, frame: .init(), cinema: .init(),
+                                             size: "1024x1024", defaults: defaults)
+        let generationsURL = try #require(URL(string: "https://fixture.invalid/v1/images/generations"))
+        let editsURL = try #require(URL(string: "https://fixture.invalid/v1/images/edits"))
+        let config = StoryImageModelConfiguration(endpoint: generationsURL, model: "gpt-image-test",
+                                                  size: "1024x1024", quality: "high", style: "vivid")
+        actor Recorder {
+            var urls: [URL] = []
+            func record(_ url: URL) { urls.append(url) }
+        }
+        let recorder = Recorder()
+        let rendered = try await StoryCinemaShot.submit(
+            plan, base: "方盈立于檐下。", retake: retake, configuration: config,
+            automatic: false, sessionID: UUID(), turn: 1, preflight: {},
+            fetch: { request in
+                let url = try #require(request.url)
+                await recorder.record(url)
+                if url == editsURL {
+                    let parsed = try StoryMultipartRequestParser.parse(request)
+                    #expect(parsed.fields["model"] == "gpt-image-test")
+                    #expect(parsed.fields["size"] == "1024x1024")
+                    #expect(parsed.fields["quality"] == "high")
+                    #expect(parsed.fields["style"] == nil) // /v1/images/edits omits style
+                    #expect(parsed.images == [bytes])
+                    throw StoryModelTransportError.http(404)
+                }
+                #expect(url == generationsURL)
+                #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+                let body = try #require(request.httpBody)
+                let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let refs = try #require(json["reference_images"] as? [String])
+                #expect(refs == ["data:image/png;base64," + bytes.base64EncodedString()])
+                return Data(#"{"data":[{"b64_json":"AP8B"}]}"#.utf8)
+            }
+        )
+        #expect(await recorder.urls == [editsURL, generationsURL])
+        #expect(rendered.take.receipt.sent == 1 && rendered.take.receipt.accepted)
+        #expect(rendered.imageData == Data([0, 255, 1]))
+    }
+}
+
+enum StoryMultipartRequestParser {
+    struct Parsed: Sendable {
+        let fields: [String: String]
+        let images: [Data]
+    }
+
+    static func parse(_ request: URLRequest) throws -> Parsed {
+        let contentType = try #require(request.value(forHTTPHeaderField: "Content-Type"))
+        let prefix = "multipart/form-data; boundary="
+        #expect(contentType.hasPrefix(prefix))
+        let boundary = String(contentType.dropFirst(prefix.count))
+        let body = try #require(request.httpBody)
+        let delimiter = Data("--\(boundary)".utf8)
+        let headerSep = Data("\r\n\r\n".utf8)
+        let crlf = Data("\r\n".utf8)
+        var fields: [String: String] = [:]
+        var images: [Data] = []
+        var cursor = body.startIndex
+        while let startRange = body.range(of: delimiter, in: cursor..<body.endIndex) {
+            var partStart = startRange.upperBound
+            if body[partStart...].starts(with: Data("--".utf8)) { break }
+            if body[partStart...].starts(with: crlf) { partStart = body.index(partStart, offsetBy: 2) }
+            guard let nextRange = body.range(of: delimiter, in: partStart..<body.endIndex) else { break }
+            var partEnd = nextRange.lowerBound
+            if body.distance(from: partStart, to: partEnd) >= 2,
+               body[body.index(partEnd, offsetBy: -2)..<partEnd] == crlf {
+                partEnd = body.index(partEnd, offsetBy: -2)
+            }
+            if let sep = body.range(of: headerSep, in: partStart..<partEnd) {
+                let headerText = String(decoding: body[partStart..<sep.lowerBound], as: UTF8.self)
+                let content = Data(body[sep.upperBound..<partEnd])
+                if let nameRange = headerText.range(of: "name=\""),
+                   let endQuote = headerText[nameRange.upperBound...].firstIndex(of: "\"") {
+                    let fieldName = String(headerText[nameRange.upperBound..<endQuote])
+                    if fieldName == "image[]" || fieldName == "image" {
+                        images.append(content)
+                    } else {
+                        fields[fieldName] = String(decoding: content, as: UTF8.self)
+                    }
+                }
+            }
+            cursor = nextRange.lowerBound
+        }
+        return Parsed(fields: fields, images: images)
     }
 }

@@ -20,6 +20,11 @@ extension StoryWorldInference {
                 return true
             }
         }
+        // Manual rescan from 人物册 or 世界与场记 can re-review any visible scene (turn >= 0).
+        if manual && stage.castWithheld != true {
+            return stage.paragraphs.contains(where: { !$0.isEmpty && publicText($0) })
+                || (!stage.summary.isEmpty && publicText(stage.summary))
+        }
         // Prologue (turn 0) or first public scene with visible text should index characters once.
         if frame.cursor.turn == 0 && stage.castWithheld != true {
             return stage.paragraphs.contains(where: { !$0.isEmpty && publicText($0) })
@@ -102,10 +107,11 @@ extension StoryWorldInference {
     严格区分人物重要度，每项增加 importance 字段：
     - "major"（重要/主要/可互动角色）：有名有姓的角色、与主角直接对话/交易/冲突/同行的角色、带有鲜明剧情伏笔或明显还会再登场的角色——绝对不要遗漏。
     - "minor"（暂记路人）：仅一句带过、无姓名、无实质剧情推进的一次性背景工具人（如普通门卫、店小二、背景助教、围观甲乙）。
-    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 只写原文中的姓名或稳定称呼，named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。若某已知角色（含主角或代称角色）在 knownCast 中已有记录，请填入其 id；代称角色若在本幕揭示真名，name 填新真名、named 填 true 并把旧代称放入 aliases，原地升级不要新建重复角色。evidence 必须从 castEvidence 中摘录包含该人的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并；不要新建第二个主角。
+    每人一项：kind 为 "person"，present 为 true，importance 为 "major" 或 "minor"，name 优先直接使用原文中的姓名或现成称呼（如“占星师”“金发紫瞳的占星师”），named 表示是否已揭示真名，aliases 仅列原文明确指向同一人的其他称呼。若某已知角色（含主角或代称角色）在 knownCast 中已有记录，请填入其 id；代称角色若在本幕揭示真名，name 填新真名、named 填 true 并把旧代称放入 aliases，原地升级不要新建重复角色。evidence 必须从 castEvidence 中摘录包含该人的公开原句。没有对应 knownCast 时不要发明 id，不确定同一身份时不要合并；不要新建第二个主角。
+    核对输入中的 currentlyPresent（上一幕在场配角列表）：若某位已知在场配角在本幕明确离场、被支开/赶走，或场景已明显切换至新地点而其并非同行旅伴（travelling=false）且未随行，请在 cast 中返回该角色并设 present 为 false（填入其 id、name 与离场或转场依据 evidence）。若其仍在现场或作为同行旅伴随行，不要标为离场。
     在同一项的 fields 中补充并随剧情持续更新该人的完整公开档案，优先精炼填写核心大块（不必机械拆碎为大量空白细项）：
     - 基础身份：gender、age、apparentAge、species、identity、faction、occupation、realm、mentor
-    - 外貌与装扮：优先用整段自然鲜活的中文写 appearance（整体外貌描写，含五官发色气度与辨识特征）、outfit（常驻服饰）、weapon（随身器物）
+    - 外貌与装扮：优先用整段自然鲜活的中文写 appearance（整体外貌描写，含五官发色气度与辨识特征）、outfit（常驻服饰）、weapon（随身器物）。外貌与装扮请使用优雅、生动、克制的文学化表达，聚焦神态气质、发色瞳色、剪裁轮廓与织物光影质感，避免照抄生硬直白的解剖或露骨词句，便于后续定妆照与插画自然呈现。
     - 性情与经历：personality、habits、speech、likes、past、goal、skills
     - 当前近况：location、mood、injuries、condition、action
     关于性别与外貌年龄：正文虽未直接写“男/女”或具体岁数，但若出现明显代词、称谓或性别/年龄特征（如她/他、少女/少年、师姐/师兄、姑娘/公子、老翁/老妪等），请结合语境自然判断并填写；完全看不出线索时留空。若原文已有描写但过于简略，可温和润色使其更清晰生动，但勿大幅改动原意或推翻玩家与原文已确立的设定。已有角色在本幕新披露的年龄、外貌、身份、境界、性情、过往或近况变化，也请直接写入 fields 以便持续更新档案。
@@ -167,29 +173,83 @@ extension StoryWorldInference {
             !$0.dossier.isKnown || ($0.dossier.isArchived && !$0.dossier.isMinorTransient)
         }.flatMap { [$0.name] + $0.aliases }.map(StoryPeople.key))
         let stated = frame.stage.changes.filter { $0.fields["presence"] != nil }
+        func isPresenceStated(_ person: StoryCharacterVisualSheet) -> Bool {
+            stated.contains { record in
+                if let owner = record.id { return owner == person.id }
+                return StoryPeople.matches(StoryPeople.key(record.name), person)
+            }
+        }
         var accepted = rows.isEmpty
         let prose = frame.stage.paragraphs.joined(separator: "\n")
         let normalizedSources = request.publicEvidence.map(normalizedEvidence)
         let joinedNormalized = normalizedSources.joined(separator: " ")
         var present = frame.stage.present ?? (frame.stage.castHints == nil ? frame.state.present ?? [] : [])
+        var activelyPresentIDs = Set<UUID>()
+        var explicitlyDepartedIDs = Set<UUID>()
+        @discardableResult
+        func departCharacter(_ person: StoryCharacterVisualSheet, reason: String) -> Bool {
+            guard !person.isProtagonist,
+                  person.dossier.isKnown,
+                  person.dossier.life != .deceased,
+                  person.dossier.presence == .present,
+                  !person.dossier.isLocked(.presence),
+                  !isPresenceStated(person),
+                  person.effectiveTurnIndex <= request.turn else { return false }
+            let event = StoryPersonEvent(personID: person.id, name: person.name, turn: request.turn,
+                                         fields: ["presence": "away"], origin: .story,
+                                         evidence: reason, allowCreation: false)
+            guard StoryPeople.apply(event, to: &people.sheets) else { return false }
+            people.ids.insert(person.id)
+            present.removeAll { StoryPeople.matches(StoryPeople.key($0), person) }
+            return true
+        }
         for row in rows {
             guard let data = row as? [String: Any], StoryStagePrivacy.visible(data),
                   let kind = data["kind"] as? String, let quote = data["evidence"] as? String,
                   !quote.isEmpty,
                   evidenceMatches(quote, in: request.publicEvidence, normalizedSources: normalizedSources, joinedNormalized: joinedNormalized)
             else { continue }
-            if kind == "group" || data["present"] as? Bool == false { accepted = true; continue }
+            if kind == "group" { accepted = true; continue }
+            if kind == "person", data["present"] as? Bool == false {
+                var target: StoryCharacterVisualSheet?
+                if let key = data["id"] as? String, let id = UUID(uuidString: key),
+                   request.knownCast[id] != nil {
+                    target = people.sheets.first(where: { $0.id == id })
+                } else if let rawName = data["name"] as? String {
+                    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = StoryPeople.key(trimmed)
+                    if !key.isEmpty {
+                        let candidates = people.sheets.filter {
+                            request.knownCast[$0.id] != nil && StoryPeople.matches(key, $0)
+                        }
+                        if candidates.count == 1 { target = candidates.first }
+                    }
+                }
+                if let target, departCharacter(target, reason: quote) {
+                    explicitlyDepartedIDs.insert(target.id)
+                }
+                accepted = true
+                continue
+            }
             guard kind == "person", data["present"] as? Bool == true, let raw = data["name"] as? String else { continue }
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isNamed = data["named"] as? Bool == true
             func attested(_ term: String) -> Bool {
                 guard !term.isEmpty, publicText(term), StoryPeople.names(term) == [term] else { return false }
                 if quote.contains(term) || termSharesAnchor(term, with: quote) { return true }
                 // Accept a literal term from the offered public evidence (e.g. castHints or summary)
                 // as long as the row's quote is attested in publicEvidence.
-                return request.publicEvidence.contains(where: { $0.contains(term) })
+                if request.publicEvidence.contains(where: { $0.contains(term) }) { return true }
+                // For unnamed descriptive handles (e.g. "金发占星师" spanning paragraphs that mention
+                // "金色长发" and "金发紫瞳的占星师"), allow shared-anchor attestation across publicEvidence.
+                if !isNamed {
+                    return request.publicEvidence.contains(where: { termSharesAnchor(term, with: $0) })
+                        || termSharesAnchor(term, with: joinedNormalized)
+                }
+                return false
             }
-            guard attested(name) else { continue }
             let aliases = (data["aliases"] as? [String] ?? []).filter(attested)
+            guard attested(name) || (!isNamed && !aliases.isEmpty && publicText(name) && StoryPeople.names(name) == [name]) else { continue }
             let keys = Set(([name] + aliases).map(StoryPeople.key))
             guard keys.isDisjoint(with: reserved) else { continue }
             let matches = people.sheets.filter { person in
@@ -226,6 +286,7 @@ extension StoryWorldInference {
                         }
                     }
                 }
+                activelyPresentIDs.insert(previous.id)
                 accepted = true
                 continue
             }
@@ -309,7 +370,44 @@ extension StoryWorldInference {
                !present.contains(where: { StoryPeople.matches(StoryPeople.key($0), person) }) {
                 present.append(person.name)
             }
+            activelyPresentIDs.insert(id)
             accepted = true
+        }
+        // Layer 2 (clear location change) & Layer 3 (consecutive silent turns) auto-departure:
+        // Only runs on turn > 0; never departs protagonist, travelling companions, locked presence,
+        // or anyone mentioned in the current turn's prose/evidence.
+        if accepted && request.turn > 0 {
+            let searchableText = ([prose, frame.stage.summary] + request.publicEvidence).joined(separator: "\n")
+            let oldLocation = StoryPeople.key(frame.priorLocation)
+            let newLocation = StoryPeople.key(frame.state.location)
+            let locationChanged = !oldLocation.isEmpty && !newLocation.isEmpty
+                && oldLocation != newLocation
+                && !oldLocation.contains(newLocation)
+                && !newLocation.contains(oldLocation)
+            let snapshotSheets = people.sheets
+            for sheet in snapshotSheets {
+                guard !sheet.isProtagonist,
+                      sheet.dossier.isKnown,
+                      sheet.dossier.life != .deceased,
+                      sheet.dossier.presence == .present,
+                      sheet.dossier.companionship != .travelling,
+                      !activelyPresentIDs.contains(sheet.id),
+                      !explicitlyDepartedIDs.contains(sheet.id) else { continue }
+                let mentionedInTurn = ([sheet.name] + sheet.aliases).contains { term in
+                    !term.isEmpty && searchableText.contains(term)
+                }
+                guard !mentionedInTurn else { continue }
+                let lastSeen = sheet.dossier.appearanceTurns.max() ?? sheet.dossier.firstSeenTurn ?? sheet.effectiveTurnIndex
+                let silentTurns = request.turn - lastSeen
+                if locationChanged && silentTurns > 0 {
+                    departCharacter(sheet, reason: "场景已切换至\(frame.state.location)，未随行")
+                } else {
+                    let threshold = sheet.dossier.isMinorTransient ? 2 : 5
+                    if silentTurns >= threshold {
+                        departCharacter(sheet, reason: "连续 \(silentTurns) 幕未再出场，自动退场")
+                    }
+                }
+            }
         }
         if accepted {
             frame.stage.present = present

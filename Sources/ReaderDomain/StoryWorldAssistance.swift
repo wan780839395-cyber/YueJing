@@ -29,6 +29,7 @@ public struct StoryWorldRequest: Identifiable, Sendable {
     // Only the local preview holds the failed tickets. They are never serialized.
     var retry: StoryPendingAssistance.Retry?
     var reviewCast = false
+    var isManualRescan = false
     var publicEvidence: [String] = []
     var knownCast: [UUID: StoryCharacterVisualSheet] = [:]
     public var isAssistanceRetry: Bool { retry != nil }
@@ -101,6 +102,7 @@ enum StoryWorldInference {
         var origin: StoryWorldTarget? = nil
         var deferredWorld = false
         var reviewCast = false
+        var manualRescan = false
     }
 
     struct AutomaticResult: Sendable {
@@ -329,6 +331,21 @@ enum StoryWorldInference {
         return Work(kind: .people, purposes: [.people], targets: arrivals, reviewCast: review)
     }
 
+    /// Manual one-tap cast rescan for the current scene (turn 0 or turn >= 1).
+    /// Runs incrementally without overwriting locked fields or existing portraits, even if
+    /// `.people` was already synced for this frame or the strategy is `.lean`.
+    static func manualSceneCastJob(settings: StoryWorldSettings, frame: StoryWorldFrame,
+                                   people: [StoryCharacterVisualSheet]) -> Work? {
+        guard settings.enabled, settings.people else { return nil }
+        let arrivals = Set(people.filter {
+            if $0.isProtagonist { return frame.cursor.turn == 0 && canIntroduce($0) }
+            return $0.dossier.firstSeenTurn == frame.cursor.turn && canIntroduce($0)
+        }.map(\.id))
+        let review = needsCastReview(frame, settings: settings, people: people, manual: true)
+        guard !arrivals.isEmpty || review else { return nil }
+        return Work(kind: .people, purposes: [.people], targets: arrivals, reviewCast: review, manualRescan: true)
+    }
+
     static func configuration(for kind: StoryTaskKind, settings: StoryWorldSettings,
                               fallback: StoryModelConfiguration? = nil) throws -> StoryModelConfiguration {
         let profile = kind == .people ? settings.peopleProfile : (kind == .worldBook ? settings.worldBookProfile : settings.worldProfile)
@@ -352,9 +369,9 @@ enum StoryWorldInference {
         let wantsPeople = work.purposes.contains(.people), wantsWorld = work.purposes.contains(.world)
         guard settings.enabled, !wantsWorld || settings.world, !wantsPeople || settings.people else { throw StoryTaskProblem.disabled }
         if work.reviewCast {
-            let manualPrologue = !automatic && frame?.cursor.turn == 0
-            guard (assisted || manualPrologue), wantsPeople, let frame,
-                  needsCastReview(frame, settings: settings, people: sheets, manual: manualPrologue) else {
+            let manualReview = !automatic && (frame?.cursor.turn == 0 || work.manualRescan)
+            guard (assisted || manualReview), wantsPeople, let frame,
+                  needsCastReview(frame, settings: settings, people: sheets, manual: manualReview) else {
                 throw StoryTaskProblem.changed
             }
         }
@@ -471,14 +488,28 @@ enum StoryWorldInference {
             if work.reviewCast {
                 guard !evidence.isEmpty else { throw StoryTaskProblem.noEvidence }
                 var contacts = [[String: Any]]()
+                var presentRoster = [[String: Any]]()
                 let source = evidence.joined(separator: "\n")
                 for person in sheets where person.dossier.isKnown && (!person.dossier.isArchived || person.dossier.isMinorTransient) {
                     let terms = ([person.name] + person.aliases).filter { !$0.isEmpty && source.contains($0) && publicText($0) }
-                    guard !terms.isEmpty else { continue }
-                    contacts.append(["id":person.id.uuidString, "mentions":terms, "player":person.isProtagonist])
-                    known[person.id] = person
+                    if !terms.isEmpty {
+                        contacts.append(["id":person.id.uuidString, "mentions":terms, "player":person.isProtagonist])
+                        known[person.id] = person
+                    }
+                    if !person.isProtagonist && person.dossier.life != .deceased
+                        && person.dossier.presence == .present && publicText(person.name) {
+                        presentRoster.append([
+                            "id": person.id.uuidString,
+                            "name": person.name,
+                            "travelling": person.dossier.companionship == .travelling
+                        ])
+                        known[person.id] = person
+                    }
                 }
                 context["knownCast"] = contacts
+                if !presentRoster.isEmpty {
+                    context["currentlyPresent"] = presentRoster
+                }
             }
         }
         var instructions = ["""
@@ -522,7 +553,7 @@ enum StoryWorldInference {
                      source: turn.map { .init(turn:$0) } ?? (frame?.cursor.turn == 0 ? frame?.source : nil),
                      settings: settings, actors: actors, targets: work.targets, origin: origin,
                      automatic: automatic, planParticipants: schedule.participants, canShare: safeToShare, retry:retry,
-                     reviewCast:work.reviewCast, publicEvidence:evidence, knownCast:known)
+                     reviewCast:work.reviewCast, isManualRescan:work.manualRescan, publicEvidence:evidence, knownCast:known)
     }
 
     private static func dispatch(_ message: StoryWorldReply.Message, event: StoryWorldReply.Move,
@@ -551,7 +582,7 @@ enum StoryWorldInference {
         // A partially saved reply may already have marked this purpose on
         // the frame. Only a validated, explicit retry can revisit its missing slots.
         guard request.cursor == frame.cursor, request.turn == frame.cursor.turn,
-              request.isAssistanceRetry || ((request.automatic || request.turn == 0) && request.purposes.isDisjoint(with:frame.assists))
+              request.isAssistanceRetry || request.isManualRescan || ((request.automatic || request.turn == 0) && request.purposes.isDisjoint(with:frame.assists))
         else { throw StoryTaskProblem.changed }
         let object = try StoryAutomaticSections.object(raw)
         let peopleRows = request.includesPeople && StoryStagePrivacy.visible(object) ? object["people"] as? [Any] : nil

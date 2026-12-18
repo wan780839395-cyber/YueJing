@@ -280,6 +280,23 @@ public enum StorySceneContinuity {
         -> (sheets: [StoryCharacterVisualSheet], context: String) {
         var sheets = StoryCharacterVisualStore.snapshot(sessionID: sessionID, through: source.sequence, defaults: defaults)
             .filter { $0.dossier.isKnown }
+        let liveByID = Dictionary(
+            StoryCharacterVisualStore.load(sessionID: sessionID, defaults: defaults)
+                .filter { $0.dossier.isKnown }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        // Backfill a later-generated portrait onto an earlier turn's sheet only when
+        // the earlier snapshot had no portrait yet and the body identity still matches.
+        for index in sheets.indices where sheets[index].portraitDisplayPath == nil {
+            if let live = liveByID[sheets[index].id],
+               live.bodyIdentity == sheets[index].bodyIdentity,
+               live.portraitDisplayPath != nil {
+                sheets[index].portrait = live.portrait
+                sheets[index].referenceImagePath = live.referenceImagePath
+                sheets[index].lastPortraitFingerprint = live.lastPortraitFingerprint
+            }
+        }
         // End-of-turn automation may have seen a transformation after this image.
         // Without a matching beat, keep the preceding appearance and never borrow
         // a face from the wrong body. Player-authored profiles remain available.

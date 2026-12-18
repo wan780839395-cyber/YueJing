@@ -105,6 +105,10 @@ struct StoryPeopleSheet: View {
     private let turns: [StoryTurn]
     @StateObject private var model: StoryPeopleModel
     @State private var path: [UUID]
+    @State private var isRescanning = false
+    @State private var rescanStatus: String?
+    @State private var rescanTask: Task<Void, Never>?
+    @Environment(\.storyWorldAccess) private var worldAccess
     @Environment(\.dismiss) private var dismiss
 
     init(session: StorySession, turns: [StoryTurn], appearance: LibraryAppearance,
@@ -117,27 +121,97 @@ struct StoryPeopleSheet: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            StoryPeopleList(model: model)
-                .navigationTitle("人物册")
-                .toolbarBackground(model.appearance.page, for: .navigationBar)
-                .toolbarBackground(.visible, for: .navigationBar)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { dismiss() }.accessibilityIdentifier("story.people.done")
+            VStack(spacing: 0) {
+                if let rescanStatus {
+                    HStack(spacing: 8) {
+                        if isRescanning {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .foregroundStyle(model.appearance.accent)
+                        }
+                        Text(rescanStatus)
+                            .font(.footnote)
+                            .foregroundStyle(model.appearance.foreground)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if !isRescanning {
+                            Button { self.rescanStatus = nil } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(model.appearance.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭提示")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(model.appearance.subtleSurface)
+                    .accessibilityIdentifier("story.people.rescanStatus")
+                }
+                StoryPeopleList(model: model)
+            }
+            .navigationTitle("人物册")
+            .toolbarBackground(model.appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let service = worldAccess.service(for: model.session.id), !model.session.isPureTavern {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button {
+                            rescanCurrentScene(service: service)
+                        } label: {
+                            if isRescanning {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("重新识别", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(isRescanning)
+                        .accessibilityIdentifier("story.people.rescan")
                     }
                 }
-                .navigationDestination(for: UUID.self) { id in
-                    StoryPersonDetail(personID: id, model: model)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.accessibilityIdentifier("story.people.done")
                 }
+            }
+            .navigationDestination(for: UUID.self) { id in
+                StoryPersonDetail(personID: id, model: model)
+            }
         }
         .tint(model.appearance.accent)
+        .onDisappear { rescanTask?.cancel() }
         .task(id: model.revision) { await model.reload() }
         .onChange(of: turns.last?.id) { _ in model.advance(turns) }
         .onReceive(NotificationCenter.default.publisher(for: StoryCharacterVisualStore.peopleDidChange)
             .receive(on: DispatchQueue.main)) { event in
             guard event.object as? UUID == model.session.id else { return }
             model.refresh()
+        }
+    }
+
+    private func rescanCurrentScene(service: LibraryService) {
+        guard !isRescanning else { return }
+        isRescanning = true
+        rescanStatus = "正在重新识别本幕人物…"
+        rescanTask?.cancel()
+        rescanTask = Task { @MainActor in
+            defer {
+                isRescanning = false
+                rescanTask = nil
+            }
+            do {
+                let updated = try await service.rescanCurrentSceneCast(sessionID: model.session.id)
+                guard !Task.isCancelled else { return }
+                rescanStatus = updated > 0
+                    ? "已核对本幕人物，新增或更新 \(updated) 位。"
+                    : "本幕人物已是最新，未发现遗漏。"
+                model.refresh()
+            } catch {
+                if !Task.isCancelled {
+                    rescanStatus = StoryAuxiliaryModelFailure.safeMessage(for: error)
+                }
+            }
         }
     }
 }

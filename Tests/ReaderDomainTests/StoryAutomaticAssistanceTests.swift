@@ -1323,4 +1323,84 @@ struct StoryAutomaticAssistanceTests {
             try StoryCharacterVisualStore.commitScene(staleDelta, replacing: committed, sessionID: id, defaults: defaults)
         }
     }
+
+    @Test func manualSceneCastRescanWorksOnPrologueAndLaterTurnsWithoutOverwritingLockedOrPortraits() async throws {
+        let f = try EPUBLibraryFixture()
+        defer { f.remove() }
+        let cast = StoryCast(playerName: "林舟", characterName: "沈晚星", isPureTavern: false)
+        let template = "细雨落入青石巷，{{user}}停步回望。\n{{char}}在檐下回眸，巷口立着一名金发紫瞳的占星师。"
+        let session = try await f.service.startStory(book: nil, roleKind: .original, roleName: "林舟", premise: "",
+            profile: cast.applying(to: .init()), customOpening: template, title: "青石巷")
+        let id = session.id
+        defer { clearFixtures(id) }
+        let endpoint = try #require(URL(string: "https://offline.invalid/v1/chat/completions"))
+        var config = StoryModelConfiguration(endpoint: endpoint, model: "offline")
+        config.directStorySend = true
+        var settings = StoryWorldSettings()
+        settings.strategy = .lean // Rescan must work even when automatic background strategy is .lean!
+        settings.automaticPeople = false
+        let scheduler = StoryTaskScheduler(policy: policy(1))
+
+        // First pass at prologue (turn 0) captures only 沈晚星 and locks her gender + binds a portrait.
+        let ranFirst = try await f.service.syncPrologueCastNow(
+            sessionID: id, fallback: config, explicitConfiguration: config,
+            settings: settings, scheduler: scheduler
+        ) { _, _ in
+            return """
+            {"cast":[
+              {"name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
+               "evidence":"沈晚星在檐下回眸",
+               "fields":{"gender":"女","appearance":"青衣姑娘"}}
+            ]}
+            """
+        }
+        #expect(ranFirst)
+        var saved = StoryCharacterVisualStore.load(sessionID: id)
+        var shen = try #require(saved.first(where: { $0.name == "沈晚星" }))
+        shen.dossier.setLocked(true, for: .gender)
+        shen.referenceImagePath = "/tmp/shen-portrait.png"
+        StoryCharacterVisualStore.save(saved.map { $0.id == shen.id ? shen : $0 }, sessionID: id)
+
+        // Manual rescan at turn 0 runs even though .people assist is already recorded; it adds the missed 金发占星师
+        // without clobbering 沈晚星's locked gender or existing portrait!
+        let updatedTurn0 = try await f.service.rescanCurrentSceneCast(
+            sessionID: id, fallback: config, explicitConfiguration: config,
+            settings: settings, scheduler: scheduler
+        ) { _, _ in
+            return """
+            {"cast":[
+              {"id":"\(shen.id.uuidString)","name":"沈晚星","named":true,"importance":"major","present":true,"kind":"person",
+               "evidence":"沈晚星在檐下回眸",
+               "fields":{"gender":"男","mood":"沉静"}},
+              {"name":"金发占星师","named":false,"importance":"major","present":true,"kind":"person",
+               "aliases":["占星师"],
+               "evidence":"巷口立着一名金发紫瞳的占星师。",
+               "fields":{"gender":"女","appearance":"金发紫瞳的占星师"}}
+            ]}
+            """
+        }
+        #expect(updatedTurn0 >= 1)
+        let afterTurn0 = StoryCharacterVisualStore.load(sessionID: id)
+        let shenAfter = try #require(afterTurn0.first(where: { $0.id == shen.id }))
+        #expect(shenAfter.dossier.gender == "女") // Locked gender preserved
+        #expect(shenAfter.referenceImagePath == "/tmp/shen-portrait.png") // Portrait preserved
+        #expect(afterTurn0.contains(where: { $0.name == "金发占星师" }))
+
+        // Turn 1 manual rescan also works on a newly written reply!
+        _ = try await f.service.writeStoryMessage("雨势渐小，红衣剑客顾清霜推门走入茶肆。", kind: .assistant, session: session, after: nil)
+        let updatedTurn1 = try await f.service.rescanCurrentSceneCast(
+            sessionID: id, fallback: config, explicitConfiguration: config,
+            settings: settings, scheduler: scheduler
+        ) { _, _ in
+            return """
+            {"cast":[
+              {"name":"顾清霜","named":true,"importance":"major","present":true,"kind":"person",
+               "evidence":"红衣剑客顾清霜推门走入茶肆。",
+               "fields":{"gender":"女","appearance":"身着红衣的清冷剑客"}}
+            ]}
+            """
+        }
+        #expect(updatedTurn1 >= 1)
+        #expect(StoryCharacterVisualStore.load(sessionID: id).contains(where: { $0.name == "顾清霜" }))
+    }
 }

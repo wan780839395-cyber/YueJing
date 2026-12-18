@@ -233,7 +233,7 @@ extension LibraryStore {
         let saved = StoryCharacterVisualStore.load(sessionID:id)
         let people = StoryPeople.project(session:session, sheets:saved)
         let byID = Dictionary(people.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        if request.reviewCast, StoryContinuityLedgerStore.loadStateAnchor(sessionID: id)
+        if request.reviewCast, !request.isManualRescan, StoryContinuityLedgerStore.loadStateAnchor(sessionID: id)
             .manuallyEditedFields.contains("presentCharacters") { throw StoryTaskProblem.changed }
         for actor in request.actors.merging(request.knownCast, uniquingKeysWith: { first, _ in first }).values {
             guard let person = byID[actor.id], person.dossier == actor.dossier,
@@ -317,6 +317,40 @@ extension LibraryStore {
         return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: automatic)
     }
 
+    func prepareSceneCastRescanRequest(sessionID id: UUID,
+                                       settings: StoryWorldSettings,
+                                       fallback: StoryModelConfiguration? = nil,
+                                       explicitConfiguration: StoryModelConfiguration? = nil) throws -> StoryWorldRequest {
+        let (session, tip, _, existingFrame) = try currentWorld(id)
+        guard !session.isPureTavern, settings.enabled, settings.people else { throw StoryTaskProblem.disabled }
+        let frame: StoryWorldFrame
+        if let tip {
+            if let existingFrame, existingFrame.cursor.turn == tip.sequence, existingFrame.source != nil {
+                frame = existingFrame
+            } else {
+                guard let recorded = try StoryWorldProcessor.record(
+                    session: session, turn: tip, raw: nil, variables: [:],
+                    excludedTags: [], settings: settings, armPortraits: false
+                ) else { throw StoryTaskProblem.noEvidence }
+                frame = recorded
+            }
+        } else {
+            let liveOpening = (session.displayOpening ?? session.customOpening)
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            guard let liveOpening,
+                  let recorded = try StoryWorldProcessor.recordOpening(
+                      session: session, openingText: liveOpening, settings: settings, armPortraits: false
+                  ) else { throw StoryTaskProblem.noEvidence }
+            frame = recorded
+        }
+        let sheets = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: id))
+        guard let job = StoryWorldInference.manualSceneCastJob(settings: settings, frame: frame, people: sheets) else {
+            throw StoryTaskProblem.noEvidence
+        }
+        let config = try explicitConfiguration ?? StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
+        return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: false)
+    }
+
     func finishAutomaticWorld(_ request: StoryWorldRequest, reply: String,
                               readSettings: @Sendable () -> StoryWorldSettings, batch: StoryAutomaticBatch) throws
         -> (completedPeople: Set<UUID>, castReviewed: Bool, worldComplete: Bool, applied: Set<StoryTaskKind>) {
@@ -360,7 +394,8 @@ extension LibraryStore {
         try Task.checkCancellation()
         try StoryWorldJournal.stage(frame, sessionID:id, expected:request.cursor)
         try StoryCharacterVisualStore.commitScene(delta, replacing:old, sessionID:id, defaults:.standard)
-        if request.reviewCast, let present = frame.stage.present {
+        if request.reviewCast, let present = frame.stage.present,
+           !StoryContinuityLedgerStore.loadStateAnchor(sessionID: id).manuallyEditedFields.contains("presentCharacters") {
             StoryContinuityLedgerStore.applyScene(.init(presentCharacters: present), sessionID: id, turn: request.turn, defaults: .standard)
         }
         StoryWorldJournal.publish(frame.cursor, sessionID:id)
@@ -461,6 +496,36 @@ extension LibraryService {
         ) else { return false }
         _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
         return true
+    }
+
+    /// Manual one-tap rescan of the current scene's cast (prologue or any turn >= 1).
+    /// Returns the number of characters added or updated without overwriting locked fields or portraits.
+    @discardableResult
+    public func rescanCurrentSceneCast(sessionID id: UUID, fallback: StoryModelConfiguration? = nil) async throws -> Int {
+        try await rescanCurrentSceneCast(sessionID: id, fallback: fallback, explicitConfiguration: nil,
+                                         settings: StoryWorldSettings.load(), scheduler: .shared) { configuration, data in
+            try await StoryModelTransport.complete(configuration: configuration, body: data) { _ in }
+        }
+    }
+
+    @discardableResult
+    func rescanCurrentSceneCast(sessionID id: UUID,
+                                fallback: StoryModelConfiguration? = nil,
+                                explicitConfiguration: StoryModelConfiguration? = nil,
+                                settings: StoryWorldSettings,
+                                scheduler: StoryTaskScheduler,
+                                completion: @escaping StoryCompletion) async throws -> Int {
+        guard settings.enabled, settings.people else { throw StoryTaskProblem.disabled }
+        let before = Dictionary(
+            StoryCharacterVisualStore.load(sessionID: id).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let request = try await store.prepareSceneCastRescanRequest(
+            sessionID: id, settings: settings, fallback: fallback, explicitConfiguration: explicitConfiguration
+        )
+        _ = try await runWorldRequest(request, scheduler: scheduler, readSettings: { settings }, completion: completion)
+        let after = StoryCharacterVisualStore.load(sessionID: id)
+        return after.filter { before[$0.id] != $0 }.count
     }
 
     func indexPrologueCastIfNeeded(sessionID id: UUID, openingText: String,

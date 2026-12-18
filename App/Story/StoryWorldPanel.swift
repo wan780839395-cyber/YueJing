@@ -67,6 +67,7 @@ struct StoryWorldPanel: View {
     @State private var recovery: StoryWorldRecovery?
     @State private var message: String?
     @State private var isSyncingPrologue = false
+    @State private var isRescanningCast = false
     @State private var previewYearbook = false
     @State private var showYearbook = false
     @State private var planTarget: StoryWorldTarget?
@@ -213,10 +214,31 @@ struct StoryWorldPanel: View {
 
             if currentSequence == 0 {
                 if value.assists.contains(.people) {
-                    Label("序幕人物已建档",systemImage:"checkmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(appearance.accent)
-                        .accessibilityIdentifier("story.world.recorded")
+                    HStack {
+                        Label("序幕人物已建档",systemImage:"checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(appearance.accent)
+                            .accessibilityIdentifier("story.world.recorded")
+                        Spacer(minLength: 8)
+                        if settings.enabled && settings.people {
+                            Button {
+                                rescanCast(service: service)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isRescanningCast {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    Text(isRescanningCast ? "识别中…" : "重新识别")
+                                }
+                                .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isRescanningCast || update != nil)
+                            .accessibilityIdentifier("story.world.rescanCast")
+                        }
+                    }
                 } else if settings.enabled && settings.people {
                     Button {
                         syncPrologue(service: service)
@@ -239,8 +261,25 @@ struct StoryWorldPanel: View {
                         .font(.subheadline)
                         .foregroundStyle(appearance.accent)
                         .accessibilityIdentifier("story.world.recorded")
-                    Spacer(minLength: 0)
-                    if !value.assists.isEmpty {
+                    Spacer(minLength: 8)
+                    if settings.enabled && settings.people {
+                        Button {
+                            rescanCast(service: service)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isRescanningCast {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                Text(isRescanningCast ? "识别中…" : "重新识别")
+                            }
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isRescanningCast || update != nil)
+                        .accessibilityIdentifier("story.world.rescanCast")
+                    } else if !value.assists.isEmpty {
                         Text(value.assists.map(\.title).joined(separator:" · "))
                             .font(.caption)
                             .foregroundStyle(appearance.secondary)
@@ -336,6 +375,30 @@ struct StoryWorldPanel: View {
                 let ran = try await service.syncPrologueCastNow(sessionID: sessionID)
                 guard !Task.isCancelled else { return }
                 message = ran ? "序幕人物档案已补全，可前往人物册查看。" : "序幕已完成建档，无需重复提取。"
+                revision &+= 1
+            } catch {
+                if !Task.isCancelled {
+                    message = StoryAuxiliaryModelFailure.safeMessage(for: error)
+                }
+            }
+        }
+    }
+
+    private func rescanCast(service: LibraryService) {
+        guard !isRescanningCast, update == nil else { return }
+        isRescanningCast = true
+        message = nil
+        update = Task { @MainActor in
+            defer {
+                isRescanningCast = false
+                update = nil
+            }
+            do {
+                let updated = try await service.rescanCurrentSceneCast(sessionID: sessionID)
+                guard !Task.isCancelled else { return }
+                message = updated > 0
+                    ? "已重新识别本幕人物，新增或更新 \(updated) 位，可前往人物册查看。"
+                    : "本幕人物已是最新，未发现遗漏。"
                 revision &+= 1
             } catch {
                 if !Task.isCancelled {
