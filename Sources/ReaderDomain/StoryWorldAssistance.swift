@@ -316,6 +316,19 @@ enum StoryWorldInference {
         return jobs
     }
 
+    /// Manual turn-0 prologue cast extraction triggered from the World panel.
+    /// Works even when automatic background strategy is `.lean` or `automaticPeople` is off.
+    static func manualProloguePeopleJob(settings: StoryWorldSettings, frame: StoryWorldFrame,
+                                        people: [StoryCharacterVisualSheet]) -> Work? {
+        guard settings.enabled, settings.people, frame.cursor.turn == 0, !frame.assists.contains(.people) else { return nil }
+        let arrivals = Set(people.filter {
+            ($0.isProtagonist || $0.dossier.firstSeenTurn == 0) && canIntroduce($0)
+        }.map(\.id))
+        let review = needsCastReview(frame, settings: settings, people: people, manual: true)
+        guard !arrivals.isEmpty || review else { return nil }
+        return Work(kind: .people, purposes: [.people], targets: arrivals, reviewCast: review)
+    }
+
     static func configuration(for kind: StoryTaskKind, settings: StoryWorldSettings,
                               fallback: StoryModelConfiguration? = nil) throws -> StoryModelConfiguration {
         let profile = kind == .people ? settings.peopleProfile : (kind == .worldBook ? settings.worldBookProfile : settings.worldProfile)
@@ -339,8 +352,9 @@ enum StoryWorldInference {
         let wantsPeople = work.purposes.contains(.people), wantsWorld = work.purposes.contains(.world)
         guard settings.enabled, !wantsWorld || settings.world, !wantsPeople || settings.people else { throw StoryTaskProblem.disabled }
         if work.reviewCast {
-            guard (assisted || frame?.cursor.turn == 0), wantsPeople, let frame,
-                  needsCastReview(frame, settings: settings, people: sheets) else {
+            let manualPrologue = !automatic && frame?.cursor.turn == 0
+            guard (assisted || manualPrologue), wantsPeople, let frame,
+                  needsCastReview(frame, settings: settings, people: sheets, manual: manualPrologue) else {
                 throw StoryTaskProblem.changed
             }
         }

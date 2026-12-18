@@ -868,6 +868,8 @@ public enum StoryCharacterVisualStore {
                 if live == expected { continue }
                 var normalizedLive = live
                 normalizedLive.portrait = expected.portrait
+                normalizedLive.referenceImagePath = expected.referenceImagePath
+                normalizedLive.lastPortraitFingerprint = expected.lastPortraitFingerprint
                 normalizedLive.effectiveTurnIndex = expected.effectiveTurnIndex
                 guard normalizedLive == expected else { throw EditFailure.changed }
             }
@@ -878,7 +880,10 @@ public enum StoryCharacterVisualStore {
                 let id = list[index].id
                 guard var update = edits[id] else { continue }
                 let live = list[index]
-                if let expected = oldByID[id], live.portrait != expected.portrait {
+                if let expected = oldByID[id],
+                   live.portrait != expected.portrait ||
+                   live.referenceImagePath != expected.referenceImagePath ||
+                   live.lastPortraitFingerprint != expected.lastPortraitFingerprint {
                     var preservedPortrait = live.portrait
                     if preservedPortrait.firstRequest == nil && preservedPortrait.accepted == nil &&
                         preservedPortrait.candidate == nil && preservedPortrait.history.isEmpty,
@@ -889,6 +894,8 @@ public enum StoryCharacterVisualStore {
                         }
                     }
                     update.portrait = preservedPortrait
+                    update.referenceImagePath = live.referenceImagePath
+                    update.lastPortraitFingerprint = live.lastPortraitFingerprint
                     update.effectiveTurnIndex = max(update.effectiveTurnIndex, live.effectiveTurnIndex)
                 }
                 list[index] = update

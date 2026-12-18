@@ -9,6 +9,10 @@
   "cases": [
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
+      "name": "prologueCastIndexingSurvivesConcurrentOpeningIllustrationAndPopulatesCast"
+    },
+    {
+      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "prologueCastIndexingRejectsGenuineOpeningProseEditDuringFlight"
     },
     {
@@ -18,6 +22,10 @@
     {
       "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
       "name": "sceneCommitPreservesConcurrentPortraitLifecycleUpdatesWhileRejectingFactEdits"
+    },
+    {
+      "file": "ReaderDomainTests/StorySceneContinuityTests.swift",
+      "name": "lockedManualAnchorWinsAndLateSceneCannotUndoAnEdit"
     }
   ]
 }

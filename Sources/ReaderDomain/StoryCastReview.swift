@@ -10,9 +10,9 @@ extension StoryWorldInference {
     static let contextualIdentityFields: Set<StoryPersonField> = [.gender, .apparentAge]
 
     static func needsCastReview(_ frame: StoryWorldFrame, settings: StoryWorldSettings,
-                                people: [StoryCharacterVisualSheet]) -> Bool {
+                                people: [StoryCharacterVisualSheet], manual: Bool = false) -> Bool {
         let stage = frame.stage
-        guard settings.people, settings.automaticPeople, !stage.managed.contains("present") else { return false }
+        guard settings.people, (manual || settings.automaticPeople), !stage.managed.contains("present") else { return false }
         if stage.castHints?.contains(where: publicText) == true { return true }
         if settings.perTurnCastReview && stage.castWithheld != true {
             if stage.paragraphs.contains(where: { !$0.isEmpty && publicText($0) })

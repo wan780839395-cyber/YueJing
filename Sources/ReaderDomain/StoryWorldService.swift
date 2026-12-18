@@ -302,8 +302,17 @@ extension LibraryStore {
             guard settings.automaticPeople, settings.strategy != .lean else { return nil }
         }
         let sheets = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: id))
-        let jobs = StoryWorldInference.jobs(settings: settings, frame: frame, people: sheets)
-        guard let job = jobs.first(where: { $0.purposes.contains(.people) }) else { return nil }
+        let job: StoryWorldInference.Work
+        if automatic {
+            let jobs = StoryWorldInference.jobs(settings: settings, frame: frame, people: sheets)
+            guard let found = jobs.first(where: { $0.purposes.contains(.people) }) else { return nil }
+            job = found
+        } else {
+            guard let found = StoryWorldInference.manualProloguePeopleJob(settings: settings, frame: frame, people: sheets) else {
+                return nil
+            }
+            job = found
+        }
         let config = try explicitConfiguration ?? StoryWorldInference.configuration(for: .people, settings: settings, fallback: fallback)
         return try prepareWorldRequest(job, sessionID: id, settings: settings, configuration: config, automatic: automatic)
     }
