@@ -362,7 +362,7 @@ struct StoryBuild79RegressionTests {
         #expect(guarded.contains("一律以本分支已发生的事实为准"))
 
         var pureProfile = StoryCharacterProfile()
-        pureProfile.pureTavernPreference = true
+        pureProfile.cast = StoryCast(playerName: "旅人", characterName: "占星师", isPureTavern: true)
         let pureSession = try await f.service.startStory(
             book: book, roleKind: .original, roleName: "旅人", premise: "", profile: pureProfile
         )
