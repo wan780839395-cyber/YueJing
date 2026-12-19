@@ -442,6 +442,7 @@ public enum StoryModelVault {
     private static let cacheLock = NSLock()
     private static let configCache = ConfigCache()
     static func notifyConfigurationChange() {
+        StoryModelFallbackRouting.resetAllCooldowns()
         Task { @MainActor in NotificationCenter.default.post(name: .storyModelConfigurationDidChange, object: nil) }
     }
     private static func chatMetadata() throws -> Metadata {

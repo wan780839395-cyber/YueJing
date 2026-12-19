@@ -7,6 +7,14 @@ public struct StoryBookSnippet: Sendable {
     public let text: String
     public let spoilerGuard: Bool
     public internal(set) var source: StoryBookEvidence?
+    public internal(set) var isDiscovery: Bool
+
+    public init(text: String, spoilerGuard: Bool, source: StoryBookEvidence? = nil, isDiscovery: Bool = false) {
+        self.text = text
+        self.spoilerGuard = spoilerGuard
+        self.source = source
+        self.isDiscovery = isDiscovery
+    }
 }
 
 /// Local coordinates refer to the same managed version that supplied the quote. EPUB
@@ -105,6 +113,188 @@ extension LibraryService {
                                           opening: session.opening, scope: settings.scope)
     }
 
+    /// Two-hop associative whole-book recall for live story turns:
+    /// Hop 1 retrieves top whole-book lore & plot snippets for active/unnamed entities;
+    /// Hop 2 extracts newly surfaced living proper names/antagonists from Hop 1 (excluding deceased NPCs)
+    /// and pulls 1–2 linked offstage/plot snippets;
+    /// Optional Discovery Slot (at most 1 slot inside existing limit, only on gentleBreeze/activeCue)
+    /// surfaces 1 progressive unmet-role or nearby-ahead snippet without inflating total prompt budget.
+    func storyBookTwoHopSnippets(
+        for session: StorySession,
+        keywords: [String],
+        settings: StoryReferenceSettings = .init(),
+        knownCanonRoles: [String] = [],
+        deceasedNames: [String] = [],
+        discoveryRoles: [String] = [],
+        discoveryTurnSeed: Int = 0,
+        allowDiscovery: Bool = false,
+        horizonSegmentIndex: Int? = nil
+    ) async throws -> [StoryBookSnippet] {
+        guard settings.scope != .openingOnly, !keywords.isEmpty, let book = try await store.book(id: session.bookID),
+              book.versionID == session.versionID else { return [] }
+        let totalLimit = settings.excerptCount
+        let canUseDiscovery = allowDiscovery && settings.scope != .throughReading && (totalLimit == nil || (totalLimit ?? 0) >= 6)
+        let discoveryBudget = canUseDiscovery ? 1 : 0
+        let hop2Budget: Int
+        if let totalLimit {
+            guard totalLimit > 0 else { return [] }
+            hop2Budget = totalLimit >= 4 ? min(2, max(1, (totalLimit - discoveryBudget) / 3)) : 0
+        } else {
+            hop2Budget = 4
+        }
+        // Fetch full totalLimit in Hop 1 so we never waste slots if Hop 2 or Discovery finds nothing.
+        let hop1All = try await scanBookSnippets(
+            for: keywords,
+            book: book,
+            maxSnippets: totalLimit,
+            opening: session.opening,
+            scope: settings.scope
+        )
+        guard !hop1All.isEmpty else { return [] }
+        let effectiveHop2Budget: Int
+        if let totalLimit {
+            if hop2Budget > 0 {
+                effectiveHop2Budget = hop2Budget
+            } else if hop1All.count < totalLimit {
+                effectiveHop2Budget = totalLimit - hop1All.count
+            } else {
+                effectiveHop2Budget = 0
+            }
+        } else {
+            effectiveHop2Budget = hop2Budget
+        }
+
+        let seedCount = totalLimit.map { max(2, $0 - effectiveHop2Budget - discoveryBudget) } ?? min(6, hop1All.count)
+        let seedSnippets = Array(hop1All.prefix(seedCount))
+        var seen = Set(seedSnippets.map(\.text))
+
+        let deceasedKeys = Set(deceasedNames.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
+        let livingCanonRoles = knownCanonRoles.filter { role in
+            let k = StoryPeople.key(role)
+            return !k.isEmpty && !deceasedKeys.contains(k)
+        }
+
+        var hop2Picked: [StoryBookSnippet] = []
+        if effectiveHop2Budget > 0 {
+            let bridgeEntities = StoryBookFactExtractor.extractBridgeEntities(
+                from: seedSnippets,
+                excluding: keywords + deceasedNames,
+                knownCanonRoles: livingCanonRoles,
+                maxCount: max(4, effectiveHop2Budget * 2)
+            )
+            if !bridgeEntities.isEmpty {
+                let hop2Raw = try await scanBookSnippets(
+                    for: bridgeEntities,
+                    book: book,
+                    maxSnippets: effectiveHop2Budget + 2,
+                    opening: session.opening,
+                    scope: settings.scope,
+                    perKeywordLimit: 1
+                )
+                for item in hop2Raw where seen.insert(item.text).inserted {
+                    hop2Picked.append(item)
+                    if hop2Picked.count >= effectiveHop2Budget { break }
+                }
+            }
+        }
+
+        var discoveryPicked: [StoryBookSnippet] = []
+        if discoveryBudget > 0 {
+            let excludedLower = Set((keywords + deceasedNames).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let corpusSoFar = (seedSnippets + hop2Picked).map(\.text).joined(separator: "\n")
+            let candidates = discoveryRoles.filter { role in
+                let clean = role.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = StoryPeople.key(clean)
+                guard clean.count >= 2, !key.isEmpty, !deceasedKeys.contains(key),
+                      !excludedLower.contains(clean.lowercased()),
+                      !corpusSoFar.localizedCaseInsensitiveContains(clean) else { return false }
+                return true
+            }
+            if !candidates.isEmpty {
+                let offset = abs(discoveryTurnSeed) % candidates.count
+                let rotated = Array(candidates[offset...]) + Array(candidates[..<offset])
+                for role in rotated.prefix(3) {
+                    let found = try await scanBookSnippets(
+                        for: [role],
+                        book: book,
+                        maxSnippets: 2,
+                        opening: session.opening,
+                        scope: settings.scope,
+                        perKeywordLimit: 1
+                    )
+                    if var pick = found.first(where: { seen.insert($0.text).inserted }) {
+                        pick.isDiscovery = true
+                        discoveryPicked.append(pick)
+                        break
+                    }
+                }
+            }
+            // Old-save fallback: when deconstruction cache has no remaining unmet roles, sample 1
+            // high-scoring paragraph from 1–3 segments ahead of the current horizon (progressive, never jumps to finale).
+            if discoveryPicked.isEmpty, let seg = horizonSegmentIndex {
+                if var ahead = try await nearbyAheadDiscoverySnippet(
+                    for: session,
+                    book: book,
+                    afterSegment: seg,
+                    settings: settings,
+                    excludingTexts: seen,
+                    excludingNames: deceasedNames
+                ) {
+                    ahead.isDiscovery = true
+                    seen.insert(ahead.text)
+                    discoveryPicked.append(ahead)
+                }
+            }
+        }
+
+        guard !hop2Picked.isEmpty || !discoveryPicked.isEmpty else { return hop1All }
+
+        var combined = seedSnippets + hop2Picked + discoveryPicked
+        if let totalLimit {
+            // Backfill any unused budget from remaining Hop 1 hits.
+            for item in hop1All.dropFirst(seedCount) where combined.count < totalLimit && seen.insert(item.text).inserted {
+                combined.append(item)
+            }
+            return Array(combined.prefix(totalLimit))
+        }
+        for item in hop1All.dropFirst(seedCount) where seen.insert(item.text).inserted {
+            combined.append(item)
+        }
+        return combined
+    }
+
+    /// Samples one plot/lore-rich paragraph from 1–3 segments ahead of the current horizon so even
+    /// legacy saves with sparse deconstruction caches still surface upcoming characters gradually.
+    private func nearbyAheadDiscoverySnippet(
+        for session: StorySession,
+        book: LibraryBook,
+        afterSegment segmentIndex: Int,
+        settings: StoryReferenceSettings,
+        excludingTexts: Set<String>,
+        excludingNames: [String]
+    ) async throws -> StoryBookSnippet? {
+        guard settings.scope != .throughReading && settings.scope != .openingOnly else { return nil }
+        let aheadState = StoryCanonHorizonState(pace: .dynamic, segmentIndex: segmentIndex + 2)
+        guard let aheadWindow = try? await canonHorizonWindow(for: session, state: aheadState, settings: settings),
+              aheadWindow.segmentIndex > segmentIndex else {
+            return nil
+        }
+        let paragraphs = (aheadWindow.currentExcerpt + "\n" + aheadWindow.upcomingExcerpt)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { para in
+                para.count >= 40 && !excludingTexts.contains(para) &&
+                !excludingNames.contains(where: { !$0.isEmpty && para.localizedCaseInsensitiveContains($0) })
+            }
+        guard !paragraphs.isEmpty else { return nil }
+        let best = paragraphs.max { lhs, rhs in
+            StoryBookFactExtractor.discoveryScore(lhs) < StoryBookFactExtractor.discoveryScore(rhs)
+        }
+        guard let best else { return nil }
+        let bounded = best.count > 380 ? String(best.prefix(380)) : best
+        return StoryBookSnippet(text: bounded, spoilerGuard: aheadWindow.spoilerGuarded, isDiscovery: true)
+    }
+
     /// Fetches 1–2 early descriptive original-book paragraphs per named canonical character for cast dossier alignment.
     func canonCharacterReferences(for names: [String], session: StorySession,
                                   settings: StoryReferenceSettings = .init(),
@@ -134,10 +324,14 @@ extension LibraryService {
 
     /// Reads a fixed-budget verbatim slice from the managed book for the Living Canon Sandbox horizon window,
     /// without opening a reading session or modifying reading progress.
+    /// When `explorationAction` explicitly explores/inquires about a distinctive later chapter or volume,
+    /// attaches a non-destructive single-turn preview slice without altering `state.segmentIndex`.
     public func canonHorizonWindow(
         for session: StorySession,
         state: StoryCanonHorizonState,
-        settings: StoryReferenceSettings = .init()
+        settings: StoryReferenceSettings = .init(),
+        explorationAction: String = "",
+        currentLocation: String = ""
     ) async throws -> StoryCanonHorizonWindow? {
         try Task.checkCancellation()
         guard !session.isStandalone, !session.isPureTavern,
@@ -248,11 +442,54 @@ extension LibraryService {
                     }
                     nearbyTitles = chapters.compactMap { $0.title?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 }
+                var targetedTitle = ""
+                var targetedText = ""
+                var targetedGuarded = false
+                if chapterCount > 1,
+                   !explorationAction.isEmpty,
+                   StoryCanonSandbox.isActiveExplorationAction(explorationAction) {
+                    let probeText = [explorationAction, currentLocation].joined(separator: "\n")
+                    let batchSize = 128
+                    var scanIdx = 0
+                    outerLoop: while scanIdx < chapterCount {
+                        try Task.checkCancellation()
+                        let batch = try await source.chapters(start: scanIdx, limit: min(batchSize, chapterCount - scanIdx))
+                        if batch.isEmpty { break }
+                        for (localOffset, ch) in batch.enumerated() {
+                            let idx = scanIdx + localOffset
+                            guard idx != chapterIndex else { continue }
+                            let rawTitle = ch.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            guard StoryCanonSandbox.isDistinctiveChapterCue(rawTitle) else { continue }
+                            let cue = StoryCanonSandbox.normalizedChapterMatchCue(rawTitle)
+                            guard probeText.localizedCaseInsensitiveContains(cue) else { continue }
+                            let targetStart = ch.utf16Range.location.value
+                            guard targetStart < availableEnd else { continue }
+                            let alignedStart = try await source.composedStart(at: targetStart)
+                            let targetSpan = max(0, min(900, min(budget.maximumReadUTF16, availableEnd - alignedStart)))
+                            if targetSpan > 0 {
+                                let rawEnd = min(availableEnd, alignedStart + targetSpan)
+                                let alignedEnd = try await source.composedStart(at: rawEnd)
+                                let finalEnd = alignedEnd > alignedStart ? min(availableEnd, alignedEnd) : rawEnd
+                                let slice = try await source.text(in: UTF16Range(location: UTF16Offset(alignedStart), length: finalEnd - alignedStart)).text
+                                let cleaned = Self.trimHorizonSlice(slice)
+                                if !cleaned.isEmpty {
+                                    targetedTitle = rawTitle
+                                    targetedText = cleaned
+                                    if settings.scope == .guarded && finalEnd > readEnd {
+                                        targetedGuarded = true
+                                    }
+                                    break outerLoop
+                                }
+                            }
+                        }
+                        scanIdx += batch.count
+                    }
+                }
                 await source.close()
                 let cleanedCurrent = Self.trimHorizonSlice(currentText)
                 guard !cleanedCurrent.isEmpty else { return nil }
                 let cleanedUpcoming = Self.trimHorizonSlice(upcomingText)
-                let guarded = settings.scope == .guarded && (currentEnd > readEnd || (!cleanedUpcoming.isEmpty && min(availableEnd, currentEnd + upcomingUTF16) > readEnd))
+                let guarded = (settings.scope == .guarded && (currentEnd > readEnd || (!cleanedUpcoming.isEmpty && min(availableEnd, currentEnd + upcomingUTF16) > readEnd))) || targetedGuarded
                 return StoryCanonHorizonWindow(
                     chapterIndex: chapterIndex,
                     totalChapters: max(1, chapterCount),
@@ -262,7 +499,9 @@ extension LibraryService {
                     currentExcerpt: cleanedCurrent,
                     upcomingExcerpt: cleanedUpcoming,
                     nearbyChapterTitles: nearbyTitles,
-                    spoilerGuarded: guarded
+                    spoilerGuarded: guarded,
+                    targetedChapterTitle: targetedTitle,
+                    targetedExcerpt: targetedText
                 )
             } catch {
                 await source.close()
@@ -370,6 +609,30 @@ extension LibraryService {
             let nearbyStart = max(0, matchedPieceIndex - 1)
             let nearbyEnd = min(pieces.count, nearbyStart + 5)
             let nearbyTitles = pieces[nearbyStart..<nearbyEnd].map(\.title).filter { !$0.isEmpty }
+            var targetedTitle = ""
+            var targetedText = ""
+            if pieces.count > 1,
+               !explorationAction.isEmpty,
+               StoryCanonSandbox.isActiveExplorationAction(explorationAction) {
+                let probeText = [explorationAction, currentLocation].joined(separator: "\n")
+                for (pieceIdx, piece) in pieces.enumerated() where pieceIdx != matchedPieceIndex {
+                    guard StoryCanonSandbox.isDistinctiveChapterCue(piece.title) else { continue }
+                    let cue = StoryCanonSandbox.normalizedChapterMatchCue(piece.title)
+                    guard probeText.localizedCaseInsensitiveContains(cue) else { continue }
+                    let span = min(900, piece.text.utf16.count)
+                    guard span > 0 else { continue }
+                    let endIdx = String.Index(utf16Offset: span, in: piece.text)
+                    let cleaned = Self.trimHorizonSlice(String(piece.text[..<endIdx]))
+                    if !cleaned.isEmpty {
+                        targetedTitle = piece.title
+                        targetedText = cleaned
+                        if settings.scope == .guarded && span > piece.readLimit {
+                            spoilerGuarded = true
+                        }
+                        break
+                    }
+                }
+            }
             return StoryCanonHorizonWindow(
                 chapterIndex: matchedPiece.spineIndex,
                 totalChapters: spinePaths.count,
@@ -379,7 +642,9 @@ extension LibraryService {
                 currentExcerpt: currentText,
                 upcomingExcerpt: upcomingText,
                 nearbyChapterTitles: nearbyTitles,
-                spoilerGuarded: spoilerGuarded
+                spoilerGuarded: spoilerGuarded,
+                targetedChapterTitle: targetedTitle,
+                targetedExcerpt: targetedText
             )
         }
     }
@@ -415,35 +680,65 @@ extension LibraryService {
         if let maxSnippets, maxSnippets <= 0 { return [] }
         guard let current = try await store.book(id: book.id), current.versionID == book.versionID,
               current.format == book.format, current.addedAt == book.addedAt else { throw LibraryError.missingBook }
-        var candidates: [ScoredBookSnippet] = []
+        var unboundedCandidates: [ScoredBookSnippet] = []
+        var introBuckets: [Int: [ScoredBookSnippet]] = [:]
+        var topBuckets: [Int: [ScoredBookSnippet]] = [:]
         var seenText = Set<String>()
-        var hitCountsByKeyword = [Int: Int]()
-        let perKeywordScanBudget = maxSnippets == nil ? 12 : max(6, min(16, (maxSnippets ?? 6) * 3))
-        let totalCandidatePoolCap = maxSnippets == nil ? 240 : max(48, min(180, (maxSnippets ?? 6) * 20))
+        let isBounded = maxSnippets != nil
+        let introCapPerKeyword = 3
+        let topCapPerKeyword = maxSnippets.map { max(6, min(14, $0 * 2)) } ?? 12
         var sequenceOrder = 0
         let needsProgress = opening != nil && scope != .unrestricted
         let normalizedOpening = opening?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // readEnd is exclusive, in the same units as source.utf16Offset. In guarded mode
         // a hit straddling the cursor stays whole and private. In read-only mode callers
         // truncate before matching, including the context used to display the evidence.
-        func collect(_ text: String, readEnd: Int, base: Int = 0, spine: Int? = nil) {
-            guard candidates.count < totalCandidatePoolCap else { return }
-            let remainingKeywords = cleanedKeywords.enumerated().compactMap { index, word -> (Int, String)? in
-                (hitCountsByKeyword[index, default: 0] < perKeywordScanBudget) ? (index, word) : nil
+        func admitBounded(_ item: ScoredBookSnippet) {
+            let key = item.primaryKeywordIndex
+            if introBuckets[key, default: []].count < introCapPerKeyword {
+                introBuckets[key, default: []].append(item)
+                return
             }
-            guard !remainingKeywords.isEmpty else { return }
+            var bucket = topBuckets[key, default: []]
+            if bucket.count < topCapPerKeyword {
+                bucket.append(item)
+                topBuckets[key] = bucket
+                return
+            }
+            if let worstIdx = bucket.indices.min(by: { lhs, rhs in
+                let a = bucket[lhs], b = bucket[rhs]
+                if preferFreshOverOpening && a.overlapsOpening != b.overlapsOpening {
+                    return a.overlapsOpening
+                }
+                if a.score != b.score { return a.score < b.score }
+                return a.order > b.order
+            }) {
+                let worst = bucket[worstIdx]
+                let betterFresh = preferFreshOverOpening && !item.overlapsOpening && worst.overlapsOpening
+                let sameFresh = !preferFreshOverOpening || item.overlapsOpening == worst.overlapsOpening
+                if betterFresh || (sameFresh && item.score > worst.score) {
+                    bucket[worstIdx] = item
+                    topBuckets[key] = bucket
+                }
+            }
+        }
+        func collect(_ text: String, readEnd: Int, base: Int = 0, spine: Int? = nil) {
+            // Fast pre-filter: only scan keywords that actually appear in this chunk/spine.
+            let activeKeywords = cleanedKeywords.enumerated().compactMap { index, word -> (Int, String)? in
+                text.range(of: word, options: .caseInsensitive) != nil ? (index, word) : nil
+            }
+            guard !activeKeywords.isEmpty else { return }
             let rawHits = StoryBookFactExtractor.extractParagraphCandidates(
-                for: remainingKeywords.map(\.1),
+                for: activeKeywords.map(\.1),
                 from: text,
-                maxPerKeyword: max(2, perKeywordScanBudget / 2)
+                maxPerKeyword: Int.max
             )
             for hit in rawHits {
                 guard seenText.insert(hit.text).inserted else { continue }
                 let mappedIndices = Set(hit.matchedKeywordIndices.compactMap { localIdx -> Int? in
-                    localIdx < remainingKeywords.count ? remainingKeywords[localIdx].0 : nil
+                    localIdx < activeKeywords.count ? activeKeywords[localIdx].0 : nil
                 })
-                let primaryIndex = mappedIndices.min() ?? remainingKeywords[min(hit.primaryKeywordIndex, remainingKeywords.count - 1)].0
-                guard hitCountsByKeyword[primaryIndex, default: 0] < perKeywordScanBudget else { continue }
+                let primaryIndex = mappedIndices.min() ?? activeKeywords[min(hit.primaryKeywordIndex, activeKeywords.count - 1)].0
                 if opening == nil {
                     let item = ScoredBookSnippet(
                         snippet: .init(text: hit.text, spoilerGuard: false),
@@ -454,9 +749,7 @@ extension LibraryService {
                         order: sequenceOrder
                     )
                     sequenceOrder += 1
-                    candidates.append(item)
-                    hitCountsByKeyword[primaryIndex, default: 0] += 1
-                    if candidates.count >= totalCandidatePoolCap { break }
+                    if isBounded { admitBounded(item) } else { unboundedCandidates.append(item) }
                     continue
                 }
                 let range = hit.range
@@ -485,9 +778,7 @@ extension LibraryService {
                     order: sequenceOrder
                 )
                 sequenceOrder += 1
-                candidates.append(item)
-                hitCountsByKeyword[primaryIndex, default: 0] += 1
-                if candidates.count >= totalCandidatePoolCap { break }
+                if isBounded { admitBounded(item) } else { unboundedCandidates.append(item) }
             }
         }
         switch book.format {
@@ -517,7 +808,6 @@ extension LibraryService {
                         collect(String(text[..<end]), readEnd: readEnd, spine: index)
                     } else { collect(text, readEnd: readEnd, spine: index) }
                 }
-                if candidates.count >= totalCandidatePoolCap { break }
             }
         case .txt:
             let anchor = needsProgress ? try await store.storyReadingAnchor(for: book) : nil
@@ -552,11 +842,26 @@ extension LibraryService {
                         collect(partialLine + text[..<newline], readEnd: readEnd, base: base)
                         partialLine = String(text[text.index(after: newline)...])
                     } else { partialLine += text }
-                    if candidates.count >= totalCandidatePoolCap { break }
                     cursor = end
                 }
                 await source.close()
             } catch { await source.close(); throw error }
+        }
+        let candidates: [ScoredBookSnippet]
+        if isBounded {
+            var merged: [ScoredBookSnippet] = []
+            var seenOrders = Set<Int>()
+            for keyIndex in 0..<cleanedKeywords.count {
+                for item in introBuckets[keyIndex] ?? [] where seenOrders.insert(item.order).inserted {
+                    merged.append(item)
+                }
+                for item in topBuckets[keyIndex] ?? [] where seenOrders.insert(item.order).inserted {
+                    merged.append(item)
+                }
+            }
+            candidates = merged
+        } else {
+            candidates = unboundedCandidates
         }
         return Self.selectRankedBookSnippets(
             from: candidates,
@@ -652,7 +957,21 @@ public enum StoryBookFactExtractor {
     private static let loreDensityCues: [String] = [
         "乃是", "号称", "并称", "名为", "来自", "境界", "性格", "外貌", "身材", "修为", "宗主", "长老", "师姐", "师兄",
         "世家", "帝国", "王国", "势力", "流派", "秘法", "法宝", "能力", "弱点", "传言", "擅长", "穿着", "身穿", "容貌",
-        "眼眸", "长发", "被称为", "人称", "身份", "家族", "组织", "法则", "规则", "体系", "擅长", "气质", "闻名", "规矩"
+        "眼眸", "长发", "被称为", "人称", "身份", "家族", "组织", "法则", "规则", "体系", "气质", "闻名", "规矩"
+    ]
+
+    private static let plotEventCues: [String] = [
+        "暗算", "密谋", "密谈", "埋伏", "商议", "交易", "秘密", "计划", "陷阱", "潜入",
+        "院子", "威胁", "联手", "争夺", "冲突", "反目", "偷袭", "跟踪", "约见", "算计",
+        "阴谋", "危机", "试探", "打听", "传闻", "背叛", "救下", "制服", "夺取", "机缘",
+        "秘境", "大比", "拍卖", "追杀", "悬赏", "下药", "暗中", "盯上", "约定", "对峙"
+    ]
+
+    private static let bridgeGenericNouns: Set<String> = [
+        "两人", "二人", "三人", "几人", "众人", "大家", "对方", "自己", "别人", "旁人", "此人", "那人", "这人",
+        "一人", "有人", "没人", "师姐", "师兄", "师弟", "师妹", "师父", "师尊", "弟子", "长老", "宗主", "前辈",
+        "少年", "少女", "男子", "女子", "男人", "女人", "老者", "家伙", "小子", "丫头", "同学",
+        "学子", "修士", "手下", "属下", "随从", "护卫", "侍女", "大人", "陛下", "阁下", "姑娘"
     ]
 
     public static func isGenericTriggerWord(_ raw: String) -> Bool {
@@ -664,8 +983,88 @@ public enum StoryBookFactExtractor {
         return false
     }
 
+    /// Builds deduplicated searchable terms for one character (including unnamed canonical roles like
+    /// "金发紫瞳占星师" -> ["占星师", "金发紫瞳占星师"] or "高挑女猎魔人" -> ["猎魔人", "女猎魔人", "高挑女猎魔人"])
+    /// so each character occupies at most one priority entity group during canon lookup.
+    public static func searchableTermsForCharacter(
+        name: String,
+        aliases: [String] = [],
+        firstPublicTitle: String? = nil,
+        roleTag: String = ""
+    ) -> [String] {
+        var terms: [String] = []
+        var seen = Set<String>()
+        func appendTerm(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard trimmed.count >= 2, !stopWords.contains(key), seen.insert(key).inserted else { return }
+            terms.append(trimmed)
+        }
+        if firstPublicTitle == nil {
+            appendTerm(name)
+            for alias in aliases { appendTerm(alias) }
+            return terms
+        }
+        // Unnamed canonical role: prioritize roleTag and trailing role/occupation nouns
+        // (e.g. "白衣女祭司" -> "女祭司"/"祭司", "金发紫瞳占星师" -> "占星师") ahead of leading
+        // visual adjective prefixes ("白衣", "金发", "高挑") so novel search hits the actual role.
+        let tokenizer = NLTokenizer(unit: .word)
+        var primaryRoles: [String] = []
+        var secondaryRoles: [String] = []
+        var fallbackFull: [String] = []
+        let cleanTag = roleTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTag.count >= 2 {
+            primaryRoles.append(cleanTag)
+        }
+        let rawSources = [name, firstPublicTitle ?? ""] + aliases
+        for source in rawSources {
+            let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            tokenizer.string = trimmed
+            var tokens: [String] = []
+            tokenizer.enumerateTokens(in: trimmed.startIndex..<trimmed.endIndex) { range, _ in
+                let tok = String(trimmed[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if tok.count >= 2 && !stopWords.contains(tok.lowercased()) {
+                    tokens.append(tok)
+                }
+                return true
+            }
+            if let last = tokens.last {
+                primaryRoles.append(last)
+                if last.count >= 4 {
+                    primaryRoles.append(String(last.suffix(3)))
+                }
+                if last.count >= 3 && (last.hasPrefix("女") || last.hasPrefix("男")) {
+                    let stripped = String(last.dropFirst())
+                    if stripped.count >= 2 { secondaryRoles.append(stripped) }
+                }
+            }
+            if trimmed.count >= 4 {
+                let tail3 = String(trimmed.suffix(3))
+                if !primaryRoles.contains(tail3) {
+                    secondaryRoles.append(tail3)
+                }
+            }
+            fallbackFull.append(trimmed)
+            for tok in tokens.dropLast().reversed() {
+                fallbackFull.append(tok)
+            }
+        }
+        for item in primaryRoles + secondaryRoles + fallbackFull {
+            appendTerm(item)
+        }
+        return terms
+    }
+
     public static func extractKeywords(from texts: [String], roleName: String, priorityEntities: [String] = []) -> [String] {
+        extractKeywords(from: texts, roleName: roleName, priorityEntityGroups: priorityEntities.map { [$0] })
+    }
+
+    /// Extracts prioritized search keywords while collapsing aliases of the same character into a single
+    /// representative slot so one recurring companion never starves newly encountered or unnamed characters.
+    public static func extractKeywords(from texts: [String], roleName: String, priorityEntityGroups: [[String]]) -> [String] {
         var keys: [String] = [], seen = Set<String>()
+        var collapsedAliases = Set<String>()
         func add(_ word: String, allowSingleChar: Bool = false) {
             let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmed.lowercased()
@@ -673,30 +1072,135 @@ public enum StoryBookFactExtractor {
                   trimmed.contains(where: \.isLetter),
                   allowSingleChar || trimmed.count > 1,
                   !stopWords.contains(key),
+                  !collapsedAliases.contains(key),
                   seen.insert(key).inserted else { return }
             keys.append(trimmed)
         }
-        // Highest priority: explicit known/present character names & entities mentioned in current turn.
         let combined = texts.joined(separator: "\n")
-        for entity in priorityEntities {
-            let trimmed = entity.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 2, !stopWords.contains(trimmed.lowercased()) else { continue }
-            if combined.localizedCaseInsensitiveContains(trimmed) {
-                add(trimmed)
+        for group in priorityEntityGroups {
+            let cleaned = group
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 && !stopWords.contains($0.lowercased()) }
+            guard !cleaned.isEmpty else { continue }
+            let matched = cleaned.filter { combined.localizedCaseInsensitiveContains($0) }
+            guard !matched.isEmpty else { continue }
+            // Pick one concise representative per character (e.g. "方盈" rather than all of "方盈"/"方盈师姐"/"方师姐").
+            let representative = cleaned.first(where: { (2...4).contains($0.count) && !bridgeGenericNouns.contains($0) })
+                ?? matched.min(by: { $0.count < $1.count })
+                ?? cleaned[0]
+            add(representative)
+            let repKey = representative.lowercased()
+            for alias in cleaned where alias.lowercased() != repKey {
+                collapsedAliases.insert(alias.lowercased())
             }
         }
         let tokenizer = NLTokenizer(unit: .word)
         for text in texts {
             tokenizer.string = text
             tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-                let word = text[range]
-                if word.count > 1 { add(String(word)) }
+                let word = String(text[range])
+                guard word.count > 1 else { return true }
+                // Avoid re-adding an alias superstring (e.g. "方盈师姐") when its core name ("方盈") is already queued.
+                let lower = word.lowercased()
+                let isRedundantSuperstring = keys.contains { existing in
+                    let ek = existing.lowercased()
+                    return ek.count >= 2 && lower != ek && lower.contains(ek) && lower.count <= ek.count + 2
+                }
+                if !isRedundantSuperstring {
+                    add(word)
+                }
                 return true
             }
         }
         // Keep the explicit player name intact, even for single-character or multiword names.
         add(roleName, allowSingleChar: true)
         return keys
+    }
+
+    /// Extracts newly surfaced proper names / antagonist / faction bridge entities from Hop-1 canon snippets
+    /// for Hop-2 associative recall (e.g. 方盈 snippet mentions 姬楚 -> Hop-2 pulls 姬楚 & 枭 plot snippets).
+    public static func extractBridgeEntities(
+        from snippets: [StoryBookSnippet],
+        excluding existingKeywords: [String],
+        knownCanonRoles: [String] = [],
+        maxCount: Int = 4
+    ) -> [String] {
+        guard !snippets.isEmpty, maxCount > 0 else { return [] }
+        let excluded = Set(existingKeywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        func isExcluded(_ raw: String) -> Bool {
+            let lower = raw.lowercased()
+            if excluded.contains(lower) { return true }
+            return excluded.contains { ex in
+                ex.count >= 2 && (lower.contains(ex) || ex.contains(lower))
+            }
+        }
+        var scores: [String: (canonical: String, score: Int)] = [:]
+        func vote(_ raw: String, weight: Int, allowSingleChar: Bool = false) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.contains(where: \.isLetter),
+                  allowSingleChar || trimmed.count >= 2,
+                  trimmed.count <= 32 else { return }
+            let lower = trimmed.lowercased()
+            guard !stopWords.contains(lower),
+                  !bridgeGenericNouns.contains(trimmed),
+                  !isExcluded(trimmed) else { return }
+            if let existing = scores[lower] {
+                scores[lower] = (existing.canonical, existing.score + weight)
+            } else {
+                scores[lower] = (trimmed, weight)
+            }
+        }
+
+        let corpus = snippets.map(\.text).joined(separator: "\n")
+        // Tier 1: Known canonical roles from deconstruction/cast that appear in Hop-1 snippets.
+        for role in knownCanonRoles {
+            let clean = role.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, corpus.localizedCaseInsensitiveContains(clean) else { continue }
+            vote(clean, weight: 20, allowSingleChar: clean.count == 1)
+        }
+
+        // Tier 2: Native NLTagger named-entity recognition across Hop-1 snippets.
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+        for snippet in snippets {
+            tagger.string = snippet.text
+            tagger.enumerateTags(in: snippet.text.startIndex..<snippet.text.endIndex, unit: .word, scheme: .nameType, options: options) { tag, range in
+                guard let tag, tag == .personalName || tag == .organizationName || tag == .placeName else { return true }
+                let token = String(snippet.text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let bonus = tag == .personalName ? 12 : 8
+                vote(token, weight: bonus, allowSingleChar: false)
+                return true
+            }
+        }
+
+        // Tier 3: Lightweight Chinese plot/dialogue subject cues so unusual xianxia/wuxia names
+        // (e.g. "姬楚", "枭") missed by NLTagger are still discovered cleanly.
+        let patterns: [(String, Int, Bool)] = [
+            (#"(?:^|[，。！？：“”「」\s])(\p{Han}{2,3})(?:说道|笑道|冷笑|低声|暗道|沉声|问道|哼道|盯上|暗算|密谋|潜入|偷袭|联手|商议|密谈|开口|眉头|冷哼)"#, 10, false),
+            (#"(?:^|[，。！？：“”「」\s])(\p{Han}{2,3})(?:正|已|早就|暗中|悄悄|打算|准备|想要|决定|派人|正在|一直)(?:盯上|暗算|密谋|潜入|偷袭|联手|商议|密谈|设局|下药|跟踪|算计|截杀)"#, 10, false),
+            (#"(?:与|和|跟|对|找|向)(\p{Han}{1,3})(?:密谈|商议|说道|说话|低声|联手|暗算|交易|勾结|交谈|密谋)"#, 11, true)
+        ]
+        for (pattern, weight, allowSingle) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for snippet in snippets {
+                let nsText = snippet.text as NSString
+                let fullRange = NSRange(location: 0, length: nsText.length)
+                for match in regex.matches(in: snippet.text, range: fullRange) where match.numberOfRanges >= 2 {
+                    let capture = nsText.substring(with: match.range(at: 1))
+                    if capture.count == 1 && !allowSingle { continue }
+                    vote(capture, weight: weight, allowSingleChar: allowSingle)
+                }
+            }
+        }
+
+        return scores.values
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.canonical.count < rhs.canonical.count
+            }
+            .prefix(maxCount)
+            .map(\.canonical)
     }
 
     /// Local excerpts in keyword priority order, then occurrence order. The context window never clips the match.
@@ -814,29 +1318,46 @@ public enum StoryBookFactExtractor {
         return lower..<upper
     }
 
+    /// Scores a standalone paragraph for progressive discovery (lore + plot + dialogue richness).
+    public static func discoveryScore(_ paragraph: String) -> Int {
+        scoreParagraph(paragraph, matchedCount: 1, primaryKeywordIndex: 3, occurrenceIndex: 3)
+    }
+
     private static func scoreParagraph(_ paragraph: String, matchedCount: Int, primaryKeywordIndex: Int, occurrenceIndex: Int) -> Int {
         var score = 10
         if matchedCount > 1 {
             score += (matchedCount - 1) * 30
         }
-        if primaryKeywordIndex < 4 {
+        if primaryKeywordIndex < 6 {
             score += 14 - primaryKeywordIndex * 2
         }
-        var cueHits = 0
+        var loreHits = 0
         for cue in loreDensityCues where paragraph.contains(cue) {
-            cueHits += 1
-            if cueHits >= 3 { break }
+            loreHits += 1
+            if loreHits >= 3 { break }
         }
-        score += cueHits * 6
+        score += loreHits * 6
+        var plotHits = 0
+        for cue in plotEventCues where paragraph.contains(cue) {
+            plotHits += 1
+            if plotHits >= 3 { break }
+        }
+        score += plotHits * 7
         let length = paragraph.count
+        let hasDialogue = paragraph.contains("“") || paragraph.contains("「") || paragraph.contains("\"")
+        if length >= 40 && hasDialogue && plotHits > 0 {
+            score += 6
+        }
         if (45...380).contains(length) {
             score += 8
         } else if length < 24 {
             let isShortCheer = paragraph.hasPrefix("“") || paragraph.hasPrefix("\"") || paragraph.contains("！") || paragraph.contains("!")
             score -= isShortCheer ? 14 : 6
         }
-        // Slight preference for earlier introductions of an entity.
-        score += max(0, 6 - occurrenceIndex)
+        // Mild tie-break for earliest introductions without drowning out mid/late-book plot scenes.
+        if occurrenceIndex < 2 {
+            score += 2 - occurrenceIndex
+        }
         return score
     }
 }

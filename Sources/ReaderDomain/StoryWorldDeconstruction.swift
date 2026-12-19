@@ -138,7 +138,33 @@ public struct StoryWorldDeconstructionResult: Codable, Equatable, Sendable {
 }
 
 public enum StoryWorldDeconstructor {
-    public static let keywords = ["种族", "血脉", "灵根", "境界", "职业", "途径", "序列", "宗门", "学院", "势力", "出身", "等级", "异能", "魔法"]
+    public static let keywords = ["种族", "血脉", "灵根", "境界", "职业", "途径", "序列", "宗门", "学院", "势力", "出身", "等级", "异能", "魔法", "宗主", "长老", "世家", "传闻", "秘境", "强者"]
+
+    /// Preserves the first `frontKeep` titles intact and evenly samples the rest of the book up to
+    /// `maxCount` so multi-volume novels expose mid/late arcs and characters during deconstruction.
+    public static func sampleChapterTitles(_ titles: [String], maxCount: Int = 28, frontKeep: Int = 12) -> [String] {
+        let cleaned = titles.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard cleaned.count > maxCount, maxCount > 0 else { return cleaned }
+        let headCount = min(max(1, frontKeep), maxCount)
+        let tailBudget = maxCount - headCount
+        var result = Array(cleaned.prefix(headCount))
+        guard tailBudget > 0 else { return result }
+        let rest = Array(cleaned.dropFirst(headCount))
+        if rest.count <= tailBudget {
+            result += rest
+            return result
+        }
+        var pickedIndices = Set<Int>()
+        for step in 0..<tailBudget {
+            let idx = tailBudget == 1
+                ? rest.count - 1
+                : Int(round(Double(step) * Double(rest.count - 1) / Double(tailBudget - 1)))
+            if pickedIndices.insert(idx).inserted {
+                result.append(rest[idx])
+            }
+        }
+        return result
+    }
 
     public struct Draft: Sendable {
         public let messages: [StoryModelMessage]
@@ -258,7 +284,7 @@ public enum StoryWorldDeconstructor {
                - ageSuggestions: 3~5 个贴合该作品的年龄段选项
                - races: 2~6 个可选种族/血脉（现代都市写 ["普通现代人"] 即可）
                - origins: 4~6 个贴合开篇的出身背景
-               - canonRoles: 0~5 个开篇阶段可代入的原著角色名（没有可为空数组）
+               - canonRoles: 0~16 个作品中前中后期会登场或可偶遇的原著重要角色真名（含原著主角、核心配角与反派；没有可为空数组）
                - realmOptions: 按作品实际力量或社会体系列出 0~5 个初始境界，每项含 id、name、cost、summary、promptRule。先给 0 点起步，再按 3、8、15 点拉开差距；没有明确位阶可返回 []，不把位阶等同于无敌。
                - keepsakes: 4~6 个贴合本书体系的开局随身物，每项含 id, name, tier (common|treasured|relic), cost (凡物1~2、秘宝3~4、异宝5~7), description, promptRule。
                - exclusiveTraits: 3~5 个专为本书量身定制、带点抽象有趣或贴合本书风味梗的专属特质（含 1 个有趣短板 + 2~4 个正向特质），每项含 id, name, tier (flaw|common|fine|rare|legendary), cost (短板-3~-2、凡品1~2、良品3~4、珍品5~6、绝品8~9), category (填 "本书专属"), summary, promptRule。
@@ -375,7 +401,8 @@ extension LibraryService {
             guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
             let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
             guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
-            titles = Array(snapshot.package.navigation.map(\.title).filter { !$0.isEmpty }.prefix(28))
+            let allNavTitles = snapshot.package.navigation.map(\.title).filter { !$0.isEmpty }
+            titles = StoryWorldDeconstructor.sampleChapterTitles(allNavTitles, maxCount: 28)
             var collected = ""
             for path in snapshot.package.spine.prefix(8) {
                 try Task.checkCancellation()
@@ -410,7 +437,25 @@ extension LibraryService {
                 do {
                     let index = try await openDerivedBook(id: book.id, budget: ReaderStoragePolicy.budget(), rebuildIfNeeded: true)
                     do {
-                        titles = try await index.chapters(start: 0, limit: 28).compactMap(\.title)
+                        let totalChapters = index.metadata.chapterCount
+                        if totalChapters <= 28 {
+                            titles = try await index.chapters(start: 0, limit: 28).compactMap(\.title)
+                        } else {
+                            let headCount = 12
+                            let tailBudget = 16
+                            var sampled = try await index.chapters(start: 0, limit: headCount).compactMap(\.title)
+                            let restCount = totalChapters - headCount
+                            var seenIdx = Set<Int>()
+                            for step in 0..<tailBudget {
+                                let offset = Int(round(Double(step) * Double(restCount - 1) / Double(tailBudget - 1)))
+                                let chapterIdx = headCount + offset
+                                guard seenIdx.insert(chapterIdx).inserted else { continue }
+                                if let title = try await index.chapters(start: chapterIdx, limit: 1).first?.title {
+                                    sampled.append(title)
+                                }
+                            }
+                            titles = sampled
+                        }
                         await index.close()
                     } catch { await index.close(); throw error }
                 } catch DerivedStorageError.budgetExceeded {
@@ -418,7 +463,7 @@ extension LibraryService {
                 }
             } else {
                 let doc = try await decoder.decode(prefix, using: encoding)
-                titles = Array((try await decoder.chapters(in: doc)).compactMap(\.title).prefix(28))
+                titles = StoryWorldDeconstructor.sampleChapterTitles((try await decoder.chapters(in: doc)).compactMap(\.title), maxCount: 28)
             }
         }
         let snippets = try await localBookSnippets(for: StoryWorldDeconstructor.keywords, book: book, maxSnippets: 18)

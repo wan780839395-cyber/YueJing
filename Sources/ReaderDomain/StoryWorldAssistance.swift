@@ -65,6 +65,7 @@ public struct StoryWorldRequest: Identifiable, Sendable {
         copy.canonEvidence = texts
         let alignmentRule = """
         若输入中提供 canonReference（本地检索到的原著参考段落），请用于对齐原著登场角色的初始外貌、服饰、身份、势力、境界、性格与口吻，使其与原著一致。
+        若某角色在正文里尚未揭晓真名（named=false），仅对齐其外貌、服饰、气质与公开特征，严禁提前把尚未在正文中揭晓的原著真名写入公开 name 或 aliases。
         若某条 canonReference 标注 guarded=true，仅可提取该角色已经显露在外的静态基础特征（外貌、服饰、性别、大致外貌年龄、公开头衔与气质口吻），严禁写入尚未揭露的隐藏身份、未来剧情、阴谋秘密或终局命运。
         若本分支 castEvidence 或已有档案已确立与原著不同的状态或关系，一律以本分支为准，绝不回退或覆盖已改写的剧情事实。
         """

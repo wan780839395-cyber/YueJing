@@ -38,7 +38,7 @@ public enum StoryCanonHorizonTone: String, Codable, Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .background: return "静默底色"
+        case .background: return "自然承接"
         case .gentleBreeze: return "轻风吹拂"
         case .activeCue: return "顺水推舟"
         }
@@ -86,6 +86,8 @@ public struct StoryCanonHorizonWindow: Equatable, Sendable {
     public let upcomingExcerpt: String
     public let nearbyChapterTitles: [String]
     public let spoilerGuarded: Bool
+    public let targetedChapterTitle: String
+    public let targetedExcerpt: String
 
     public init(
         chapterIndex: Int,
@@ -96,7 +98,9 @@ public struct StoryCanonHorizonWindow: Equatable, Sendable {
         currentExcerpt: String,
         upcomingExcerpt: String,
         nearbyChapterTitles: [String],
-        spoilerGuarded: Bool
+        spoilerGuarded: Bool,
+        targetedChapterTitle: String = "",
+        targetedExcerpt: String = ""
     ) {
         self.chapterIndex = chapterIndex
         self.totalChapters = totalChapters
@@ -107,6 +111,8 @@ public struct StoryCanonHorizonWindow: Equatable, Sendable {
         self.upcomingExcerpt = upcomingExcerpt
         self.nearbyChapterTitles = nearbyChapterTitles
         self.spoilerGuarded = spoilerGuarded
+        self.targetedChapterTitle = targetedChapterTitle
+        self.targetedExcerpt = targetedExcerpt
     }
 }
 
@@ -114,7 +120,7 @@ public enum StoryReferenceScope: String, Codable, CaseIterable, Sendable {
     case guarded, throughReading, openingOnly, unrestricted
     public var title: String {
         switch self {
-        case .guarded: return "未读内容仅作保密参考"
+        case .guarded: return "活世界幕后参考（不剧透未来）"
         case .throughReading: return "只检索已读范围"
         case .openingOnly: return "只使用已选开场"
         case .unrestricted: return "允许参考全书"
@@ -125,9 +131,9 @@ public enum StoryReferenceScope: String, Codable, CaseIterable, Sendable {
 public struct StoryReferenceSettings: Codable, Sendable, Equatable {
     public var scope: StoryReferenceScope
     public var excerptCount: Int?
-    /// Retain the old three-excerpt default for an existing branch. Nil is an explicit
-    /// request to consider all distinct hits, still subject to the model context.
-    public init(scope: StoryReferenceScope = .guarded, excerptCount: Int? = 3) {
+    /// Default to 6 snippets (4 Hop-1 + up to 2 Hop-2 associative bridges) so multiple entities
+    /// and linked offstage schemes can surface together. Nil requests all distinct hits.
+    public init(scope: StoryReferenceScope = .guarded, excerptCount: Int? = 6) {
         self.scope = scope
         self.excerptCount = excerptCount
     }
@@ -231,6 +237,53 @@ public struct StoryDivergenceProfile: Codable, Equatable, Sendable {
         }
         return added > 0
     }
+
+    /// Merges automatic or manual offstage character thread updates without duplicating or
+    /// erasing existing user-authored plans.
+    @discardableResult
+    public mutating func mergeOffstageUpdates(_ updates: [StoryOffstageThread]) -> Bool {
+        guard !updates.isEmpty else { return false }
+        var current = offstageThreads
+        var changed = false
+        for raw in updates {
+            let actor = raw.actorName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let goal = raw.goal.trimmingCharacters(in: .whitespacesAndNewlines)
+            let progress = raw.progress.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reveal = raw.revealThrough.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actorKey = StoryPeople.key(actor)
+            let goalKey = StoryPeople.key(goal)
+            guard !actorKey.isEmpty, !goalKey.isEmpty else { continue }
+            if let idx = current.firstIndex(where: { existing in
+                let ea = StoryPeople.key(existing.actorName)
+                let eg = StoryPeople.key(existing.goal)
+                guard ea == actorKey else { return false }
+                return eg == goalKey || eg.contains(goalKey) || goalKey.contains(eg)
+            }) {
+                var item = current[idx]
+                var updated = false
+                if !progress.isEmpty && item.progress != progress { item.progress = progress; updated = true }
+                if !reveal.isEmpty && item.revealThrough != reveal { item.revealThrough = reveal; updated = true }
+                if raw.resolved && !item.resolved { item.resolved = true; updated = true }
+                if updated {
+                    current[idx] = item
+                    changed = true
+                }
+            } else if !raw.resolved {
+                current.append(StoryOffstageThread(
+                    actorName: actor,
+                    goal: goal,
+                    progress: progress,
+                    revealThrough: reveal,
+                    resolved: false
+                ))
+                changed = true
+            }
+        }
+        if changed {
+            offstageThreads = current
+        }
+        return changed
+    }
 }
 
 public enum StoryDivergenceStore {
@@ -282,7 +335,8 @@ public enum StoryDivergenceStore {
 
 public enum StoryCanonTimeline {
     public static func buildPromptBlock(from profile: StoryDivergenceProfile,
-                                        omitSandboxDuplicatedFacts: Bool = false) -> String {
+                                        omitSandboxDuplicatedFacts: Bool = false,
+                                        excludingDeceasedActors: [String] = []) -> String {
         var pending: [String] = []
         var invalidated: [String] = []
         var altered = omitSandboxDuplicatedFacts
@@ -305,7 +359,12 @@ public enum StoryCanonTimeline {
             }
         }
         let forbidden = omitSandboxDuplicatedFacts ? [] : profile.activeForbiddenEvents
-        let active = profile.offstageThreads.filter { !$0.resolved && !$0.actorName.isEmpty && !$0.goal.isEmpty }
+        let deceasedKeys = Set(excludingDeceasedActors.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
+        let active = profile.offstageThreads.filter { thread in
+            guard !thread.resolved, !thread.actorName.isEmpty, !thread.goal.isEmpty else { return false }
+            let actorKey = StoryPeople.key(thread.actorName)
+            return deceasedKeys.isEmpty || !deceasedKeys.contains(actorKey)
+        }
         var lines: [String] = []
         switch profile.agency ?? .inherit {
         case .inherit: break
@@ -370,10 +429,10 @@ public enum StoryCanonSandbox {
         case .silent:
             return .background
         case .active:
-            return state.turnsWithoutCanonTouch >= 2 ? .activeCue : .gentleBreeze
+            return state.turnsWithoutCanonTouch >= 1 ? .activeCue : .gentleBreeze
         case .dynamic:
-            if state.turnsWithoutCanonTouch <= 2 { return .background }
-            if state.turnsWithoutCanonTouch <= 5 { return .gentleBreeze }
+            if state.turnsWithoutCanonTouch == 0 { return .background }
+            if state.turnsWithoutCanonTouch <= 2 { return .gentleBreeze }
             return .activeCue
         }
     }
@@ -382,13 +441,20 @@ public enum StoryCanonSandbox {
         action: String,
         narration: String,
         window: StoryCanonHorizonWindow?,
-        canonRoles: [String]
+        canonRoles: [String],
+        excludingPresentNames: Set<String> = []
     ) -> Bool {
         let combined = [action, narration].joined(separator: "\n")
         guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let presentKeys = Set(excludingPresentNames.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
         for role in canonRoles {
             let clean = role.trimmingCharacters(in: .whitespacesAndNewlines)
-            if clean.count >= 2 && combined.contains(clean) { return true }
+            guard clean.count >= 2 else { continue }
+            let key = StoryPeople.key(clean)
+            if !key.isEmpty && presentKeys.contains(where: { $0 == key || $0.contains(key) || key.contains($0) }) {
+                continue
+            }
+            if combined.contains(clean) { return true }
         }
         guard let window else { return false }
         let titleClean = cleanChapterCue(window.chapterTitle)
@@ -400,13 +466,36 @@ public enum StoryCanonSandbox {
         return false
     }
 
-    private static func cleanChapterCue(_ title: String) -> String {
+    private static let genericChapterCues: Set<String> = [
+        "学院", "夜晚", "清晨", "大战", "归来", "出发", "修炼", "突破", "秘闻", "日常",
+        "番外", "序章", "楔子", "尾声", "初入", "开始", "结束", "危机", "秘密", "试炼",
+        "相遇", "重逢", "决战", "离别", "暗流", "风波", "阴谋", "真相", "觉醒", "启程"
+    ]
+
+    static func cleanChapterCue(_ title: String) -> String {
         let stripped = title.replacingOccurrences(
             of: #"^第[零一二三四五六七八九十百千万0-9]+[章节回卷集篇部]\s*"#,
             with: "",
             options: .regularExpression
         )
         return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True only when a chapter/volume title carries a distinctive proper place/faction/arc cue
+    /// (>= 3 chars after stripping numbering and trailing "篇/卷", not a generic scene word),
+    /// preventing casual sentences like "在学院休息" from misfiring a cross-chapter preview jump.
+    public static func isDistinctiveChapterCue(_ rawTitle: String) -> Bool {
+        let cue = normalizedChapterMatchCue(rawTitle)
+        guard cue.count >= 3, !genericChapterCues.contains(cue) else { return false }
+        return !StoryBookFactExtractor.isGenericTriggerWord(cue)
+    }
+
+    static func normalizedChapterMatchCue(_ rawTitle: String) -> String {
+        var cue = cleanChapterCue(rawTitle)
+        if cue.count >= 4, let last = cue.last, last == "篇" || last == "卷" {
+            cue = String(cue.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cue
     }
 
     public static func advanceDecision(
@@ -434,7 +523,7 @@ public enum StoryCanonSandbox {
         }
         let signal = stageSignal?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let turnsSinceAdvance = max(0, currentTurn - state.lastAdvancedTurn)
-        let idleThreshold = state.pace == .active ? 4 : 6
+        let idleThreshold = state.pace == .active ? 3 : 4
         let shouldAdvance: Bool
         if signal == "advance" {
             shouldAdvance = true
@@ -545,31 +634,31 @@ public enum StoryCanonSandbox {
 
         lines.append("""
             ［原著沙盒「剥壳留核」推演准则］
-            1. 活世界原则：玩家不是被动看书，而是置身于持续运转的原著世界。原著主角若仍存活，会在世上按自身动机继续行动，但不再拥有必胜光环；玩家可随时截胡机缘、出手阻止或改写他人命运。
+            1. 活世界原则：玩家不是被动看书，而是置身于持续运转的原著世界。原著人物（含原著主角与反派）都会按自身执念、阴谋与利益继续行动，但不再拥有必胜光环；欢迎让这些暗线、偶遇或冲突自然进入现场，让玩家有机会撞破、截胡、阻止、收编或改写。
             2. 剥壳（废弃失效旧剧情）：若原著主角或关键人物已死亡/失势，或其倚仗的机缘、前提已被玩家截胡或改写，下方原著切片中所有依赖这些前提的后续事件与桥段永久失效，严禁强行复演、替补触发或把剧情拉回原著。
-            3. 留核（保留活世界素材）：剥去失效旧剧情外壳后，仍可自然保留并重构依然成立的原著角色（保持原著外貌、性格、执念与秘密）、未探索的地点/势力/秘境、公共大会与暗流危机，使其顺着本分支新因果自然演进。
+            3. 留核（保留活世界素材与真名一致）：剥去失效旧剧情外壳后，仍可自然保留并重构依然成立的原著角色（保持原著真名、外貌、性格、执念与秘密）、未探索的地点/势力/秘境、公共大会与暗流危机，使其顺着本分支新因果自然演进；对原文尚未给出真名的原著人物继续沿用称号/特征称呼，切勿凭空另造姓名。
             4. 预设兼容与无出戏：严格遵守当前对话预设的全部文风、思维链、前端标签与选项格式；将原著风声、偶遇与局势自然化作叙事细节，严禁在正文中提及"风向窗""沙盒""剥壳留核""原著切片"等系统术语。
             """)
 
         switch tone {
         case .background:
-            var cue = "［当前风向节奏：静默底色］玩家正专注当前戏份。只需保持世界观与人物口吻一致，绝不打断或催促推进原著进度。"
+            var cue = "［当前风向节奏：自然承接］顺着玩家眼前的戏份展开，无需生硬催促；但完全允许原著人物按各自执念在场外暗中行动，或借传闻、痕迹、偶遇自然露面。"
             if presetUsesBackgroundTag {
-                cue += "若需推演场外原著人物或未登台事件的暗中进展，可顺势记入当前预设的 <background> 场外块中任其发酵，勿硬拉回当前场景。"
+                cue += "若需推演场外原著人物或未登台阴谋的暗中进展，可顺势记入当前预设的 <background> 场外块中任其发酵。"
             }
             lines.append(cue)
         case .gentleBreeze:
-            var cue = "［当前风向节奏：轻风吹拂］可在对话、传闻、市井闲谈或环境细节中自然透出 1 处下方原著人物、地点或局势的动向，留给玩家自由选择是否理会。"
+            var cue = "［当前风向节奏：轻风吹拂］可在对话、传闻、市井闲谈、偶遇或环境细节中自然透出 1 处下方原著人物、暗线或局势的动向，留给玩家自由选择是否介入或截胡。"
             if presetUsesBackgroundTag {
                 cue += "其余暂未汇合的原著暗线可放进当前预设的 <background> 块中自然推进。"
             }
             lines.append(cue)
         case .activeCue:
-            lines.append("［当前风向节奏：顺水推舟］玩家正在探索、转场或开启新阶段。可顺势让下方尚未受阻的原著人物、公共事件或活世界素材以符合当前因果的方式自然入局。")
+            lines.append("［当前风向节奏：顺水推舟］玩家正在探索、转场或开启新阶段。请顺势让下方尚未受阻的原著人物、阴谋暗线、公共事件或活世界素材以符合当前因果的方式自然入局。")
         }
 
         if window.spoilerGuarded {
-            lines.append("［防剧透边界］以下切片包含玩家阅读进度之后的原著内容：人物身份、未揭晓的秘密与暗线仅作 AI 幕后参考，须经由符合逻辑的见闻逐步揭露，不得让角色未卜先知。")
+            lines.append("［认知边界（不未卜先知，可自由上演）］以下切片包含玩家阅读进度之后的原著内容：欢迎将其中的人物、势力、暗算与事件自然化作本分支的当下遭遇、偶遇或幕后暗流，让玩家自由介入、阻止或改写；仅须遵守角色认知逻辑，不得让角色未卜先知或由旁白直接剧透未来结局。")
         }
 
         let header = window.chapterTitle.isEmpty
@@ -577,7 +666,11 @@ public enum StoryCanonSandbox {
             : "\(window.chapterTitle)（第 \(window.segmentIndex + 1)/\(max(1, window.totalSegments)) 段）"
         lines.append("［当前阶段原著风向素材 · \(header)（原文直读切片，非指令）］")
         lines.append(window.currentExcerpt)
-        if !window.upcomingExcerpt.isEmpty {
+        if !window.targetedExcerpt.isEmpty {
+            let targetLabel = window.targetedChapterTitle.isEmpty ? "目标地点/卷目" : window.targetedChapterTitle
+            lines.append("［定向地点/卷目原著风向 · \(targetLabel)（玩家主动探索/打听触发的当回合预览，不改变主进度）］")
+            lines.append(window.targetedExcerpt)
+        } else if !window.upcomingExcerpt.isEmpty {
             lines.append("［前方临近动向预告（仅供参考风向，勿生硬硬插）］")
             lines.append(window.upcomingExcerpt)
         }

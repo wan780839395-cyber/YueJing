@@ -797,9 +797,100 @@ public enum StoryImageGenerator {
                                 promptLanguage: StoryIllustrationPromptLanguage? = nil,
                                 resolvePayload: (@Sendable () throws -> DynamicPayload)? = nil,
                                 save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
-        do {
+        struct ImageRouteCandidate {
+            let configuration: StoryImageModelConfiguration
+            let keyOverride: String?
+            let isPrimary: Bool
+            let displayName: String
+        }
+        let useCooldown = probeKey == nil && fetch == nil
+        let backups: [StoryModelVault.FallbackImageRoute] = probeKey == nil
+            ? (fallbackRoutes ?? (fetch == nil ? StoryModelVault.loadFallbackImageRoutes(excluding: configuration) : []))
+            : []
+        let primaryCandidate = ImageRouteCandidate(
+            configuration: configuration,
+            keyOverride: nil,
+            isPrimary: true,
+            displayName: configuration.model
+        )
+        let backupCandidates = backups.map {
+            ImageRouteCandidate(
+                configuration: $0.configuration,
+                keyOverride: $0.apiKey,
+                isPrimary: false,
+                displayName: $0.name
+            )
+        }
+        let orderedCandidates: [ImageRouteCandidate]
+        if useCooldown && !backupCandidates.isEmpty {
+            let now = Date()
+            let all = [primaryCandidate] + backupCandidates
+            let healthy = all.filter { !StoryModelFallbackRouting.isRouteCoolingDown(role: .image, endpoint: $0.configuration.endpoint, model: $0.configuration.model, now: now) }
+            let cooling = all.filter { StoryModelFallbackRouting.isRouteCoolingDown(role: .image, endpoint: $0.configuration.endpoint, model: $0.configuration.model, now: now) }
+            orderedCandidates = healthy + cooling
+        } else {
+            orderedCandidates = [primaryCandidate] + backupCandidates
+        }
+        let use400Fallback = allow400Fallback ?? StoryModelFallbackRouting.imageFallbackOn400()
+        var lastError: Error?
+        for (idx, candidate) in orderedCandidates.enumerated() {
+            try Task.checkCancellation()
+            do {
+                let output = try await performSingle(
+                    prompt: prompt, configuration: candidate.configuration, fetch: fetch,
+                    probeKey: candidate.isPrimary ? probeKey : nil,
+                    routeKeyOverride: candidate.keyOverride, referenceImageData: referenceImageData,
+                    referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
+                    labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
+                    sessionID: sessionID, turn: turn, portrait: portrait,
+                    onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
+                    admissionCheck: admissionCheck, sourceCheck: sourceCheck,
+                    beforeSend: beforeSend, portraitTrace: portraitTrace,
+                    promptLanguage: promptLanguage, resolvePayload: resolvePayload, save: save
+                )
+                if useCooldown {
+                    StoryModelFallbackRouting.clearRouteCooldown(
+                        role: .image,
+                        endpoint: candidate.configuration.endpoint,
+                        model: candidate.configuration.model
+                    )
+                }
+                if !candidate.isPrimary {
+                    StoryModelFallbackRouting.notifySwitch(role: .image, profileName: candidate.displayName, model: candidate.configuration.model)
+                }
+                return output
+            } catch {
+                // Connection probes never switch away from the tested endpoint.
+                guard probeKey == nil else { throw error }
+                try Task.checkCancellation()
+                lastError = error
+                if useCooldown && StoryModelFallbackRouting.isCooldownTrigger(error) {
+                    StoryModelFallbackRouting.recordRouteFailure(
+                        role: .image,
+                        endpoint: candidate.configuration.endpoint,
+                        model: candidate.configuration.model
+                    )
+                }
+                let hasMore = idx + 1 < orderedCandidates.count
+                if !hasMore || !StoryModelFallbackRouting.shouldFallbackImage(error, allow400: use400Fallback) {
+                    break
+                }
+            }
+        }
+        let finalError = lastError ?? StoryModelTransportError.unsupportedResponse
+        // Zero-OOC artistic-reframing retry (once) for non-portrait illustrations blocked with HTTP 400.
+        let isHTTP400: Bool = {
+            if case StoryModelTransportError.http(400) = finalError { return true }
+            if case StoryPortraitIssue.rejected(400) = finalError { return true }
+            return false
+        }()
+        let shouldReframe = allowArtistic400Retry ?? (fetch == nil ? StoryModelFallbackRouting.imageArtisticRetryOn400() : false)
+        if !portrait && isHTTP400 && shouldReframe && !StoryModelFallbackRouting.isArtisticallyReframed(prompt) {
+            try Task.checkCancellation()
+            let lang = promptLanguage ?? StoryInlineImageGuidance.promptLanguage()
+            let reframed = StoryModelFallbackRouting.artisticReframedPrompt(prompt, language: lang)
             return try await performSingle(
-                prompt: prompt, configuration: configuration, fetch: fetch, probeKey: probeKey,
+                prompt: reframed, configuration: configuration, fetch: fetch, probeKey: nil,
                 routeKeyOverride: nil, referenceImageData: referenceImageData,
                 referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
                 labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
@@ -807,65 +898,10 @@ public enum StoryImageGenerator {
                 onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
                 admissionCheck: admissionCheck, sourceCheck: sourceCheck,
                 beforeSend: beforeSend, portraitTrace: portraitTrace,
-                promptLanguage: promptLanguage, resolvePayload: resolvePayload, save: save
+                promptLanguage: lang, resolvePayload: nil, save: save
             )
-        } catch {
-            // Connection probes never switch away from the tested endpoint.
-            guard probeKey == nil else { throw error }
-            try Task.checkCancellation()
-            var lastError: Error = error
-            let use400Fallback = allow400Fallback ?? StoryModelFallbackRouting.imageFallbackOn400()
-            if StoryModelFallbackRouting.shouldFallbackImage(error, allow400: use400Fallback) {
-                let backups = fallbackRoutes ?? (fetch == nil ? StoryModelVault.loadFallbackImageRoutes(excluding: configuration) : [])
-                for route in backups {
-                    try Task.checkCancellation()
-                    do {
-                        let output = try await performSingle(
-                            prompt: prompt, configuration: route.configuration, fetch: fetch, probeKey: nil,
-                            routeKeyOverride: route.apiKey, referenceImageData: referenceImageData,
-                            referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
-                            labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
-                            sessionID: sessionID, turn: turn, portrait: portrait,
-                            onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
-                            admissionCheck: admissionCheck, sourceCheck: sourceCheck,
-                            beforeSend: beforeSend, portraitTrace: portraitTrace,
-                            promptLanguage: promptLanguage, resolvePayload: resolvePayload, save: save
-                        )
-                        StoryModelFallbackRouting.notifySwitch(role: .image, profileName: route.name, model: route.configuration.model)
-                        return output
-                    } catch {
-                        lastError = error
-                        if !StoryModelFallbackRouting.shouldFallbackImage(error, allow400: use400Fallback) {
-                            throw error
-                        }
-                    }
-                }
-            }
-            // Zero-OOC artistic-reframing retry (once) for non-portrait illustrations blocked with HTTP 400.
-            let isHTTP400: Bool = {
-                if case StoryModelTransportError.http(400) = lastError { return true }
-                if case StoryPortraitIssue.rejected(400) = lastError { return true }
-                return false
-            }()
-            let shouldReframe = allowArtistic400Retry ?? (fetch == nil ? StoryModelFallbackRouting.imageArtisticRetryOn400() : false)
-            if !portrait && isHTTP400 && shouldReframe && !StoryModelFallbackRouting.isArtisticallyReframed(prompt) {
-                try Task.checkCancellation()
-                let lang = promptLanguage ?? StoryInlineImageGuidance.promptLanguage()
-                let reframed = StoryModelFallbackRouting.artisticReframedPrompt(prompt, language: lang)
-                return try await performSingle(
-                    prompt: reframed, configuration: configuration, fetch: fetch, probeKey: nil,
-                    routeKeyOverride: nil, referenceImageData: referenceImageData,
-                    referenceImagePaths: referenceImagePaths, fallbackSize: fallbackSize,
-                    labels: labels, allowTextFallback: allowTextFallback, automatic: automatic,
-                    sessionID: sessionID, turn: turn, portrait: portrait,
-                    onQueueStateChange: onQueueStateChange, onSubmission: onSubmission,
-                    admissionCheck: admissionCheck, sourceCheck: sourceCheck,
-                    beforeSend: beforeSend, portraitTrace: portraitTrace,
-                    promptLanguage: lang, resolvePayload: nil, save: save
-                )
-            }
-            throw lastError
         }
+        throw finalError
     }
 
     private static func performSingle<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,

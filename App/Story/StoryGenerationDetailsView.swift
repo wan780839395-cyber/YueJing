@@ -177,7 +177,7 @@ private struct StoryEvidencePreview: View {
                 ForEach(Array(draft.includedBookExcerpts.enumerated()), id: \.offset) { _, item in
                     if let location = item.source {
                         let prefix = location.spineIndex.map { "EPUB 第 \($0 + 1) 节" } ?? "TXT"
-                        DisclosureGroup("\(item.spoilerGuard ? "保密参考" : "原著") · \(prefix) · UTF-16 \(location.utf16Offset)") {
+                        DisclosureGroup("\(item.spoilerGuard ? "活世界参考" : "原著") · \(prefix) · UTF-16 \(location.utf16Offset)") {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("本次引用").font(.caption.bold())
                                 StorySelectablePassage(title: "本次引用", text: item.text)

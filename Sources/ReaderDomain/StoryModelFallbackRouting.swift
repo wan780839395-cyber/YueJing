@@ -9,7 +9,100 @@ public extension Notification.Name {
 /// start with a single clean backup slot and add Backup 2 / Backup 3 on demand without
 /// re-entering endpoints or API keys.
 public enum StoryModelFallbackRouting {
+    private final class RouteCooldownStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var expiries: [String: Date] = [:]
+
+        func record(key: String, until expiry: Date) {
+            lock.withLock { expiries[key] = expiry }
+        }
+
+        func clear(key: String) {
+            lock.withLock { expiries.removeValue(forKey: key) }
+        }
+
+        func isCoolingDown(key: String, now: Date) -> Bool {
+            lock.withLock {
+                guard let expiry = expiries[key] else { return false }
+                if expiry > now { return true }
+                expiries.removeValue(forKey: key)
+                return false
+            }
+        }
+
+        func resetAll() {
+            lock.withLock { expiries.removeAll() }
+        }
+    }
+
     private static let lock = NSLock()
+    private static let cooldownStore = RouteCooldownStore()
+    public static let defaultCooldownSeconds: TimeInterval = 180
+
+    private static func routeKey(role: StoryModelProfileRole, endpoint: URL, model: String) -> String {
+        "\(role.rawValue)|\(endpoint.absoluteString.lowercased())|\(model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    /// True for upstream outage / throttling / timeout errors where temporarily cooling down a failing
+    /// route avoids repeatedly stalling for 30–60s before failing over. Never triggers on HTTP 400/422.
+    public static func isCooldownTrigger(_ error: Error) -> Bool {
+        if error is CancellationError || error is StoryModelVaultError { return false }
+        if let transport = error as? StoryModelTransportError {
+            switch transport {
+            case .http(let status):
+                return status == 408 || status == 429 || (500...599).contains(status)
+            default:
+                return false
+            }
+        }
+        if let conn = error as? StoryModelConnectionError {
+            switch conn {
+            case .timeout, .connectionLost, .unreachable, .tlsHandshake, .dns:
+                return true
+            case .ats, .tlsCertificate:
+                return false
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: ns.code) {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                 .dnsLookupFailed, .notConnectedToInternet, .badServerResponse, .zeroByteResource:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    public static func recordRouteFailure(
+        role: StoryModelProfileRole,
+        endpoint: URL,
+        model: String,
+        duration: TimeInterval = defaultCooldownSeconds,
+        now: Date = Date()
+    ) {
+        guard duration > 0 else { return }
+        cooldownStore.record(key: routeKey(role: role, endpoint: endpoint, model: model), until: now.addingTimeInterval(duration))
+    }
+
+    public static func clearRouteCooldown(role: StoryModelProfileRole, endpoint: URL, model: String) {
+        cooldownStore.clear(key: routeKey(role: role, endpoint: endpoint, model: model))
+    }
+
+    public static func isRouteCoolingDown(
+        role: StoryModelProfileRole,
+        endpoint: URL,
+        model: String,
+        now: Date = Date()
+    ) -> Bool {
+        cooldownStore.isCoolingDown(key: routeKey(role: role, endpoint: endpoint, model: model), now: now)
+    }
+
+    public static func resetAllCooldowns() {
+        cooldownStore.resetAll()
+    }
 
     public static func storageKey(for role: StoryModelProfileRole) -> String {
         "story.modelFallback.profileIDs.\(role.rawValue).v1"
@@ -42,6 +135,7 @@ public enum StoryModelFallbackRouting {
                 defaults.set(unique.map(\.uuidString), forKey: storageKey(for: role))
             }
         }
+        resetAllCooldowns()
         NotificationCenter.default.post(name: .storyModelConfigurationDidChange, object: nil)
     }
 
@@ -88,6 +182,14 @@ public enum StoryModelFallbackRouting {
                 return false
             }
         }
+        if let conn = error as? StoryModelConnectionError {
+            switch conn {
+            case .timeout, .connectionLost, .unreachable, .tlsHandshake, .dns:
+                return true
+            case .ats, .tlsCertificate:
+                return false
+            }
+        }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             switch URLError.Code(rawValue: ns.code) {
@@ -122,6 +224,14 @@ public enum StoryModelFallbackRouting {
             case .malformed:
                 return true
             default:
+                return false
+            }
+        }
+        if let conn = error as? StoryModelConnectionError {
+            switch conn {
+            case .timeout, .connectionLost, .unreachable, .tlsHandshake, .dns:
+                return true
+            case .ats, .tlsCertificate:
                 return false
             }
         }

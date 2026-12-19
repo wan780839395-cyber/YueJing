@@ -304,14 +304,16 @@ public struct StoryModelTransport: Sendable {
         return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? body
     }
 
-    /// Runs `execute` against `primary`, and if it fails with a fallback-eligible error BEFORE any
-    /// output has been emitted, sequentially tries configured `fallbacks` (rewriting `"model"` in JSON).
+    /// Runs `execute` against `primary` (or healthy `fallbacks` first while `primary` is in short-term
+    /// outage cooldown), and if a route fails with a fallback-eligible error BEFORE any output has been
+    /// emitted, sequentially tries the remaining configured routes (rewriting `"model"` in JSON).
     static func runWithFallbacks(
         primary: StoryModelConfiguration,
         role: StoryModelProfileRole,
         fallbacks: [StoryModelVault.FallbackTextRoute],
         body: Data,
         requireDirectApproval: Bool = false,
+        useCooldown: Bool = true,
         onPartial: @escaping @Sendable (String) async -> Void,
         execute: @escaping @Sendable (StoryModelConfiguration, Data, @escaping @Sendable (String) async -> Void) async throws -> String
     ) async throws -> String {
@@ -320,30 +322,60 @@ public struct StoryModelTransport: Sendable {
             if !partial.isEmpty { outputState.mark() }
             await onPartial(partial)
         }
-        do {
-            return try await execute(primary, body, trackedPartial)
-        } catch {
-            guard outputState.pending, StoryModelFallbackRouting.shouldFallbackText(error), !fallbacks.isEmpty else {
-                throw error
-            }
-            var lastError: Error = error
-            for route in fallbacks {
-                try Task.checkCancellation()
-                guard !requireDirectApproval || route.configuration.directStorySend || primary.directStorySend else { continue }
-                let backupBody = rewritingModel(in: body, to: route.configuration.model)
-                do {
-                    let result = try await execute(route.configuration, backupBody, trackedPartial)
-                    StoryModelFallbackRouting.notifySwitch(role: role, profileName: route.name, model: route.configuration.model)
-                    return result
-                } catch {
-                    lastError = error
-                    if !outputState.pending || !StoryModelFallbackRouting.shouldFallbackText(error) {
-                        throw error
-                    }
+        struct Candidate {
+            let configuration: StoryModelConfiguration
+            let isPrimary: Bool
+            let displayName: String
+        }
+        let eligibleFallbacks = fallbacks.filter { route in
+            !requireDirectApproval || route.configuration.directStorySend || primary.directStorySend
+        }
+        let primaryCandidate = Candidate(configuration: primary, isPrimary: true, displayName: primary.model)
+        let fallbackCandidates = eligibleFallbacks.map { Candidate(configuration: $0.configuration, isPrimary: false, displayName: $0.name) }
+        let ordered: [Candidate]
+        if useCooldown && !fallbackCandidates.isEmpty {
+            let now = Date()
+            let all = [primaryCandidate] + fallbackCandidates
+            let healthy = all.filter { !StoryModelFallbackRouting.isRouteCoolingDown(role: role, endpoint: $0.configuration.endpoint, model: $0.configuration.model, now: now) }
+            let cooling = all.filter { StoryModelFallbackRouting.isRouteCoolingDown(role: role, endpoint: $0.configuration.endpoint, model: $0.configuration.model, now: now) }
+            ordered = healthy + cooling
+        } else {
+            ordered = [primaryCandidate] + fallbackCandidates
+        }
+
+        var lastError: Error?
+        for (idx, candidate) in ordered.enumerated() {
+            try Task.checkCancellation()
+            let candidateBody = candidate.isPrimary ? body : rewritingModel(in: body, to: candidate.configuration.model)
+            do {
+                let result = try await execute(candidate.configuration, candidateBody, trackedPartial)
+                if useCooldown {
+                    StoryModelFallbackRouting.clearRouteCooldown(
+                        role: role,
+                        endpoint: candidate.configuration.endpoint,
+                        model: candidate.configuration.model
+                    )
+                }
+                if !candidate.isPrimary {
+                    StoryModelFallbackRouting.notifySwitch(role: role, profileName: candidate.displayName, model: candidate.configuration.model)
+                }
+                return result
+            } catch {
+                lastError = error
+                if useCooldown && outputState.pending && StoryModelFallbackRouting.isCooldownTrigger(error) {
+                    StoryModelFallbackRouting.recordRouteFailure(
+                        role: role,
+                        endpoint: candidate.configuration.endpoint,
+                        model: candidate.configuration.model
+                    )
+                }
+                let hasMore = idx + 1 < ordered.count
+                guard hasMore, outputState.pending, StoryModelFallbackRouting.shouldFallbackText(error) else {
+                    throw error
                 }
             }
-            throw lastError
         }
+        throw lastError ?? StoryModelTransportError.unsupportedResponse
     }
 
     static func complete(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool = false,
@@ -695,13 +727,30 @@ public struct StoryModelTransport: Sendable {
         }
     }
 
-    /// A tool-free structured answer. Automatic tasks require separate direct-send consent.
+    /// A tool-free structured answer. Automatic tasks require separate direct-send consent and
+    /// share the same automatic backup-route failover + outage cooldown as `complete(...)`.
     static func structuredAnswer(configuration: StoryModelConfiguration, body: Data,
                                  requireDirectApproval: Bool = false) async throws -> String {
-        let reply = try await exchange(configuration: configuration, body: body, requireDirectApproval: requireDirectApproval,
-                                       allowsTools: false, includeReasoning: false) { _ in }
-        try Task.checkCancellation()
-        return reply.text
+        let role: StoryModelProfileRole = (configuration.credentialScope == .summary || configuration.credentialScope == .directorSummary) ? .summary : .chat
+        let fallbacks = StoryModelVault.loadFallbackTextRoutes(for: role, excluding: configuration)
+        return try await runWithFallbacks(
+            primary: configuration,
+            role: role,
+            fallbacks: fallbacks,
+            body: body,
+            requireDirectApproval: requireDirectApproval,
+            onPartial: { _ in }
+        ) { activeConfig, activeBody, _ in
+            let reply = try await exchange(
+                configuration: activeConfig,
+                body: activeBody,
+                requireDirectApproval: requireDirectApproval && activeConfig == configuration,
+                allowsTools: false,
+                includeReasoning: false
+            ) { _ in }
+            try Task.checkCancellation()
+            return reply.text
+        }
     }
 
     private static func exchange(configuration: StoryModelConfiguration, body: Data, requireDirectApproval: Bool,

@@ -4,13 +4,13 @@ extension StoryBranchAnalysis {
     static let defaultInstruction = """
         根据上次摘要、既有事实账本、角色外观档案和本段已提交的行动与正文，整理本分支阶段摘要，提取防吃书事实与角色认知，并仅在主角或配角发生明确常驻换装、更换/获得标志武器法宝、持久容貌变化或新重要配角确立特征时记录视觉更新。
         仅返回 JSON（不要附加解释文字）：
-        {"summary":"阶段剧情摘要（保留关键事件、真实因果与各角色已知真相）","entries":[{"content":"世界书事实","keywords":["触发词"]}],"continuityFacts":[{"kind":"establishedFact|characterBelief|causalAttribution|relationshipShift","subject":"角色名或事件名","detail":"已确立的事实、事件真实原因或该角色已经知晓/猜到的真相"}],"visualUpdates":[{"name":"角色名","aliases":["英文名或别称"],"isProtagonist":false,"appearance":"仅在新增角色或出现持久容貌变化（如留疤/白发）时填写，否则省略","outfit":"新的常驻服饰（一次性临时伪装或战损不必覆盖常驻）","weapon":"新的常用武器或法宝（未更换时省略）","changeReason":"变化原因简述"}]}
+        {"summary":"阶段剧情摘要（保留关键事件、真实因果与各角色已知真相）","entries":[{"content":"世界书事实","keywords":["触发词"]}],"continuityFacts":[{"kind":"establishedFact|characterBelief|causalAttribution|relationshipShift","subject":"角色名或事件名","detail":"已确立的事实、事件真实原因或该角色已经知晓/猜到的真相"}],"visualUpdates":[{"name":"角色名","aliases":["英文名或别称"],"isProtagonist":false,"appearance":"仅在新增角色或出现持久容貌变化（如留疤/白发）时填写，否则省略","outfit":"新的常驻服饰（一次性临时伪装或战损不必覆盖常驻）","weapon":"新的常用武器或法宝（未更换时省略）","changeReason":"变化原因简述"}],"alteredCanon":["若本段改写了原著重要前提/截胡机缘/阻止暗算或改变原著人物命运，每条一句话概括；无新增可省略或[]"],"canonHorizonSignal":"advance或hold（本阶段已收束/转场/原著桥段改写完填advance，正深入当前事件填hold，不确定可省略）","offstageUpdates":[{"actorName":"场外角色名","goal":"正在推进的明确计划、约定或暗线","progress":"本段新进展或时间节点","revealThrough":"可经由何种传闻/痕迹被玩家察觉","resolved":false}]}
         可选顶层 stateAnchor 对象：currentTime、currentLocation 为字符串；presentCharacters、keyItems 为本幕结束时的完整名单与重要随身物品数组，不含背景摆设。未知字段省略。
         visualUpdates 仅含玩家已知且能从本段印证的人物变化。明确的性别 gender、年龄 age、外貌年龄 apparentAge、种族 species、五官 face、发色 hairColor、瞳色 eyeColor 分项填写。缺失的事实留空，不根据姓名、职业、衣装猜性别年龄，不记录未揭晓的身份或死讯。
         visualUpdates 也可单独记录角色定位 roleTag、备注 notes、印象 favorabilityImpression。好感变化需列明具体事件 favorabilityReason 和 favorabilityTier（hostile/wary/stranger/friendly/trusted/intimate）。
         仅记录本段玩家可知的内容。不要把幕后计划、私密资料、未揭晓的真相或其他任务的材料写入任何字段。标为转述的内容只能按角色听闻描述，不当作已证实的事实。
         更新已有世界书条目时附其 id；新增时省略 id。严禁编造或推翻前文已确立事实；visualUpdates 无变化时返回空数组 []。
-        若本段剧情明显改写了原著重要前提、夺走原著机缘、阻止关键事件或导致原著人物命运巨变，可附可选顶层字段 alteredCanon（字符串数组，每条一句话概括本段新增的已改写因果；已在 knownAlteredCanon 中的不必重复）；若本段已自然收束当前阶段、发生明确转场或当前原著桥段已改写完毕，可附可选顶层字段 canonHorizonSignal（"advance" 或 "hold"，不确定时省略）。
+        若本段剧情明显改写了原著重要前提、夺走原著机缘、阻止关键事件或导致原著人物命运巨变，可附可选顶层字段 alteredCanon（字符串数组，每条一句话概括本段新增的已改写因果；已在 knownAlteredCanon 中的不必重复）；若本段已自然收束当前阶段、发生明确转场或当前原著桥段已改写完毕，可附可选顶层字段 canonHorizonSignal（"advance" 或 "hold"，不确定时省略）；若本段正文出现了明确的场外人物持续行动/倒计时约定或推进了 knownOffstageThreads 中的进展/完结（resolved:true），可附可选顶层字段 offstageUpdates（无明确变化时省略或 []）。
         """
 
 
@@ -120,6 +120,22 @@ extension StoryBranchAnalysis {
             }
             if !publicAltered.isEmpty {
                 context["knownAlteredCanon"] = publicAltered
+            }
+            let publicThreads: [[String: Any]] = divergence.offstageThreads.compactMap { thread in
+                guard !thread.resolved else { return nil }
+                let actor = thread.actorName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let goal = thread.goal.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !actor.isEmpty, !goal.isEmpty,
+                      StoryStagePrivacy.prose(actor) == actor,
+                      StoryStagePrivacy.prose(goal) == goal else { return nil }
+                let progress = thread.progress.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reveal = thread.revealThrough.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard (progress.isEmpty || StoryStagePrivacy.prose(progress) == progress),
+                      (reveal.isEmpty || StoryStagePrivacy.prose(reveal) == reveal) else { return nil }
+                return ["actorName": actor, "goal": goal, "progress": progress, "revealThrough": reveal]
+            }
+            if !publicThreads.isEmpty {
+                context["knownOffstageThreads"] = publicThreads
             }
         }
         if compactPriorTurns, notes.isEmpty { throw StoryGenerationError.budget }
@@ -265,7 +281,20 @@ extension StoryBranchAnalysis {
                 : []
             let rawSignal = result.canonHorizonSignal?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let canonSignal: String? = (allowCanonSandbox && (rawSignal == "advance" || rawSignal == "hold")) ? rawSignal : nil
-            guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor || !alteredCanon.isEmpty || canonSignal != nil else {
+            let offstageUpdates: [StoryOffstageThread] = allowCanonSandbox
+                ? (result.offstageUpdates ?? []).compactMap { item -> StoryOffstageThread? in
+                    guard let actor = StoryStagePrivacy.nonempty(item.actorName),
+                          let goal = StoryStagePrivacy.nonempty(item.goal) else { return nil }
+                    return StoryOffstageThread(
+                        actorName: actor,
+                        goal: goal,
+                        progress: StoryStagePrivacy.nonempty(item.progress) ?? "",
+                        revealThrough: StoryStagePrivacy.nonempty(item.revealThrough) ?? "",
+                        resolved: item.resolved ?? false
+                    )
+                }
+                : []
+            guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor || !alteredCanon.isEmpty || canonSignal != nil || !offstageUpdates.isEmpty else {
                 throw StoryGenerationError.incomplete
             }
             let delta = (!extractedFacts.isEmpty || hasAnchor)
@@ -274,8 +303,9 @@ extension StoryBranchAnalysis {
                 : nil
             let publication = StoryAnalysisPublication(destination: destination, delta: delta,
                 visuals: extractedVisuals.map(StoryCharacterVisualStore.PreparedUpdate.init), baseline: baseline,
-                alteredCanon: alteredCanon, canonHorizonSignal: canonSignal, allowCanonSandbox: allowCanonSandbox)
-            guard draft != nil || !(result.entries ?? []).isEmpty || publication.delta != nil || !publication.visuals.isEmpty || !alteredCanon.isEmpty || canonSignal != nil else {
+                alteredCanon: alteredCanon, canonHorizonSignal: canonSignal,
+                offstageUpdates: offstageUpdates, allowCanonSandbox: allowCanonSandbox)
+            guard draft != nil || !(result.entries ?? []).isEmpty || publication.delta != nil || !publication.visuals.isEmpty || !alteredCanon.isEmpty || canonSignal != nil || !offstageUpdates.isEmpty else {
                 throw StoryTurnError.staleCount
             }
             try await store.applyStoryAnalysis(result.entries ?? [], originals: local, sessionID: sessionID, summary: draft,

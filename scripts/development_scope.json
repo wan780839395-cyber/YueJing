@@ -8,44 +8,68 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "dynamicHorizonToneAndAdvanceRespectEngagementLocationIdlePauseAndSilent"
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "wholeBookStratifiedScanBreaksChapterOneMonopolyAndRanksPlotScenes"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "twoHopAssociativeRecallChainsFangYingToJiChuAndXiaoWithoutWorldBookPollution"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "aliasGroupingPreventsMonopolizationAndUnnamedRolesDiscoverCanonicalTrueNames"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "livingWorldPromptLiftsSpoilerGagOrderPreventsFakeNamesAndUnlocksCompanionChatDeadlock"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "fallbackRoutingHandlesConnectionErrorsCoolsDownFailingPrimaryAndAutoClears"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "deceasedCanonExcludedFromHopTwoAndOffstageWhileDiscoverySlotAndChapterSamplingWork"
+    },
+    {
+      "file": "ReaderDomainTests/StoryBuild81RegressionTests.swift",
+      "name": "safeChapterJumpPreviewAndStageOffstageMaintenancePreserveLinearHorizonAndPrivacy"
     },
     {
       "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "canonHorizonWindowSlicesLocalTXTAndEPUBAndEnforcesScopeBoundaries"
+      "name": "dynamicHorizonToneAndAdvanceRespectEngagementLocationIdlePauseAndSilent"
     },
     {
       "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
       "name": "canonSandboxPromptInjectsMapCardHorizonShellStrippingDeceasedAndForbiddenWithPresetAndPureIsolation"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "stageAnalysisPiggybacksAlteredCanonAndHorizonSignalWithZeroExtraRequests"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCRealTimeRetrievalRanksFullParagraphsAcrossMultipleEntitiesAndAvoidsOpeningRepeat"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "visualUpdateAliasMatchUpgradesUnnamedCardInPlaceWithoutDuplicating"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "castReviewUpgradesUnnamedRealNameEvenWhenDepartingSameTurn"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCCanonCharacterAlignmentAttachesBookReferenceAndPreservesBranchPrecedence"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "characterMergeAutoPromotesRealNamePreservesRicherVisualsAndSyncsStateAnchor"
-    },
-    {
-      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
-      "name": "canonSandboxDeduplicatesTimelineSnippetsAlignsOpeningChapterAndSynergizesPresetBackgroundTag"
+      "file": "ReaderDomainTests/StoryBookConnectionTests.swift",
+      "name": "txtReferenceScopeStopsAtTheSavedByteWithinAChapter"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
       "name": "continuationInjectsGuardedLocalFactsFromActionSceneAndRole"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
+      "file": "ReaderDomainTests/StoryCinemaTests.swift",
+      "name": "fallbackRoutingSwitchesAcrossTextAndImageBackupsAndAppliesZeroOOCArtistic400Retry"
+    },
+    {
+      "file": "YueJingHostTests/StorySettingsPerformanceTests.swift",
+      "name": "settingsPresentationStaysLocalAndDeliversOneDismissal"
     }
   ]
 }

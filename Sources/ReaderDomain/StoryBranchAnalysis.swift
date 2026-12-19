@@ -13,17 +13,20 @@ struct StoryAnalysisPublication: Sendable {
     private let baseline: StoryStageBaseline?
     let alteredCanon: [String]
     let canonHorizonSignal: String?
+    let offstageUpdates: [StoryOffstageThread]
     let allowCanonSandbox: Bool
 
     init(destination: Destination, delta: StoryContinuityLedgerDelta?,
          visuals: [StoryCharacterVisualStore.PreparedUpdate], baseline: StoryStageBaseline? = nil,
-         alteredCanon: [String] = [], canonHorizonSignal: String? = nil, allowCanonSandbox: Bool = false) {
+         alteredCanon: [String] = [], canonHorizonSignal: String? = nil,
+         offstageUpdates: [StoryOffstageThread] = [], allowCanonSandbox: Bool = false) {
         self.destination = destination
         self.proposed = delta
         self.changes = visuals
         self.baseline = baseline
         self.alteredCanon = alteredCanon
         self.canonHorizonSignal = canonHorizonSignal
+        self.offstageUpdates = offstageUpdates
         self.allowCanonSandbox = allowCanonSandbox
     }
 
@@ -49,11 +52,14 @@ struct StoryAnalysisPublication: Sendable {
             StoryCharacterVisualStore.mergePrepared(sessionID: sessionID, updates: updates, effectiveTurnIndex: sequence,
                                                     defaults: destination.defaults)
         }
-        if allowCanonSandbox && (!alteredCanon.isEmpty || canonHorizonSignal != nil) {
+        if allowCanonSandbox && (!alteredCanon.isEmpty || canonHorizonSignal != nil || !offstageUpdates.isEmpty) {
             StoryDivergenceStore.update(sessionID: sessionID, defaults: destination.defaults) { profile in
                 var changed = false
                 if !alteredCanon.isEmpty {
                     changed = profile.recordAlteredCauses(alteredCanon) || changed
+                }
+                if !offstageUpdates.isEmpty {
+                    changed = profile.mergeOffstageUpdates(offstageUpdates) || changed
                 }
                 if let signal = canonHorizonSignal {
                     let current = profile.effectiveHorizon
@@ -138,6 +144,13 @@ struct StoryBranchAnalysis: Decodable, Sendable {
             keyItems = try? c?.decode([String].self, forKey: .keyItems)
         }
     }
+    struct OffstageThreadItem: Decodable, Sendable {
+        let actorName: String
+        let goal: String
+        let progress: String?
+        let revealThrough: String?
+        let resolved: Bool?
+    }
     let summary: String?
     let entries: [Entry]?
     let continuityFacts: [ContinuityItem]?
@@ -145,6 +158,7 @@ struct StoryBranchAnalysis: Decodable, Sendable {
     let stateAnchor: AnchorItem?
     let alteredCanon: [String]?
     let canonHorizonSignal: String?
+    let offstageUpdates: [OffstageThreadItem]?
 
     static func run(turn: StoryTurn, interval: Int, sessionID: UUID, store: LibraryStore,
                     customPromptTemplate: String?, configuration: StoryModelConfiguration,

@@ -80,7 +80,7 @@ enum StoryStagePrivacy {
         let disclosure = StoryAutomaticDisclosure(answer, sources:[publicInput])
         guard var document = disclosure.publicStage(answer) else { throw StoryGenerationError.incomplete }
         if let summary = document["summary"] as? String { document["summary"] = prose(summary) }
-        for key in ["entries","continuityFacts","visualUpdates"] {
+        for key in ["entries","continuityFacts","visualUpdates","offstageUpdates"] {
             if let rows = document[key] as? [[String:Any]] { document[key] = rows.filter(safeUpdate) }
         }
         if let anchor = document["stateAnchor"] as? [String:Any], !safeUpdate(anchor) {

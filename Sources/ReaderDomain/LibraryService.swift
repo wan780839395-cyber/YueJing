@@ -97,17 +97,47 @@ public actor LibraryService {
     /// Recall only from the action and scene prose, not unchosen suggestions or tips.
     func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?,
                                   settings: StoryReferenceSettings = .init(),
-                                  priorityEntities: [String] = []) async throws -> [StoryBookSnippet] {
+                                  priorityEntities: [String] = [],
+                                  knownCanonRoles: [String] = []) async throws -> [StoryBookSnippet] {
+        try await continuationBookSnippets(
+            for: session,
+            action: action,
+            latestTurn: latestTurn,
+            settings: settings,
+            priorityEntityGroups: priorityEntities.map { [$0] },
+            knownCanonRoles: knownCanonRoles
+        )
+    }
+
+    func continuationBookSnippets(for session: StorySession, action: String, latestTurn: StoryTurn?,
+                                  settings: StoryReferenceSettings = .init(),
+                                  priorityEntityGroups: [[String]],
+                                  knownCanonRoles: [String] = [],
+                                  deceasedNames: [String] = [],
+                                  discoveryRoles: [String] = [],
+                                  discoveryTurnSeed: Int = 0,
+                                  allowDiscovery: Bool = false,
+                                  horizonSegmentIndex: Int? = nil) async throws -> [StoryBookSnippet] {
         guard !session.isStandalone, !session.isPureTavern else { return [] }
         let scene = latestTurn?.narration ?? session.customOpening ?? ""
         let prose = StoryActionSuggestions.extractSmallBlock(from: scene).prose
         let keywords = StoryBookFactExtractor.extractKeywords(
             from: [action, prose],
             roleName: session.roleName,
-            priorityEntities: priorityEntities
+            priorityEntityGroups: priorityEntityGroups
         )
         // A missing local source must not block a saved branch, but cancellation must still propagate.
-        let snippets = (try? await storyBookSnippets(for: session, keywords: keywords, settings: settings)) ?? []
+        let snippets = (try? await storyBookTwoHopSnippets(
+            for: session,
+            keywords: keywords,
+            settings: settings,
+            knownCanonRoles: knownCanonRoles,
+            deceasedNames: deceasedNames,
+            discoveryRoles: discoveryRoles,
+            discoveryTurnSeed: discoveryTurnSeed,
+            allowDiscovery: allowDiscovery,
+            horizonSegmentIndex: horizonSegmentIndex
+        )) ?? []
         try Task.checkCancellation()
         return snippets
     }

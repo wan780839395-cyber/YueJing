@@ -28,9 +28,9 @@ struct StoryBuild80RegressionTests {
 
         // Tone ramps gently when idle without canon touch, and switches to activeCue on exploration or location change.
         #expect(StoryCanonSandbox.effectiveTone(state: state, locationChanged: false, activeExploration: false) == .background)
-        state.turnsWithoutCanonTouch = 3
+        state.turnsWithoutCanonTouch = 1
         #expect(StoryCanonSandbox.effectiveTone(state: state, locationChanged: false, activeExploration: false) == .gentleBreeze)
-        state.turnsWithoutCanonTouch = 6
+        state.turnsWithoutCanonTouch = 3
         #expect(StoryCanonSandbox.effectiveTone(state: state, locationChanged: false, activeExploration: false) == .activeCue)
         state.turnsWithoutCanonTouch = 0
         #expect(StoryCanonSandbox.effectiveTone(state: state, locationChanged: true, activeExploration: false) == .activeCue)
@@ -38,7 +38,7 @@ struct StoryBuild80RegressionTests {
 
         // Active canon engagement holds the window and resets idle counter.
         let engaged = StoryCanonSandbox.advanceDecision(
-            state: StoryCanonHorizonState(pace: .dynamic, segmentIndex: 1, lastAdvancedTurn: 1, turnsWithoutCanonTouch: 4),
+            state: StoryCanonHorizonState(pace: .dynamic, segmentIndex: 1, lastAdvancedTurn: 1, turnsWithoutCanonTouch: 2),
             currentTurn: 5, currentLocation: "演武场", canonTouched: true, locationChanged: false
         )
         #expect(!engaged.shouldAdvance && engaged.nextState.segmentIndex == 1 && engaged.nextState.turnsWithoutCanonTouch == 0)
@@ -50,10 +50,10 @@ struct StoryBuild80RegressionTests {
         )
         #expect(moved.shouldAdvance && moved.nextState.segmentIndex == 2 && moved.nextState.lastAdvancedTurn == 4 && moved.nextState.lastObservedLocation == "藏经阁")
 
-        // Idle fallback advances on the 6th consecutive turn without canon touch in dynamic pace (4th in active pace).
+        // Idle fallback advances on the 4th consecutive turn without canon touch in dynamic pace (3rd in active pace).
         let idle = StoryCanonSandbox.advanceDecision(
-            state: StoryCanonHorizonState(pace: .dynamic, segmentIndex: 2, lastAdvancedTurn: 4, turnsWithoutCanonTouch: 5),
-            currentTurn: 10, currentLocation: "藏经阁", canonTouched: false, locationChanged: false
+            state: StoryCanonHorizonState(pace: .dynamic, segmentIndex: 2, lastAdvancedTurn: 4, turnsWithoutCanonTouch: 3),
+            currentTurn: 8, currentLocation: "藏经阁", canonTouched: false, locationChanged: false
         )
         #expect(idle.shouldAdvance && idle.nextState.segmentIndex == 3 && idle.nextState.turnsWithoutCanonTouch == 0)
 

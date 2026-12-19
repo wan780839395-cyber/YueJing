@@ -597,20 +597,38 @@ extension LibraryService {
             names.append(trimmed)
         }
         let candidateSheets = Array(request.actors.values) + Array(request.knownCast.values)
-        for sheet in candidateSheets {
+        var entityGroups: [[String]] = []
+        // Prioritize unnamed canonical roles alongside named ones so initial appearance/outfit dossiers
+        // align with the original book without exposing unrevealed true names.
+        let orderedCandidates = candidateSheets.sorted { lhs, rhs in
+            let lUnnamed = lhs.firstPublicTitle != nil
+            let rUnnamed = rhs.firstPublicTitle != nil
+            if lUnnamed != rUnnamed { return lUnnamed }
+            return lhs.name < rhs.name
+        }
+        for sheet in orderedCandidates {
             if sheet.isProtagonist && session.roleKind != .canon { continue }
-            guard sheet.firstPublicTitle == nil else { continue }
+            let terms = StoryBookFactExtractor.searchableTermsForCharacter(
+                name: sheet.name,
+                aliases: sheet.aliases,
+                firstPublicTitle: sheet.firstPublicTitle,
+                roleTag: sheet.dossier.roleTag
+            )
+            guard !terms.isEmpty else { continue }
             let mentioned = request.targets.contains(sheet.id)
-                || evidenceText.contains(sheet.name)
-                || sheet.aliases.contains(where: { !$0.isEmpty && evidenceText.contains($0) })
+                || terms.contains(where: { evidenceText.localizedCaseInsensitiveContains($0) })
             if mentioned {
-                addName(sheet.name)
+                entityGroups.append(terms)
+                if let primaryTerm = terms.first {
+                    addName(primaryTerm)
+                }
             }
         }
         if request.reviewCast, !request.publicEvidence.isEmpty {
             let extracted = StoryBookFactExtractor.extractKeywords(
                 from: request.publicEvidence,
-                roleName: session.roleKind == .canon ? session.roleName : ""
+                roleName: session.roleKind == .canon ? session.roleName : "",
+                priorityEntityGroups: entityGroups
             )
             for term in extracted.prefix(6) {
                 addName(term)
