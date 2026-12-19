@@ -519,6 +519,33 @@ extension StoryContinuityLedgerStore {
         }
     }
 
+    static func renameCharacter(from oldNames: [String], to newName: String, sessionID: UUID, defaults: UserDefaults = .standard) {
+        let targetName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldKeys = Set(oldNames.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
+        guard !targetName.isEmpty, !oldKeys.isEmpty else { return }
+        lock.withLock {
+            let existing = loadStateAnchor(sessionID: sessionID, defaults: defaults)
+            var updated = existing
+            func replace(_ list: [String]) -> [String] {
+                var seen = Set<String>()
+                var result: [String] = []
+                for item in list {
+                    let mapped = oldKeys.contains(StoryPeople.key(item)) ? targetName : item
+                    let key = StoryPeople.key(mapped)
+                    if !key.isEmpty && seen.insert(key).inserted {
+                        result.append(mapped)
+                    }
+                }
+                return result
+            }
+            updated.presentCharacters = replace(existing.presentCharacters)
+            updated.metCharacters = replace(existing.metCharacters)
+            if updated != existing {
+                record(updated, sessionID: sessionID, defaults: defaults)
+            }
+        }
+    }
+
     private static func updatedAnchor(_ previous: StoryStateAnchor, delta: StoryContinuityLedgerDelta, turn: Int,
                                       manual: Bool) -> (StoryStateAnchor, StoryStateTransitionSignal) {
         var anchor = previous

@@ -82,6 +82,7 @@ struct StoryCardExtensionSheet: View {
                         .disabled(locked || (access.modes.isEmpty && !access.sharesPortrait))
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("角色卡插件数据")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -94,6 +95,7 @@ struct StoryCardExtensionSheet: View {
             }
             .task(id: session.speakerID) { await load() }
         }
+        .storyAutoSheetChrome()
     }
 
     @ViewBuilder private func field(_ name: String) -> some View {

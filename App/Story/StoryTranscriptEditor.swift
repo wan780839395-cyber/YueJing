@@ -19,6 +19,7 @@ struct StoryTranscriptEditor: View {
             Group {
                 if let plan {
                     editor(plan)
+                        .storyAutoToolSurface()
                 } else if let errorText {
                     VStack(spacing: 16) {
                         Text(errorText).foregroundStyle(.secondary)
@@ -58,6 +59,7 @@ struct StoryTranscriptEditor: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
         .interactiveDismissDisabled(saving)
         .onDisappear { saveTask?.cancel() }
         .onChange(of: routeActive) { active in if !active { saveTask?.cancel() } }

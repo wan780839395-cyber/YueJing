@@ -114,6 +114,7 @@ struct StoryBookConnectionView: View {
                     Section { Text(issue).foregroundStyle(.secondary) }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("从小说接续")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -127,6 +128,7 @@ struct StoryBookConnectionView: View {
             .onChange(of: routeActive) { active in if !active { work?.cancel() } }
             .onDisappear { work?.cancel() }
         }
+        .storyAutoSheetChrome()
     }
 
     private var referenceNote: String {

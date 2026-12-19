@@ -64,6 +64,7 @@ struct StoryHearingEditor: View {
             Group {
                 if let draft {
                     editor(draft)
+                        .storyAutoToolSurface()
                 } else if let errorText {
                     VStack(spacing: 14) {
                         Text(errorText).foregroundStyle(.secondary)
@@ -87,6 +88,7 @@ struct StoryHearingEditor: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
         .task(id: reloadID) { await load() }
         .alert("未保存知情范围", isPresented: Binding(
             get: { saveIssue != nil }, set: { if !$0 { saveIssue = nil } }

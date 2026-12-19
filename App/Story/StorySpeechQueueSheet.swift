@@ -152,6 +152,7 @@ struct StorySpeechQueueSheet: View {
                 preferences
                 playlist
             }
+            .storyAutoToolSurface()
             .navigationTitle("剧情串读")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -161,6 +162,7 @@ struct StorySpeechQueueSheet: View {
             }
             .safeAreaInset(edge: .bottom) { controls }
         }
+        .storyAutoSheetChrome()
         .task(id: input) {
             let token = UUID()
             buildID = token

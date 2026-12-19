@@ -176,6 +176,7 @@ FILES = {
     "ReaderDomainTests/StoryTavernHelperGzipTests.swift": """bridgeAdmitsOnlyACompleteEmbeddedMember temporarySpeakerMustStillHaveTheSameScriptsAndLiveGrant historicalSpeakerMayDifferButCannotRecoverRemovedAuthorization pluginMatchIsReadOnlyAndRejectsChangedInstallations""",
     "ReaderDomainTests/StoryPromptPostProcessingTests.swift": """allSillyTavernPromptPostProcessingModesTransformMessagesDeterministically presetParserAndRuntimeSettingsPreservePromptPostProcessing globalRegexBridgeLenientWriteAndSillyTavernJSONImportWork ecosystemDetectorAndGitHubArchiveFastPathWorkWithFallback""",
     "ReaderDomainTests/StoryBuild79RegressionTests.swift": """queuedCinemaShotAdoptsSameBodyPortraitInsteadOfFailingStaleAndStillRejectsBodySwap castIndexingBarrierCoordinatesDownstreamWaitersWithoutDeadlock chineseCinemaPromptsAnchorWorldviewInjectUnportraitedDossiersAndEmitZeroEnglishBoilerplate referenceUploadPreparationPreservesSmallAndSyntheticData supportingCharacterCorePersonaPersistsEveryTurnAgainstOOC rationalFateEngineLinksFortunePreventsFixedCyclesAndStripsPresetTrailers blockCBookLaunchKeepsWorldBookCleanWithoutUnboundedScraping blockCRealTimeRetrievalRanksFullParagraphsAcrossMultipleEntitiesAndAvoidsOpeningRepeat blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration blockCDistillStrictStripsThinkingBlocksFiltersGenericTriggersAndSurfacesInvalidOutput blockCCanonCharacterAlignmentAttachesBookReferenceAndPreservesBranchPrecedence""",
+    "ReaderDomainTests/StoryBuild80RegressionTests.swift": """dynamicHorizonToneAndAdvanceRespectEngagementLocationIdlePauseAndSilent canonHorizonWindowSlicesLocalTXTAndEPUBAndEnforcesScopeBoundaries canonSandboxPromptInjectsMapCardHorizonShellStrippingDeceasedAndForbiddenWithPresetAndPureIsolation stageAnalysisPiggybacksAlteredCanonAndHorizonSignalWithZeroExtraRequests visualUpdateAliasMatchUpgradesUnnamedCardInPlaceWithoutDuplicating castReviewUpgradesUnnamedRealNameEvenWhenDepartingSameTurn characterMergeAutoPromotesRealNamePreservesRicherVisualsAndSyncsStateAnchor canonSandboxDeduplicatesTimelineSnippetsAlignsOpeningChapterAndSynergizesPresetBackgroundTag""",
     "YueJingHostTests/StoryPluginTurnTests.swift": """pluginCannotSupplyCredentialsAProviderAnApprovalOrAnotherBranch pluginTurnNeedsTheVisibleGroupAndExactTipAndCanBeClaimedOnce onlyTheMatchingDraftCanApproveAndCancellationSettlesTheWait""",
     "YueJingHostTests/BookSearchExcerptTests.swift": """highlightKeepsLiteralUTF16AndCompleteGraphemes excerptMarksRepeatedLiteralMatchesWithoutChangingTheSnippet""",
     "YueJingHostTests/LibraryCoverPipelineTests.swift": """coverRequestsShareWorkUntilLastSubscriberLeaves coverClearRejectsLateImagesAndSeparatesVersions coverDecoderPreservesOrientationAndRejectsInvalidData""",
@@ -183,11 +184,11 @@ FILES = {
     "YueJingHostTests/LibraryShelfNavigationTests.swift": """filterResetKeepsStableOrderAndDoesNotRewriteProgress storyLobbyRejectsCompetingTapsAndObsoleteDismissAfterReopening""",
     "YueJingHostTests/StoryRecapTests.swift": """recapSearchesRenderedHistoryBySpeakerAndActWithoutExposingNotes longLateHitStaysInContextAndTargetCannotJumpAcrossBranches""",
 }
-COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 1180, "TXTBlockDecoderTests": 6,
+COUNTS = {"TXTCoreTests": 25, "ReaderDomainTests": 1188, "TXTBlockDecoderTests": 6,
           "ProcessingReuseMeasurementTests": 1, "YueJingHostTests": 207,
           "YueJingUITests": 47, "YueJingCanvasTests": 3, "YueJingEPUBUITests": 9}
 SWIFT_GROUPS = tuple(list(COUNTS)[:4]) + ("YueJingCanvasTests",)
-TOTAL = 1478  # Declarations. Bool adds one execution, the migration matrix adds seven.
+TOTAL = 1486  # Declarations. Bool adds one execution, the migration matrix adds seven.
 MIGRATION_TEST = "refreshRejectsDamageAndRollsBack"
 PARAMETERIZED = {
     "epubDamagedClosedWorkspaceFallsBackWithoutTrustingMtime": {
@@ -197,8 +198,8 @@ PARAMETERIZED = {
         "values": ["source", "oldResource", "nodePack", "differentNodes", "progress", "publication",
                    "currentRevision", "currentProgress"]},
 }
-EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 1188}
-EXECUTION_TOTAL = 1486
+EXECUTION_COUNTS = {**COUNTS, "ReaderDomainTests": 1196}
+EXECUTION_TOTAL = 1494
 EXCLUDED = {"TXTCorePerformanceTests": "Independent large-file performance baseline; not this acceptance batch."}
 
 

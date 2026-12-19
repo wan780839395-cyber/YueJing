@@ -6,6 +6,8 @@ struct StoryCanonTimelineEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: StoryDivergenceProfile
     @State private var causes: String
+    @State private var forbidden: String
+    @State private var horizon: StoryCanonHorizonState
     @State private var scope: StoryReferenceScope
     @State private var excerptCount: String
     @State private var agency: StoryPlayerAgency
@@ -22,6 +24,8 @@ struct StoryCanonTimelineEditor: View {
         _agency = State(initialValue: initial.agency ?? .inherit)
         _draft = State(initialValue: initial)
         _causes = State(initialValue: initial.alteredCauses.joined(separator: "\n"))
+        _forbidden = State(initialValue: initial.activeForbiddenEvents.joined(separator: "\n"))
+        _horizon = State(initialValue: initial.effectiveHorizon)
     }
 
     private var prepared: StoryDivergenceProfile {
@@ -29,67 +33,138 @@ struct StoryCanonTimelineEditor: View {
         next.agency = agency == .inherit ? nil : agency
         if !session.isStandalone {
             next.references = .init(scope: scope, excerptCount: Int(excerptCount))
+            if original.horizon != nil || horizon != StoryCanonHorizonState() {
+                next.horizon = horizon
+            } else {
+                next.horizon = nil
+            }
         }
         next.alteredCauses = causes.split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let blocked = forbidden.split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        next.forbiddenEvents = blocked.isEmpty ? nil : blocked
         return next
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Text("只修改本分支。你可以记下已经改变的条件，也可以安排尚未发生的事件。原书和其他分支保持原样。")
-                    if session.isPureTavern {
-                        Label("当前使用纯酒馆模式。内容仅保存在本机，切到阅境增强后才会加入提示。", systemImage: "info.circle")
-                            .foregroundStyle(.secondary)
-                    }
-                    if let problem { Text(problem).foregroundStyle(.red) }
-                }.font(.footnote)
-                Section {
-                    Picker("角色自主权", selection: $agency) {
-                        ForEach(StoryPlayerAgency.allCases, id: \.self) { option in Text(option.title).tag(option) }
-                    }
-                    if !session.isStandalone {
-                        Picker("原著参考", selection: $scope) {
-                            ForEach(StoryReferenceScope.allCases, id: \.self) { option in Text(option.title).tag(option) }
+        StoryAutoAppearanceReader { appearance in
+            NavigationStack {
+                Form {
+                    Section {
+                        Text("只修改本分支。你可以记下已经改变的条件，也可以安排尚未发生的事件。原书和其他分支保持原样。")
+                        if session.isPureTavern {
+                            Label("当前使用纯酒馆模式。内容仅保存在本机，切到阅境增强后才会加入提示。", systemImage: "info.circle")
+                                .foregroundStyle(.secondary)
                         }
-                        if scope != .openingOnly {
-                            LabeledContent("匹配片段数") {
-                                TextField("不限", text: $excerptCount).keyboardType(.numberPad)
-                                    .multilineTextAlignment(.trailing)
+                        if let problem { Text(problem).foregroundStyle(.red) }
+                    }
+                    .font(.footnote)
+                    .listRowBackground(appearance.surface)
+                    Section {
+                        Picker("角色自主权", selection: $agency) {
+                            ForEach(StoryPlayerAgency.allCases, id: \.self) { option in Text(option.title).tag(option) }
+                        }
+                        if !session.isStandalone {
+                            Picker("原著参考", selection: $scope) {
+                                ForEach(StoryReferenceScope.allCases, id: \.self) { option in Text(option.title).tag(option) }
+                            }
+                            if scope != .openingOnly {
+                                LabeledContent("匹配片段数") {
+                                    TextField("不限", text: $excerptCount).keyboardType(.numberPad)
+                                        .multilineTextAlignment(.trailing)
+                                }
                             }
                         }
+                    } header: {
+                        Text("演绎方式")
+                    } footer: {
+                        if !session.isStandalone {
+                            Text("已读范围止于保存的阅读位置。没有可靠进度时不会额外认定已读内容。受保护的未读片段在阅境增强模式下会作为保密资料发送给模型（纯酒馆模式不注入）。选「只检索已读范围」可排除它们，选「允许参考全书」可让主模型直接使用全书精选原句。数量留空时检索所有命中，可能增加延迟和上下文用量。")
+                        }
                     }
-                } header: {
-                    Text("演绎方式")
-                } footer: {
+                    .listRowBackground(appearance.surface)
                     if !session.isStandalone {
-                        Text("已读范围止于保存的阅读位置。没有可靠进度时不会额外认定已读内容。受保护的未读片段在阅境增强模式下会作为保密资料发送给模型（纯酒馆模式不注入）。选「只检索已读范围」可排除它们，选「允许参考全书」可让主模型直接使用全书精选原句。数量留空时检索所有命中，可能增加延迟和上下文用量。")
+                        Section {
+                            Picker("原著风向节奏", selection: $horizon.pace) {
+                                ForEach(StoryCanonHorizonPace.allCases, id: \.self) { pace in
+                                    Text(pace.title).tag(pace)
+                                }
+                            }
+                            Text(horizon.pace.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if horizon.pace != .silent {
+                                LabeledContent("当前风向位置") {
+                                    Text(horizon.lastChapterTitle.isEmpty
+                                         ? "第 \(horizon.segmentIndex + 1) 段"
+                                         : "\(horizon.lastChapterTitle) · 第 \(horizon.segmentIndex + 1) 段")
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack(spacing: 12) {
+                                    Button {
+                                        horizon.segmentIndex = max(0, horizon.segmentIndex - 1)
+                                        horizon.turnsWithoutCanonTouch = 0
+                                    } label: {
+                                        Label("回退一段", systemImage: "backward.frame")
+                                            .frame(maxWidth: .infinity, minHeight: 36)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(horizon.segmentIndex == 0)
+                                    Button {
+                                        horizon.segmentIndex += 1
+                                        horizon.turnsWithoutCanonTouch = 0
+                                    } label: {
+                                        Label("推进一段", systemImage: "forward.frame")
+                                            .frame(maxWidth: .infinity, minHeight: 36)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                Toggle("暂停自动推进", isOn: $horizon.paused)
+                            }
+                        } header: {
+                            Text("原著沙盒风向")
+                        } footer: {
+                            Text("风向窗按原文直读切片，不催促主线，只在改写因果、转场或长久未触及原著时动态滑动。原著主角或关键前提若被你改写，依赖旧前提的桥段会自动剥离失效。")
+                        }
+                        .listRowBackground(appearance.surface)
                     }
-                }
-                Section("已经改变的因果") {
-                    TextField("每行记录一处改变", text: $causes, axis: .vertical)
-                        .lineLimit(3...)
-                    LabeledContent("分歧度") {
-                        TextField("数值", value: $draft.level, format: .number)
-                            .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                    Section("已经改变的因果") {
+                        TextField("每行记录一处改变", text: $causes, axis: .vertical)
+                            .lineLimit(3...)
+                        LabeledContent("分歧度") {
+                            TextField("数值", value: $draft.level, format: .number)
+                                .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                        }
                     }
+                    .listRowBackground(appearance.surface)
+                    Section {
+                        TextField("每行一条本局禁止发生的原著桥段或事件", text: $forbidden, axis: .vertical)
+                            .lineLimit(2...)
+                    } header: {
+                        Text("本局禁演清单")
+                    } footer: {
+                        Text("写入清单的桥段会被最高优先级屏蔽，严禁触发或回退到这些原著情节。")
+                    }
+                    .listRowBackground(appearance.surface)
+                    events.listRowBackground(appearance.surface)
+                    plans.listRowBackground(appearance.surface)
+                    Section("将加入阅境增强的内容") {
+                        let preview = StoryCanonTimeline.buildPromptBlock(from: prepared)
+                        Text(preview.isEmpty ? "没有待注入的内容" : preview)
+                            .font(.footnote).textSelection(.enabled)
+                    }
+                    .listRowBackground(appearance.surface)
                 }
-                events
-                plans
-                Section("将加入阅境增强的内容") {
-                    let preview = StoryCanonTimeline.buildPromptBlock(from: prepared)
-                    Text(preview.isEmpty ? "没有待注入的内容" : preview)
-                        .font(.footnote).textSelection(.enabled)
+                .storyToolSurface(appearance)
+                .navigationTitle("分歧与后续事件")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) { Button("保存", action: save) }
                 }
             }
-            .navigationTitle("分歧与后续事件")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存", action: save) }
-            }
+            .storySheetChrome(appearance)
         }
     }
 
@@ -103,6 +178,7 @@ struct StoryCanonTimelineEditor: View {
                         Text("待发生").tag(StoryCanonEventStatus.pending)
                         Text("已发生").tag(StoryCanonEventStatus.triggered)
                         Text("已改写").tag(StoryCanonEventStatus.altered)
+                        Text("已失效").tag(StoryCanonEventStatus.invalidated)
                     }
                     .pickerStyle(.segmented)
                     TextField("前提、改写原因或后续影响", text: $event.note, axis: .vertical)
@@ -180,7 +256,10 @@ struct StoryBranchComparisonView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let comparison { contents(comparison) }
+                if let comparison {
+                    contents(comparison)
+                        .storyAutoToolSurface()
+                }
                 else if failed { Text("无法读取分支记录。").foregroundStyle(.secondary) }
                 else { ProgressView("读取两条时间线…") }
             }
@@ -198,6 +277,7 @@ struct StoryBranchComparisonView: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
     }
 
     private func contents(_ result: StoryBranchComparison) -> some View {

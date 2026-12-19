@@ -54,6 +54,7 @@ struct StoryWorldBookImportReview: View {
                     }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("重新指定世界书归属")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -70,6 +71,7 @@ struct StoryWorldBookImportReview: View {
             }
             .interactiveDismissDisabled(busy)
         }
+        .storyAutoSheetChrome()
     }
 
     private func save() {

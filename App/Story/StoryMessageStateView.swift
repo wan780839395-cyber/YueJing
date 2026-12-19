@@ -80,6 +80,7 @@ struct StoryMessageStateView: View {
                 }
                 if let errorText { Text(errorText).font(.callout).foregroundStyle(.secondary) }
             }
+            .storyToolSurface(appearance)
             .navigationTitle("第 \(turn.sequence) 幕 · 行动与状态")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

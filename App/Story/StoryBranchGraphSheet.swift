@@ -57,6 +57,7 @@ struct StoryBranchGraphSheet: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
         .task(id: currentSession.id) {
             await loadBranchTree()
         }

@@ -211,6 +211,9 @@ struct StoryPortraitStudioSheet: View {
             .storyKeyboardDismissible()
             .navigationTitle("定妆室")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
@@ -228,6 +231,7 @@ struct StoryPortraitStudioSheet: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.portraits.studio")
     }
 

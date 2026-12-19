@@ -83,7 +83,7 @@ struct StoryAutomaticDisclosure {
         for key in ["summary", "stateAnchor"] {
             if let value = result[key], !permits(value) { result.removeValue(forKey:key) }
         }
-        for key in ["entries", "continuityFacts", "visualUpdates"] {
+        for key in ["entries", "continuityFacts", "visualUpdates", "alteredCanon"] {
             if let rows = result[key] as? [Any] { result[key] = rows.filter(permits) }
         }
         return result.isEmpty ? nil : result

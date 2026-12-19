@@ -239,6 +239,8 @@ private struct StoryPersonMergeSheet: View {
     @ObservedObject var model: StoryPeopleModel
     let onMerged: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTargetID: UUID?
+    @State private var useSourceName = false
     @State private var error: String?
 
     private var targets: [StoryCharacterVisualSheet] {
@@ -247,30 +249,43 @@ private struct StoryPersonMergeSheet: View {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private var selectedTarget: StoryCharacterVisualSheet? {
+        guard let selectedTargetID else { return nil }
+        return targets.first { $0.id == selectedTargetID }
+    }
+
+    private var preferredName: String? {
+        guard let target = selectedTarget else { return nil }
+        return useSourceName ? page.sheet.name : target.name
+    }
+
+    private func defaultUseSourceName(for target: StoryCharacterVisualSheet) -> Bool {
+        // Automatically prefer the revealed real name (`firstPublicTitle == nil`) over an unnamed title.
+        page.sheet.firstPublicTitle == nil && target.firstPublicTitle != nil
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    Text("将「\(page.sheet.name)」并入下方选中的角色档案。原名会保留为别名，空缺资料与经历会自动补充，且不会覆盖目标角色已锁定的字段。")
+                    Text("将「\(page.sheet.name)」并入下方选中的角色档案。另一方的称呼会自动保留为别名，较丰富的外观与经历会合并补充，且不会覆盖目标角色已锁定的字段。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                .listRowBackground(model.appearance.surface)
                 if let error {
                     Section {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
+                    .listRowBackground(model.appearance.surface)
                 }
                 Section("选择目标角色") {
                     ForEach(targets) { target in
+                        let isSelected = selectedTargetID == target.id
                         Button {
-                            Task { @MainActor in
-                                do {
-                                    try await model.merge(sourceID: page.id, into: target.id)
-                                    onMerged()
-                                } catch {
-                                    self.error = StoryPeopleModel.message(for: error)
-                                }
-                            }
+                            selectedTargetID = target.id
+                            useSourceName = defaultUseSourceName(for: target)
+                            error = nil
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -282,15 +297,48 @@ private struct StoryPersonMergeSheet: View {
                                     }
                                 }
                                 Spacer()
-                                Image(systemName: "arrow.triangle.merge")
-                                    .foregroundStyle(model.appearance.accent)
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? model.appearance.accent : .secondary)
                             }
                             .frame(minHeight: 44)
                         }
                         .disabled(model.saving)
                     }
                 }
+                .listRowBackground(model.appearance.surface)
+                if let target = selectedTarget {
+                    let finalName = useSourceName ? page.sheet.name : target.name
+                    let aliasName = useSourceName ? target.name : page.sheet.name
+                    Section("合并后保留主名称") {
+                        Picker("主名称", selection: $useSourceName) {
+                            Text(target.name).tag(false)
+                            Text(page.sheet.name).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        Text("合并后档案主名将定为「\(finalName)」，「\(aliasName)」会保留为别名。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { @MainActor in
+                                do {
+                                    try await model.merge(sourceID: page.id, into: target.id, preferredName: preferredName)
+                                    onMerged()
+                                } catch {
+                                    self.error = StoryPeopleModel.message(for: error)
+                                }
+                            }
+                        } label: {
+                            Label("确认合并为「\(finalName)」", systemImage: "arrow.triangle.merge")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.saving)
+                    }
+                    .listRowBackground(model.appearance.surface)
+                }
             }
+            .storyToolSurface(model.appearance)
             .navigationTitle("合并重复角色")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -299,7 +347,7 @@ private struct StoryPersonMergeSheet: View {
                 }
             }
         }
-        .tint(model.appearance.accent)
+        .storySheetChrome(model.appearance)
     }
 }
 

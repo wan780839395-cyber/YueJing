@@ -132,6 +132,271 @@ extension LibraryService {
         try await scanBookSnippets(for: keywords, book: book, maxSnippets: maxSnippets, opening: nil).map(\.text)
     }
 
+    /// Reads a fixed-budget verbatim slice from the managed book for the Living Canon Sandbox horizon window,
+    /// without opening a reading session or modifying reading progress.
+    public func canonHorizonWindow(
+        for session: StorySession,
+        state: StoryCanonHorizonState,
+        settings: StoryReferenceSettings = .init()
+    ) async throws -> StoryCanonHorizonWindow? {
+        try Task.checkCancellation()
+        guard !session.isStandalone, !session.isPureTavern,
+              state.pace != .silent, settings.scope != .openingOnly,
+              let book = try await store.book(id: session.bookID),
+              book.versionID == session.versionID else { return nil }
+        let segmentUTF16 = 1_800
+        let upcomingUTF16 = 850
+        let needsProgress = settings.scope != .unrestricted
+        switch book.format {
+        case .txt:
+            let anchor = needsProgress ? try await store.storyReadingAnchor(for: book) : nil
+            if settings.scope == .throughReading && anchor == nil { return nil }
+            let budget = try ReaderStoragePolicy.budget()
+            let source = try await openDerivedBook(id: book.id, budget: budget, rebuildIfNeeded: true)
+            do {
+                guard source.metadata.versionID == book.versionID else { throw LibraryError.changedFile }
+                let total = source.metadata.utf16Count
+                var readEnd = needsProgress ? 0 : total
+                if let anchor, anchor.rawByteOffset >= source.metadata.bomByteCount {
+                    do {
+                        let offset = try await source.utf16Offset(for: RawByteOffset(anchor.rawByteOffset)).value
+                        readEnd = try await source.composedStart(at: offset)
+                    } catch TXTError.invalidByteBoundary {
+                        readEnd = 0
+                    }
+                }
+                let availableEnd = settings.scope == .throughReading ? readEnd : total
+                guard availableEnd > 0 else {
+                    await source.close()
+                    return nil
+                }
+                var baseOffset = 0
+                if let choice = session.profile?.cast?.openingChapter,
+                   choice.bookID == book.id, choice.versionID == book.versionID,
+                   choice.index >= 0, choice.index < source.metadata.chapterCount,
+                   let chapter = try await source.chapters(start: choice.index, limit: 1).first,
+                   chapter.id == choice.sourceID {
+                    let chapterStart = chapter.utf16Range.location.value
+                    if chapterStart < availableEnd {
+                        baseOffset = chapterStart
+                    }
+                }
+                let openingLen = session.opening.utf16.count
+                if openingLen > 400, availableEnd - baseOffset > openingLen + 600 {
+                    // Advance past the frozen opening excerpt (leaving ~180 UTF-16 overlap for continuity)
+                    // so Segment 0 immediately surfaces what unfolds right after the opening scene.
+                    let skip = max(0, openingLen - 180)
+                    if baseOffset + skip < availableEnd - 400 {
+                        baseOffset += skip
+                    }
+                }
+                let effectiveSpan = max(1, availableEnd - baseOffset)
+                let totalSegments = max(1, (effectiveSpan + segmentUTF16 - 1) / segmentUTF16)
+                let clampedSegment = min(max(0, state.segmentIndex), totalSegments - 1)
+                let rawStart = min(baseOffset + clampedSegment * segmentUTF16, max(0, availableEnd - 1))
+                let start = try await source.composedStart(at: rawStart)
+                let maxSpan = max(1, min(budget.maximumReadUTF16, availableEnd - start))
+                let rawCurrentEnd = min(availableEnd, start + min(segmentUTF16, maxSpan))
+                let snappedCurrentEnd = try await source.composedStart(at: rawCurrentEnd)
+                let currentEnd = snappedCurrentEnd > start ? min(availableEnd, snappedCurrentEnd) : rawCurrentEnd
+                let currentText = try await source.text(in: UTF16Range(location: UTF16Offset(start), length: currentEnd - start)).text
+                var upcomingText = ""
+                if currentEnd < availableEnd {
+                    let upSpan = max(0, min(upcomingUTF16, min(budget.maximumReadUTF16, availableEnd - currentEnd)))
+                    if upSpan > 0 {
+                        let rawUpEnd = min(availableEnd, currentEnd + upSpan)
+                        let upEnd = try await source.composedStart(at: rawUpEnd)
+                        if upEnd > currentEnd {
+                            upcomingText = try await source.text(in: UTF16Range(location: UTF16Offset(currentEnd), length: upEnd - currentEnd)).text
+                        }
+                    }
+                }
+                let chapterCount = source.metadata.chapterCount
+                var chapterIndex = 0
+                var chapterTitle = ""
+                var nearbyTitles: [String] = []
+                if chapterCount > 0 {
+                    var low = 0
+                    var high = chapterCount - 1
+                    var found = 0
+                    while low <= high {
+                        try Task.checkCancellation()
+                        let mid = (low + high) / 2
+                        if let chapter = try await source.chapters(start: mid, limit: 1).first {
+                            let cStart = chapter.utf16Range.location.value
+                            let cEnd = chapter.utf16Range.end.value
+                            if start < cStart {
+                                high = mid - 1
+                            } else if start >= cEnd {
+                                found = mid
+                                low = mid + 1
+                            } else {
+                                found = mid
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    chapterIndex = found
+                    let windowStart = max(0, found - 1)
+                    let fetchLimit = min(5, max(1, chapterCount - windowStart))
+                    let chapters = try await source.chapters(start: windowStart, limit: fetchLimit)
+                    let localOffset = found - windowStart
+                    if chapters.indices.contains(localOffset) {
+                        chapterTitle = chapters[localOffset].title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    }
+                    nearbyTitles = chapters.compactMap { $0.title?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                }
+                await source.close()
+                let cleanedCurrent = Self.trimHorizonSlice(currentText)
+                guard !cleanedCurrent.isEmpty else { return nil }
+                let cleanedUpcoming = Self.trimHorizonSlice(upcomingText)
+                let guarded = settings.scope == .guarded && (currentEnd > readEnd || (!cleanedUpcoming.isEmpty && min(availableEnd, currentEnd + upcomingUTF16) > readEnd))
+                return StoryCanonHorizonWindow(
+                    chapterIndex: chapterIndex,
+                    totalChapters: max(1, chapterCount),
+                    segmentIndex: clampedSegment,
+                    totalSegments: totalSegments,
+                    chapterTitle: chapterTitle,
+                    currentExcerpt: cleanedCurrent,
+                    upcomingExcerpt: cleanedUpcoming,
+                    nearbyChapterTitles: nearbyTitles,
+                    spoilerGuarded: guarded
+                )
+            } catch {
+                await source.close()
+                throw error
+            }
+        case .epub:
+            let url = try await store.epubFileURL(bookID: book.id)
+            guard try EPUBResourceStore.sourceDigest(url) == book.id else { throw LibraryError.changedFile }
+            let snapshot = try await store.storedEPUBSnapshot(bookID: book.id)
+            guard snapshot.package.versionID == book.versionID else { throw LibraryError.changedFile }
+            let position: EPUBReadingPosition?
+            do { position = needsProgress ? try await store.storyReadingEPUBPosition(in: snapshot.package) : nil }
+            catch EPUBError.invalidPosition { position = nil }
+            let currentSpine = position.flatMap { snapshot.package.spine.firstIndex(of: $0.path) }
+            if settings.scope == .throughReading && currentSpine == nil { return nil }
+            let spinePaths = snapshot.package.spine
+            guard !spinePaths.isEmpty else { return nil }
+            let navByPath = Dictionary(snapshot.package.navigation.map { ($0.path, $0.title) }, uniquingKeysWith: { first, _ in first })
+            var pieces: [(spineIndex: Int, path: String, title: String, text: String, readLimit: Int, startOffset: Int)] = []
+            var totalUTF16 = 0
+            for (idx, path) in spinePaths.enumerated() {
+                try Task.checkCancellation()
+                if settings.scope == .throughReading, idx > (currentSpine ?? -1) { break }
+                guard let nodes = try snapshot.package.nodes(at: path), !nodes.isEmpty else { continue }
+                var text = nodes.joined(separator: "\n")
+                let readLimit: Int
+                if !needsProgress || idx < (currentSpine ?? -1) {
+                    readLimit = text.utf16.count
+                } else if let position, idx == currentSpine {
+                    readLimit = min(text.utf16.count, nodes.prefix(position.node).reduce(position.utf16Offset) { $0 + $1.utf16.count + 1 })
+                } else {
+                    readLimit = 0
+                }
+                if settings.scope == .throughReading && readLimit < text.utf16.count {
+                    let endIdx = String.Index(utf16Offset: readLimit, in: text)
+                    text = String(text[..<endIdx])
+                }
+                guard !text.isEmpty else { continue }
+                let title = navByPath[path]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                pieces.append((idx, path, title, text, readLimit, totalUTF16))
+                totalUTF16 += text.utf16.count + 1
+            }
+            guard totalUTF16 > 0 else { return nil }
+            var baseOffset = 0
+            if let choice = session.profile?.cast?.openingChapter,
+               choice.bookID == book.id, choice.versionID == book.versionID {
+                let matchingNav = snapshot.package.navigation.first { $0.id == choice.sourceID }
+                if let matchedPiece = pieces.first(where: { piece in
+                    if let matchingNav { return piece.path == matchingNav.path }
+                    return piece.spineIndex == choice.index
+                }) {
+                    baseOffset = matchedPiece.startOffset
+                }
+            }
+            let openingLen = session.opening.utf16.count
+            if openingLen > 400, totalUTF16 - baseOffset > openingLen + 600 {
+                let skip = max(0, openingLen - 180)
+                if baseOffset + skip < totalUTF16 - 400 {
+                    baseOffset += skip
+                }
+            }
+            let effectiveSpan = max(1, totalUTF16 - baseOffset)
+            let totalSegments = max(1, (effectiveSpan + segmentUTF16 - 1) / segmentUTF16)
+            let clampedSegment = min(max(0, state.segmentIndex), totalSegments - 1)
+            let targetStart = baseOffset + clampedSegment * segmentUTF16
+            let targetCurrentEnd = min(totalUTF16, targetStart + segmentUTF16)
+            let targetUpcomingEnd = min(totalUTF16, targetCurrentEnd + upcomingUTF16)
+
+            var currentParts: [String] = []
+            var upcomingParts: [String] = []
+            var cursor = 0
+            var matchedPieceIndex = 0
+            var spoilerGuarded = false
+            for (pieceIdx, piece) in pieces.enumerated() {
+                let len = piece.text.utf16.count
+                let pieceEnd = cursor + len
+                if pieceEnd > targetStart && cursor < targetCurrentEnd {
+                    if currentParts.isEmpty { matchedPieceIndex = pieceIdx }
+                    let localStart = max(0, targetStart - cursor)
+                    let localEnd = min(len, targetCurrentEnd - cursor)
+                    if localEnd > localStart {
+                        let sIdx = String.Index(utf16Offset: localStart, in: piece.text)
+                        let eIdx = String.Index(utf16Offset: localEnd, in: piece.text)
+                        currentParts.append(String(piece.text[sIdx..<eIdx]))
+                        if settings.scope == .guarded && localEnd > piece.readLimit { spoilerGuarded = true }
+                    }
+                }
+                if pieceEnd > targetCurrentEnd && cursor < targetUpcomingEnd {
+                    let localStart = max(0, targetCurrentEnd - cursor)
+                    let localEnd = min(len, targetUpcomingEnd - cursor)
+                    if localEnd > localStart {
+                        let sIdx = String.Index(utf16Offset: localStart, in: piece.text)
+                        let eIdx = String.Index(utf16Offset: localEnd, in: piece.text)
+                        upcomingParts.append(String(piece.text[sIdx..<eIdx]))
+                        if settings.scope == .guarded && localEnd > piece.readLimit { spoilerGuarded = true }
+                    }
+                }
+                cursor = pieceEnd + 1
+                if cursor >= targetUpcomingEnd { break }
+            }
+            let currentText = Self.trimHorizonSlice(currentParts.joined(separator: "\n"))
+            guard !currentText.isEmpty else { return nil }
+            let upcomingText = Self.trimHorizonSlice(upcomingParts.joined(separator: "\n"))
+            let matchedPiece = pieces[matchedPieceIndex]
+            let nearbyStart = max(0, matchedPieceIndex - 1)
+            let nearbyEnd = min(pieces.count, nearbyStart + 5)
+            let nearbyTitles = pieces[nearbyStart..<nearbyEnd].map(\.title).filter { !$0.isEmpty }
+            return StoryCanonHorizonWindow(
+                chapterIndex: matchedPiece.spineIndex,
+                totalChapters: spinePaths.count,
+                segmentIndex: clampedSegment,
+                totalSegments: totalSegments,
+                chapterTitle: matchedPiece.title,
+                currentExcerpt: currentText,
+                upcomingExcerpt: upcomingText,
+                nearbyChapterTitles: nearbyTitles,
+                spoilerGuarded: spoilerGuarded
+            )
+        }
+    }
+
+    private static func trimHorizonSlice(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        // Keep intact paragraphs where possible without over-trimming short slices.
+        if trimmed.count > 400, let lastBreak = trimmed.lastIndex(where: \.isNewline) {
+            let candidate = String(trimmed[..<lastBreak]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.count >= trimmed.count - 120 && candidate.count >= 200 {
+                return candidate
+            }
+        }
+        return trimmed
+    }
+
     private struct ScoredBookSnippet: Sendable {
         let snippet: StoryBookSnippet
         let primaryKeywordIndex: Int

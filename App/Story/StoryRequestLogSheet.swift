@@ -94,6 +94,7 @@ struct StoryRequestLogSheet: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
         .onAppear {
             onlyCurrentSession = (sessionID != nil)
         }

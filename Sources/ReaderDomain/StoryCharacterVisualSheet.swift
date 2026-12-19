@@ -165,7 +165,7 @@ public struct StoryCharacterVisualSheet: Identifiable, Codable, Equatable, Senda
     var sceneIdentityKey: String?
     /// Only the first public title of a story-discovered person. A verified
     /// name reveal keeps it as an alias. A manual rename clears the link.
-    var firstPublicTitle: String?
+    public internal(set) var firstPublicTitle: String?
     /// Byte position in the original public scene, independent of the card display order.
     public internal(set) var firstSeenOffset: Int?
     /// Core recognizable identity (ethnicity/face/hair/eyes/permanent marks). Always kept consistent across scenes.
@@ -967,12 +967,35 @@ public enum StoryCharacterVisualStore {
         return result
     }
 
+    private static func resolvedIndex(for change: PreparedUpdate, in list: [StoryCharacterVisualSheet]) -> Int? {
+        let name = change.value.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let direct = StoryPeople.uniqueIndex(id: change.requiredID, name: name, in: list) {
+            return direct
+        }
+        guard change.requiredID == nil, !change.value.aliases.isEmpty else { return nil }
+        let nameKey = StoryPeople.key(name)
+        let aliasKeys = Set(change.value.aliases.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
+        guard !aliasKeys.isEmpty else { return nil }
+        let matches = list.indices.filter { idx in
+            let sheet = list[idx]
+            guard sheet.dossier.isKnown, !sheet.dossier.isArchived || sheet.dossier.isMinorTransient else { return false }
+            if sheet.isProtagonist && change.value.isProtagonist != true { return false }
+            return aliasKeys.contains { StoryPeople.matches($0, sheet) }
+        }
+        guard matches.count == 1, let matchedIndex = matches.first else { return nil }
+        let matchedID = list[matchedIndex].id
+        let nameOwnedByOther = !nameKey.isEmpty && list.contains {
+            $0.id != matchedID && StoryPeople.matches(nameKey, $0)
+        }
+        return nameOwnedByOther ? nil : matchedIndex
+    }
+
     /// Compute the same branch-local intent for the live write and for accepted
     /// analysis snapshots. Notification must not be the step that changes storage.
     static func applyForPublication(_ change: inout PreparedUpdate, to list: inout [StoryCharacterVisualSheet],
                                     shifts: inout [StoryFavorabilityShiftSignal], effectiveTurnIndex: Int?,
                                     sessionID: UUID, defaults: UserDefaults) -> (id: UUID, pending: Bool)? {
-        let previous = StoryPeople.uniqueIndex(id: change.requiredID, name: change.value.name, in: list).map { list[$0] }
+        let previous = resolvedIndex(for: change, in: list).map { list[$0] }
         guard let id = apply(change, to: &list, shifts: &shifts, effectiveTurnIndex: effectiveTurnIndex) else { return nil }
         guard let index = list.firstIndex(where: { $0.id == id }), list[index].canStartFirstPortrait,
               previous == nil || (previous?.hasPortraitBasics() == false && list[index].hasPortraitBasics()),
@@ -1004,13 +1027,25 @@ public enum StoryCharacterVisualStore {
             return turnSequence.map { "第\($0)幕：\(reason)" } ?? reason
         }()
 
-        let index = StoryPeople.uniqueIndex(id: change.requiredID, name: name, in: list)
+        let index = resolvedIndex(for: change, in: list)
         if index == nil, list.contains(where: { $0.matchTerms.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }) { return nil }
         var current = index.map { list[$0] } ?? StoryCharacterVisualSheet(id: change.insertionID, name: name, isProtagonist: update.isProtagonist ?? false)
         if let required = change.requiredID, current.id != required { return nil }
         if index == nil { current.personaOwnerID = change.personaOwnerID }
         let turn = turnSequence ?? current.effectiveTurnIndex
         guard current.dossier.isKnown, turn >= current.effectiveTurnIndex else { return nil }
+        if index != nil, !current.isProtagonist, !current.dossier.isLocked(.identity),
+           current.sceneIdentityKey == nil, current.firstPublicTitle != nil,
+           StoryPeople.key(current.name) != StoryPeople.key(name) {
+            let priorName = current.name
+            current.aliases.removeAll { StoryPeople.key($0) == StoryPeople.key(name) }
+            if !priorName.isEmpty && !current.aliases.contains(where: { StoryPeople.key($0) == StoryPeople.key(priorName) }) {
+                current.aliases.append(priorName)
+            }
+            current.name = name
+            current.firstPublicTitle = nil
+            current.dossier.remember(turn: turn, origin: .story, changes: ["姓名揭示 · " + name], reason: formattedNote)
+        }
         let details = StoryAppearance.facets(in: cleanAppearance).merging(update.fields) { _, explicit in explicit }
         for (key, value) in details {
             guard let field = StoryPersonField(rawValue: key) else { continue }
@@ -1054,18 +1089,24 @@ public enum StoryCharacterVisualStore {
 
     @discardableResult
     public static func mergePerson(sessionID: UUID, sourceID: UUID, into targetID: UUID,
+                                   preferredName: String? = nil,
                                    turn: Int, defaults: UserDefaults = .standard) throws -> StoryCharacterVisualSheet {
-        let merged = try lock.withLock {
+        let (merged, oldNames): (StoryCharacterVisualSheet, [String]) = try lock.withLock {
             let key = storageKey(for: sessionID)
             var list = try editableList(sessionID: sessionID, defaults: defaults)
-            guard let result = StoryPeople.merge(sourceID: sourceID, into: targetID, turn: turn, in: &list) else {
+            let capturedNames = [
+                list.first(where: { $0.id == sourceID })?.name,
+                list.first(where: { $0.id == targetID })?.name
+            ].compactMap { $0 }
+            guard let result = StoryPeople.merge(sourceID: sourceID, into: targetID, preferredName: preferredName, turn: turn, in: &list) else {
                 throw EditFailure.changed
             }
             let portraitKey = PortraitKey(session: sessionID, character: sourceID)
             if reservations.active[portraitKey] != nil { reservations.active[portraitKey] = "" }
             StoryTurnHistory.save(list, key: key, turn: \.effectiveTurnIndex, defaults: defaults)
-            return result
+            return (result, capturedNames)
         }
+        StoryContinuityLedgerStore.renameCharacter(from: oldNames, to: merged.name, sessionID: sessionID, defaults: defaults)
         postChanges(sessionID: sessionID, ids: [sourceID, targetID], candidates: [], defaults: defaults)
         return merged
     }

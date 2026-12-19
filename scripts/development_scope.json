@@ -8,48 +8,36 @@
   "total_timeout_seconds": 1800,
   "cases": [
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "queuedCinemaShotAdoptsSameBodyPortraitInsteadOfFailingStaleAndStillRejectsBodySwap"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "dynamicHorizonToneAndAdvanceRespectEngagementLocationIdlePauseAndSilent"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "castIndexingBarrierCoordinatesDownstreamWaitersWithoutDeadlock"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "canonHorizonWindowSlicesLocalTXTAndEPUBAndEnforcesScopeBoundaries"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "chineseCinemaPromptsAnchorWorldviewInjectUnportraitedDossiersAndEmitZeroEnglishBoilerplate"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "canonSandboxPromptInjectsMapCardHorizonShellStrippingDeceasedAndForbiddenWithPresetAndPureIsolation"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "referenceUploadPreparationPreservesSmallAndSyntheticData"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "stageAnalysisPiggybacksAlteredCanonAndHorizonSignalWithZeroExtraRequests"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "supportingCharacterCorePersonaPersistsEveryTurnAgainstOOC"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "visualUpdateAliasMatchUpgradesUnnamedCardInPlaceWithoutDuplicating"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "rationalFateEngineLinksFortunePreventsFixedCyclesAndStripsPresetTrailers"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "castReviewUpgradesUnnamedRealNameEvenWhenDepartingSameTurn"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCBookLaunchKeepsWorldBookCleanWithoutUnboundedScraping"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "characterMergeAutoPromotesRealNamePreservesRicherVisualsAndSyncsStateAnchor"
     },
     {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCRealTimeRetrievalRanksFullParagraphsAcrossMultipleEntitiesAndAvoidsOpeningRepeat"
-    },
-    {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
-    },
-    {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCDistillStrictStripsThinkingBlocksFiltersGenericTriggersAndSurfacesInvalidOutput"
-    },
-    {
-      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
-      "name": "blockCCanonCharacterAlignmentAttachesBookReferenceAndPreservesBranchPrecedence"
+      "file": "ReaderDomainTests/StoryBuild80RegressionTests.swift",
+      "name": "canonSandboxDeduplicatesTimelineSnippetsAlignsOpeningChapterAndSynergizesPresetBackgroundTag"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
@@ -57,27 +45,31 @@
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "txtProgressRoutesOnlyMatchedExcerptsThroughCurrentChapter"
+      "name": "defaultContinuationSendsGuardedExcerptsWithoutTheRestOfTheBook"
     },
     {
       "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "startStorySeedsLocalOutlineAndDistinctRoleAndPremiseFacts"
+      "name": "epubFactMissLeavesRequestMessagesUnchanged"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "explicitDistillationParsesModelRowsAndFallsBackToDistinctSnippets"
+      "file": "ReaderDomainTests/StoryBookConnectionTests.swift",
+      "name": "chapterAttachmentForksInPlaceInHistoryWithoutChangingSourceOrProgress"
     },
     {
-      "file": "ReaderDomainTests/StoryCinemaTests.swift",
-      "name": "referenceImageUsesStandardMultipartEditsAndFallsBackToJSONOn404"
+      "file": "ReaderDomainTests/StoryStageAnalysisTests.swift",
+      "name": "stageNeverExportsHiddenContentOrConvertsPrivateResults"
     },
     {
-      "file": "ReaderDomainTests/StoryAutomaticAssistanceTests.swift",
-      "name": "manualSceneCastRescanWorksOnPrologueAndLaterTurnsWithoutOverwritingLockedOrPortraits"
+      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
+      "name": "threeLayerAutoDepartureTransitionsAwayAndProtectsProtagonistAndTravellingPartner"
     },
     {
-      "file": "YueJingHostTests/InteractionPerformanceTests.swift",
-      "name": "portraitQueueKeepsAppearanceOrderAcrossFailureAndOverlappingEdits"
+      "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
+      "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
+    },
+    {
+      "file": "YueJingHostTests/StorySettingsPerformanceTests.swift",
+      "name": "settingsPresentationStaysLocalAndDeliversOneDismissal"
     }
   ]
 }

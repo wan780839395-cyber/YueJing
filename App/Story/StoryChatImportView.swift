@@ -70,12 +70,14 @@ struct StoryChatImportView: View {
                     }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("导入酒馆聊天")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { work?.cancel(); dismiss() } }
             }
         }
+        .storyAutoSheetChrome()
         .sheet(item: $picker.pickerAttempt, onDismiss: { picker.handleSheetDismissed() }) { attempt in
             StoryDocumentFilePicker(attempt: attempt, coordinator: picker.coordinator(for: attempt))
         }

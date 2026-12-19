@@ -56,11 +56,15 @@ struct StorySettingIcon: View {
 extension View {
     @MainActor func storyToolSurface(_ appearance: LibraryAppearance) -> some View {
         scrollContentBackground(.hidden)
-            .background(appearance.page.ignoresSafeArea())
+            .background {
+                appearance.page.ignoresSafeArea()
+                StoryPaperSurface(dark: appearance.isDarkSurface, tint: appearance.accent).ignoresSafeArea()
+            }
             .tint(appearance.accent)
             .toolbarBackground(appearance.page, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
+            .scrollDismissesKeyboard(.interactively)
     }
 }
 

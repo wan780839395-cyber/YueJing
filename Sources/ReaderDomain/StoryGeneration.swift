@@ -317,6 +317,8 @@ public struct StoryGenerationDraft: Identifiable, Sendable {
     public internal(set) var usesInlineCinema = false
     var automaticEnvironment: StoryAutomaticEnvironment = .live
     var automaticWorldSettings: StoryWorldSettings? = nil
+    var canonHorizonWindow: StoryCanonHorizonWindow? = nil
+    var canonDeconstructionRoles: [String] = []
     public var projectedPlayerMessage: Bool { hookWrite?.browserEvents == true && hookWrite?.pendingUser != nil }
     public var currentPlayerInput: String { generationType == .continue ? "" : action }
     public var writesTurn: Bool { generationType != .impersonate && generationType != .quiet }
@@ -376,7 +378,9 @@ enum StoryGenerationBuilder {
                         continuityFacts: [StoryContinuityFact] = [],
                         stateAnchor: StoryStateAnchor? = nil,
                         visualSheets: [StoryCharacterVisualSheet] = [],
-                        worldVisualProfile: StoryWorldVisualProfile? = nil, diceRuling: StoryFateDiceRollResult? = nil) throws -> StoryGenerationDraft {
+                        worldVisualProfile: StoryWorldVisualProfile? = nil, diceRuling: StoryFateDiceRollResult? = nil,
+                        canonHorizon: StoryCanonHorizonWindow? = nil,
+                        canonDeconstruction: StoryWorldDeconstructionResult? = nil) throws -> StoryGenerationDraft {
         var session = session
         session.isPlayerImpersonation = tavern.generationType == .impersonate
         let turns = session.heardTurns(turns)
@@ -458,7 +462,17 @@ enum StoryGenerationBuilder {
             guard let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw StoryGenerationError.unsupported }
             external = definitions
         }
-        let snippets = pure ? [] : (bookSnippets ?? [])
+        let rawSnippets = pure ? [] : (bookSnippets ?? [])
+        let horizonCorpus: String = {
+            guard !pure, !transient, !session.isStandalone, let canonHorizon else { return "" }
+            return canonHorizon.currentExcerpt + "\n" + canonHorizon.upcomingExcerpt
+        }()
+        let snippets: [StoryBookSnippet] = horizonCorpus.isEmpty
+            ? rawSnippets
+            : rawSnippets.filter { snippet in
+                let trimmed = snippet.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty || !horizonCorpus.contains(trimmed)
+            }
         let unread = snippets.filter(\.spoilerGuard).map(\.text)
         let hits = tavern.frozenWorldInfo?.hits ?? worldBook.references(turns: turns, action: action,
                                         context: .init(session: session, generationType: tavern.generationType, presetEntries: triggered),
@@ -637,9 +651,56 @@ enum StoryGenerationBuilder {
             """
             notes.append(taggedContext(StoryModelMessage(role: "system", content: ([guidance] + guarded).joined(separator: "\n")).attributed(.worldBook), depth: 4))
         }
+        let hasActiveHorizon = !pure && !transient && !session.isStandalone && canonHorizon != nil
         if !pure, let profile = tavern.divergenceProfile {
-            let block = StoryCanonTimeline.buildPromptBlock(from: profile)
+            let block = StoryCanonTimeline.buildPromptBlock(from: profile, omitSandboxDuplicatedFacts: hasActiveHorizon)
             if !block.isEmpty { notes.append(taggedContext(StoryModelMessage(role: "system", content: block).attributed(.continuity), depth: 4)) }
+        }
+        if !pure, !transient, !session.isStandalone {
+            let knownCastNames = Set(
+                visualSheets
+                    .filter { $0.dossier.isKnown }
+                    .flatMap { [$0.name] + $0.aliases }
+            )
+            if !turns.isEmpty || tavern.divergenceProfile?.horizon != nil || canonHorizon != nil {
+                let mapCard = StoryCanonSandbox.buildMapCard(
+                    bookTitle: session.bookTitle,
+                    deconstruction: canonDeconstruction,
+                    nearbyChapterTitles: canonHorizon?.nearbyChapterTitles ?? [],
+                    knownCastNames: knownCastNames
+                )
+                if !mapCard.isEmpty {
+                    notes.append(taggedContext(StoryModelMessage(role: "system", content: mapCard).attributed(.continuity), depth: 4))
+                }
+            }
+            if let canonHorizon {
+                let profile = tavern.divergenceProfile ?? .init()
+                let horizonState = profile.effectiveHorizon
+                let locChanged = StoryCanonSandbox.locationChanged(
+                    from: horizonState.lastObservedLocation,
+                    to: stateAnchor?.currentLocation ?? ""
+                )
+                let exploring = StoryCanonSandbox.isActiveExplorationAction(action)
+                let tone = StoryCanonSandbox.effectiveTone(
+                    state: horizonState,
+                    locationChanged: locChanged,
+                    activeExploration: exploring
+                )
+                let deceasedCanonNames = visualSheets
+                    .filter { !$0.isProtagonist && $0.dossier.isKnown && $0.dossier.life == .deceased }
+                    .map(\.name)
+                let presetUsesBackgroundTag = definitions.contains { $0.localizedCaseInsensitiveContains("<background>") }
+                let horizonBlock = StoryCanonSandbox.buildHorizonPromptBlock(
+                    window: canonHorizon,
+                    profile: profile,
+                    tone: tone,
+                    deceasedCanonNames: deceasedCanonNames,
+                    presetUsesBackgroundTag: presetUsesBackgroundTag
+                )
+                if !horizonBlock.isEmpty {
+                    notes.append(taggedContext(StoryModelMessage(role: "system", content: horizonBlock).attributed(.continuity), depth: 4))
+                }
+            }
         }
         let continuityBlock = StoryContinuityLedgerStore.buildPromptBlock(facts: continuityFacts, stateAnchor: stateAnchor)
         let stageCues = mayUseScene ? StoryWorldProcessor.guidance(sessionID: session.id, cursor: tavern.projectedScene?.worldCursor,
@@ -1268,15 +1329,36 @@ extension LibraryService {
             if effective.divergenceProfile == nil { effective.divergenceProfile = scene.divergence }
         } else { playerChoices = nil }
         let snippets: [StoryBookSnippet]?
-        if session.isPureTavern || session.isStandalone { snippets = [] }
-        else {
+        let canonDeconstruction: StoryWorldDeconstructionResult?
+        let canonHorizon: StoryCanonHorizonWindow?
+        if session.isPureTavern || session.isStandalone {
+            snippets = []
+            canonDeconstruction = nil
+            canonHorizon = nil
+        } else {
             let knownEntities = StoryPeople.project(session: session, sheets: StoryCharacterVisualStore.load(sessionID: session.id))
                 .filter { !$0.isProtagonist && $0.dossier.isKnown && !$0.dossier.isArchived && $0.firstPublicTitle == nil }
                 .flatMap { [$0.name] + $0.aliases }
+            let refSettings = effective.divergenceProfile?.references ?? .init()
             snippets = try await continuationBookSnippets(for: session, action: query,
                                                           latestTurn: turns.last(where: { !$0.isSystem }),
-                                                          settings: effective.divergenceProfile?.references ?? .init(),
+                                                          settings: refSettings,
                                                           priorityEntities: knownEntities)
+            canonDeconstruction = StoryWorldDeconstructionCache.load(bookID: session.bookID)
+            let isTransientRequest = tavern.generationType == .quiet || tavern.generationType == .impersonate
+            let shouldLoadHorizon = !isTransientRequest && (!turns.isEmpty || effective.divergenceProfile?.horizon != nil)
+            if shouldLoadHorizon {
+                let horizonState = (effective.divergenceProfile ?? .init()).effectiveHorizon
+                do {
+                    canonHorizon = try await canonHorizonWindow(for: session, state: horizonState, settings: refSettings)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    canonHorizon = nil
+                }
+            } else {
+                canonHorizon = nil
+            }
         }
         // Install the branch snapshot before WORLD_INFO_ACTIVATED. The callback
         // overlays its prompt and script writes onto this scene for this request.
@@ -1312,7 +1394,10 @@ extension LibraryService {
             configuration: configuration, memory: memory, tavern: effective, pluginHost: storyPluginHost,
             vectorReferences: references.map(\.formatted), tavernSummary: summary, bookSnippets: snippets,
             continuityFacts: scene.facts, stateAnchor: scene.anchor, visualSheets: scene.characters,
-            worldVisualProfile: scene.world, diceRuling: diceRuling)
+            worldVisualProfile: scene.world, diceRuling: diceRuling,
+            canonHorizon: canonHorizon, canonDeconstruction: canonDeconstruction)
+        draft.canonHorizonWindow = canonHorizon
+        draft.canonDeconstructionRoles = canonDeconstruction?.canonRoles ?? []
         draft.historyRevision = snapshot.revision
         draft.hearingFrom = tavern.hearingFrom ?? replayedPlayer.flatMap {
             session.heardTurn($0).isHearingProjection ? $0.sequence : nil
@@ -1545,6 +1630,34 @@ extension LibraryService {
         }
         // Never assign whole-branch material to a speaker with narrowed hearing.
         let fullAccess = draft.hearingFrom == nil
+        if fullAccess, draft.writesTurn, draft.continuation == nil,
+           !draft.session.isPureTavern, !draft.session.isStandalone,
+           let horizonWindow = draft.canonHorizonWindow {
+            let currentLocation = StoryContinuityLedgerStore.loadStateAnchor(sessionID: key).currentLocation
+            let canonTouched = StoryCanonSandbox.detectCanonTouch(
+                action: draft.action,
+                narration: prose,
+                window: horizonWindow,
+                canonRoles: draft.canonDeconstructionRoles
+            )
+            StoryDivergenceStore.update(sessionID: key) { profile in
+                let current = profile.effectiveHorizon
+                let locChanged = StoryCanonSandbox.locationChanged(from: current.lastObservedLocation, to: currentLocation)
+                let decision = StoryCanonSandbox.advanceDecision(
+                    state: current,
+                    currentTurn: turn.sequence,
+                    currentLocation: currentLocation,
+                    canonTouched: canonTouched,
+                    locationChanged: locChanged,
+                    stageSignal: nil,
+                    chapterTitle: horizonWindow.chapterTitle,
+                    maxSegmentIndex: max(0, horizonWindow.totalSegments - 1)
+                )
+                guard profile.horizon != decision.nextState else { return false }
+                profile.horizon = decision.nextState
+                return true
+            }
+        }
         await scheduleAutomaticAssistance(owner:draft.session, turn:turn, rules:rules,
             settings:fullAccess ? draft.automaticWorldSettings : nil, fallback:fullAccess ? config : nil,
             environment:draft.automaticEnvironment, completion:automaticCompletion ?? analysisCompletion)

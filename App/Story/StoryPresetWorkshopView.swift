@@ -198,6 +198,7 @@ struct StoryPresetWorkshopView: View {
             cancelAllTasks()
             pickerHandoff.reset()
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.preset.workshop")
     }
 

@@ -88,7 +88,7 @@ public struct StoryBranchComparison: Equatable, Sendable {
         }
         for cause in scene.divergence.alteredCauses { add("改写的因果", cause) }
         for event in scene.divergence.pendingCanonEvents {
-            let status = event.status == .pending ? "待发生" : (event.status == .triggered ? "已发生" : "已改写")
+            let status = event.status.title
             add("\(status) · \(event.chapterTitle)", [event.summary, event.note].filter { !$0.isEmpty }.joined(separator: " · "))
         }
         for plan in scene.divergence.offstageThreads {

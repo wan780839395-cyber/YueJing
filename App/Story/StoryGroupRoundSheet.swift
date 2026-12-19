@@ -90,6 +90,7 @@ struct StoryGroupRoundSheet: View {
                         : "每人发言前分别预览和确认。角色使用独立模型时始终逐条确认。")
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("安排一轮对话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
@@ -101,6 +102,7 @@ struct StoryGroupRoundSheet: View {
                 Text("每条都会向已配置的主模型发送本局上下文，按当前授权执行工具和已开启的任务，可能产生额外费用。")
             }
         }
+        .storyAutoSheetChrome()
     }
 
     private func move(_ id: UUID, _ offset: Int) {

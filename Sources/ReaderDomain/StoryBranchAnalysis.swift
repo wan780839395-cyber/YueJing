@@ -11,13 +11,20 @@ struct StoryAnalysisPublication: Sendable {
     private let proposed: StoryContinuityLedgerDelta?
     private let changes: [StoryCharacterVisualStore.PreparedUpdate]
     private let baseline: StoryStageBaseline?
+    let alteredCanon: [String]
+    let canonHorizonSignal: String?
+    let allowCanonSandbox: Bool
 
     init(destination: Destination, delta: StoryContinuityLedgerDelta?,
-         visuals: [StoryCharacterVisualStore.PreparedUpdate], baseline: StoryStageBaseline? = nil) {
+         visuals: [StoryCharacterVisualStore.PreparedUpdate], baseline: StoryStageBaseline? = nil,
+         alteredCanon: [String] = [], canonHorizonSignal: String? = nil, allowCanonSandbox: Bool = false) {
         self.destination = destination
         self.proposed = delta
         self.changes = visuals
         self.baseline = baseline
+        self.alteredCanon = alteredCanon
+        self.canonHorizonSignal = canonHorizonSignal
+        self.allowCanonSandbox = allowCanonSandbox
     }
 
     // The SQLite writer is serialized with world publication. Check the
@@ -41,6 +48,30 @@ struct StoryAnalysisPublication: Sendable {
         if !updates.isEmpty {
             StoryCharacterVisualStore.mergePrepared(sessionID: sessionID, updates: updates, effectiveTurnIndex: sequence,
                                                     defaults: destination.defaults)
+        }
+        if allowCanonSandbox && (!alteredCanon.isEmpty || canonHorizonSignal != nil) {
+            StoryDivergenceStore.update(sessionID: sessionID, defaults: destination.defaults) { profile in
+                var changed = false
+                if !alteredCanon.isEmpty {
+                    changed = profile.recordAlteredCauses(alteredCanon) || changed
+                }
+                if let signal = canonHorizonSignal {
+                    let current = profile.effectiveHorizon
+                    let decision = StoryCanonSandbox.advanceDecision(
+                        state: current,
+                        currentTurn: sequence,
+                        currentLocation: current.lastObservedLocation,
+                        canonTouched: !alteredCanon.isEmpty,
+                        locationChanged: false,
+                        stageSignal: signal
+                    )
+                    if profile.horizon != decision.nextState {
+                        profile.horizon = decision.nextState
+                        changed = true
+                    }
+                }
+                return changed
+            }
         }
     }
 }
@@ -112,6 +143,8 @@ struct StoryBranchAnalysis: Decodable, Sendable {
     let continuityFacts: [ContinuityItem]?
     let visualUpdates: [VisualUpdateItem]?
     let stateAnchor: AnchorItem?
+    let alteredCanon: [String]?
+    let canonHorizonSignal: String?
 
     static func run(turn: StoryTurn, interval: Int, sessionID: UUID, store: LibraryStore,
                     customPromptTemplate: String?, configuration: StoryModelConfiguration,

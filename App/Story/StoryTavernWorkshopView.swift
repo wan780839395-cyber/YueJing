@@ -660,6 +660,7 @@ struct StoryTavernWorkshopView: View {
             groupToggleTask?.cancel()
             groupToggleTask = nil
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.tavern.workshop")
     }
 

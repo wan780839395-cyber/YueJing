@@ -244,22 +244,82 @@ extension StoryWorldInference {
             else { continue }
             if kind == "group" { accepted = true; continue }
             if kind == "person", data["present"] as? Bool == false {
-                var target: StoryCharacterVisualSheet?
+                var targetIndex: Int?
                 if let key = data["id"] as? String, let id = UUID(uuidString: key),
                    request.knownCast[id] != nil {
-                    target = people.sheets.first(where: { $0.id == id })
+                    targetIndex = people.sheets.firstIndex(where: { $0.id == id })
                 } else if let rawName = data["name"] as? String {
                     let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let key = StoryPeople.key(trimmed)
                     if !key.isEmpty {
-                        let candidates = people.sheets.filter {
-                            request.knownCast[$0.id] != nil && StoryPeople.matches(key, $0)
+                        let candidates = people.sheets.indices.filter {
+                            request.knownCast[people.sheets[$0].id] != nil && StoryPeople.matches(key, people.sheets[$0])
                         }
-                        if candidates.count == 1 { target = candidates.first }
+                        if candidates.count == 1 { targetIndex = candidates.first }
                     }
                 }
-                if let target, departCharacter(target, reason: quote) {
-                    explicitlyDepartedIDs.insert(target.id)
+                if targetIndex == nil, let rawAliases = data["aliases"] as? [String], !rawAliases.isEmpty {
+                    let aliasKeys = Set(rawAliases.map { StoryPeople.key($0) }.filter { !$0.isEmpty })
+                    if !aliasKeys.isEmpty {
+                        let candidates = people.sheets.indices.filter { idx in
+                            request.knownCast[people.sheets[idx].id] != nil && aliasKeys.contains { StoryPeople.matches($0, people.sheets[idx]) }
+                        }
+                        if candidates.count == 1 { targetIndex = candidates.first }
+                    }
+                }
+                if let idx = targetIndex {
+                    var target = people.sheets[idx]
+                    // Even if an unnamed character reveals their real name and leaves in the same turn,
+                    // still upgrade their card name and public fields before applying departure.
+                    if !target.isProtagonist, target.dossier.isKnown, target.dossier.life != .deceased,
+                       target.effectiveTurnIndex <= request.turn,
+                       data["named"] as? Bool == true, let rawName = data["name"] as? String {
+                        let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let validHandle = !newName.isEmpty && newName.count <= 20 && publicText(newName) && StoryPeople.names(newName) == [newName]
+                        let grounded = validHandle && (
+                            quote.contains(newName) || termSharesAnchor(newName, with: quote) ||
+                            request.publicEvidence.contains(where: { $0.contains(newName) }) ||
+                            (!strippedForGrounding(newName).isEmpty && strippedJoined.contains(strippedForGrounding(newName)))
+                        )
+                        let newKey = StoryPeople.key(newName)
+                        let conflictsOther = people.sheets.contains {
+                            $0.id != target.id && (StoryPeople.key($0.name) == newKey || StoryPeople.matches(newKey, $0))
+                        }
+                        let rawAliases = (data["aliases"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        let linksToTarget = target.firstPublicTitle != nil
+                            || rawAliases.contains(where: { StoryPeople.key($0) == StoryPeople.key(target.name) })
+                        if grounded, !reserved.contains(newKey), !conflictsOther,
+                           !target.dossier.isLocked(.identity), target.sceneIdentityKey == nil,
+                           StoryPeople.key(target.name) != newKey, linksToTarget {
+                            let prior = target.name
+                            target.aliases.removeAll { StoryPeople.key($0) == newKey }
+                            if !target.aliases.contains(where: { StoryPeople.key($0) == StoryPeople.key(prior) }) {
+                                target.aliases.append(prior)
+                            }
+                            target.name = newName
+                            target.firstPublicTitle = nil
+                            target.dossier.remember(turn: request.turn, origin: .story, changes: ["姓名揭示 · " + newName], reason: quote)
+                            if target.dossier.isMinorTransient {
+                                target.dossier.significance = .major
+                                target.dossier.isArchived = false
+                                target.dossier.remember(turn: request.turn, origin: .story, changes: ["升格正式人物册"], reason: quote)
+                            }
+                            people.sheets[idx] = target
+                            people.ids.insert(target.id)
+                            present.removeAll { StoryPeople.key($0) == StoryPeople.key(prior) }
+                        }
+                    }
+                    if let rawFields = data["fields"] as? [String: Any], StoryStagePrivacy.visible(rawFields) {
+                        if applyCastFields(rawFields, to: people.sheets[idx], at: idx, quote: quote,
+                                           request: request, people: &people) {
+                            filled.insert(people.sheets[idx].id)
+                            people.ids.insert(people.sheets[idx].id)
+                        }
+                    }
+                    let refreshed = people.sheets[idx]
+                    if departCharacter(refreshed, reason: quote) {
+                        explicitlyDepartedIDs.insert(refreshed.id)
+                    }
                 }
                 accepted = true
                 continue
@@ -387,6 +447,7 @@ extension StoryWorldInference {
                 actor.aliases.removeAll { StoryPeople.key($0) == StoryPeople.key(name) }
                 if !actor.aliases.contains(prior) { actor.aliases.append(prior) }
                 actor.name = name
+                actor.firstPublicTitle = nil
                 actor.dossier.remember(turn: request.turn, origin: .story, changes: ["姓名揭示 · " + name], reason: quote)
                 revealedRealName = true
             }

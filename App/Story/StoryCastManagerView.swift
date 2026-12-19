@@ -46,6 +46,7 @@ struct StoryCastManagerView: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
         .interactiveDismissDisabled(saving != nil)
         .onDisappear { saving?.cancel() }
     }

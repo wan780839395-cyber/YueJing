@@ -10,6 +10,7 @@ extension StoryBranchAnalysis {
         visualUpdates 也可单独记录角色定位 roleTag、备注 notes、印象 favorabilityImpression。好感变化需列明具体事件 favorabilityReason 和 favorabilityTier（hostile/wary/stranger/friendly/trusted/intimate）。
         仅记录本段玩家可知的内容。不要把幕后计划、私密资料、未揭晓的真相或其他任务的材料写入任何字段。标为转述的内容只能按角色听闻描述，不当作已证实的事实。
         更新已有世界书条目时附其 id；新增时省略 id。严禁编造或推翻前文已确立事实；visualUpdates 无变化时返回空数组 []。
+        若本段剧情明显改写了原著重要前提、夺走原著机缘、阻止关键事件或导致原著人物命运巨变，可附可选顶层字段 alteredCanon（字符串数组，每条一句话概括本段新增的已改写因果；已在 knownAlteredCanon 中的不必重复）；若本段已自然收束当前阶段、发生明确转场或当前原著桥段已改写完毕，可附可选顶层字段 canonHorizonSignal（"advance" 或 "hold"，不确定时省略）。
         """
 
 
@@ -110,6 +111,17 @@ extension StoryBranchAnalysis {
             "knownVisuals": visuals.map(\.context), "turns": turns,
             "entries": local.map { ["id": $0.id, "content": $0.content, "keywords": $0.keywords] as [String:Any] }
         ]
+        if !masked, !owner.isPureTavern, !owner.isStandalone {
+            let divergence = StoryDivergenceStore.load(sessionID: sessionID, defaults: defaults)
+            let publicAltered = divergence.alteredCauses.compactMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, StoryStagePrivacy.prose(trimmed) == trimmed else { return nil }
+                return trimmed
+            }
+            if !publicAltered.isEmpty {
+                context["knownAlteredCanon"] = publicAltered
+            }
+        }
         if compactPriorTurns, notes.isEmpty { throw StoryGenerationError.budget }
         if canShare {
             let identity = StoryIllustrationSource(turn:turn)
@@ -247,7 +259,13 @@ extension StoryBranchAnalysis {
             let time = StoryStagePrivacy.nonempty(anchor?.currentTime)
             let location = StoryStagePrivacy.nonempty(anchor?.currentLocation)
             let hasAnchor = time != nil || location != nil || anchor?.presentCharacters != nil || anchor?.keyItems != nil
-            guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor else {
+            let allowCanonSandbox = !owner.isPureTavern && !owner.isStandalone
+            let alteredCanon: [String] = allowCanonSandbox
+                ? (result.alteredCanon ?? []).compactMap(StoryStagePrivacy.nonempty)
+                : []
+            let rawSignal = result.canonHorizonSignal?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let canonSignal: String? = (allowCanonSandbox && (rawSignal == "advance" || rawSignal == "hold")) ? rawSignal : nil
+            guard draft != nil || !(result.entries ?? []).isEmpty || !extractedFacts.isEmpty || !extractedVisuals.isEmpty || hasAnchor || !alteredCanon.isEmpty || canonSignal != nil else {
                 throw StoryGenerationError.incomplete
             }
             let delta = (!extractedFacts.isEmpty || hasAnchor)
@@ -255,8 +273,9 @@ extension StoryBranchAnalysis {
                                              presentCharacters: anchor?.presentCharacters, keyItems: anchor?.keyItems)
                 : nil
             let publication = StoryAnalysisPublication(destination: destination, delta: delta,
-                visuals: extractedVisuals.map(StoryCharacterVisualStore.PreparedUpdate.init), baseline: baseline)
-            guard draft != nil || !(result.entries ?? []).isEmpty || publication.delta != nil || !publication.visuals.isEmpty else {
+                visuals: extractedVisuals.map(StoryCharacterVisualStore.PreparedUpdate.init), baseline: baseline,
+                alteredCanon: alteredCanon, canonHorizonSignal: canonSignal, allowCanonSandbox: allowCanonSandbox)
+            guard draft != nil || !(result.entries ?? []).isEmpty || publication.delta != nil || !publication.visuals.isEmpty || !alteredCanon.isEmpty || canonSignal != nil else {
                 throw StoryTurnError.staleCount
             }
             try await store.applyStoryAnalysis(result.entries ?? [], originals: local, sessionID: sessionID, summary: draft,

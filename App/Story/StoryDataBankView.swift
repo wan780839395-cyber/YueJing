@@ -75,6 +75,7 @@ struct StoryDataBankView: View {
                 }
                 if busy { ProgressView("正在处理资料…") }
             }
+            .storyToolSurface(appearance)
             .navigationTitle("资料库与引用")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

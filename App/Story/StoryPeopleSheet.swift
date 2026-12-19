@@ -77,11 +77,14 @@ final class StoryPeopleModel: ObservableObject {
         try await source.save(sessionID: session.id, sheet: sheet, turn: turn)
     }
 
-    func merge(sourceID: UUID, into targetID: UUID) async throws {
+    func merge(sourceID: UUID, into targetID: UUID, preferredName: String? = nil) async throws {
         guard !saving else { throw StoryCharacterVisualStore.EditFailure.changed }
         saving = true
         defer { saving = false }
-        try StoryCharacterVisualStore.mergePerson(sessionID: session.id, sourceID: sourceID, into: targetID, turn: turn)
+        try StoryCharacterVisualStore.mergePerson(sessionID: session.id, sourceID: sourceID, into: targetID,
+                                                  preferredName: preferredName, turn: turn)
+        await reload()
+        refresh()
     }
 
     static func message(for error: Error) -> String {
@@ -154,6 +157,7 @@ struct StoryPeopleSheet: View {
             .navigationTitle("人物册")
             .toolbarBackground(model.appearance.page, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(model.appearance.controlColorScheme, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if let service = worldAccess.service(for: model.session.id), !model.session.isPureTavern {
@@ -179,7 +183,7 @@ struct StoryPeopleSheet: View {
                 StoryPersonDetail(personID: id, model: model)
             }
         }
-        .tint(model.appearance.accent)
+        .storySheetChrome(model.appearance)
         .onDisappear { rescanTask?.cancel() }
         .task(id: model.revision) { await model.reload() }
         .onChange(of: turns.last?.id) { _ in model.advance(turns) }
@@ -426,6 +430,7 @@ private struct StoryPeopleFilters: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
     }
 
     private func choices(_ label: String, _ values: [String], _ binding: Binding<String>) -> some View {

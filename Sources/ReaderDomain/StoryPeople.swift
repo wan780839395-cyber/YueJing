@@ -374,10 +374,11 @@ public enum StoryPeople {
     }
 
     /// Manually merges a duplicate or former-title character record (`sourceID`) into `targetID`,
-    /// preserving the old name as an alias, backfilling empty visual/dossier facts without
+    /// preferring a revealed proper name over an unnamed title unless `preferredName` overrides it,
+    /// preserving the former name as an alias, backfilling richer visual/dossier facts without
     /// overwriting locked target fields, and re-pointing other characters' bonds to `targetID`.
     @discardableResult
-    public static func merge(sourceID: UUID, into targetID: UUID, turn: Int = 0,
+    public static func merge(sourceID: UUID, into targetID: UUID, preferredName: String? = nil, turn: Int = 0,
                              in sheets: inout [StoryCharacterVisualSheet]) -> StoryCharacterVisualSheet? {
         guard sourceID != targetID,
               let sourceIndex = sheets.firstIndex(where: { $0.id == sourceID }),
@@ -385,25 +386,62 @@ public enum StoryPeople {
               !sheets[sourceIndex].isProtagonist else { return nil }
         let source = sheets[sourceIndex]
         var target = sheets[targetIndex]
+        let originalTargetName = target.name
 
-        let candidateAliases = [source.name] + source.aliases
+        let chosenName: String? = {
+            if let explicit = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if !target.isProtagonist, target.firstPublicTitle != nil, source.firstPublicTitle == nil {
+                let cleanSource = source.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleanSource.isEmpty ? nil : cleanSource
+            }
+            return nil
+        }()
+
+        var renamed = false
+        if !target.isProtagonist, let chosenName, key(chosenName) != key(target.name) {
+            target.aliases.removeAll { key($0) == key(chosenName) }
+            if !originalTargetName.isEmpty && !target.aliases.contains(where: { key($0) == key(originalTargetName) }) {
+                target.aliases.append(originalTargetName)
+            }
+            target.name = chosenName
+            if key(chosenName) == key(source.name) && source.firstPublicTitle == nil {
+                target.firstPublicTitle = nil
+            } else if let title = target.firstPublicTitle, key(chosenName) != key(title) {
+                target.firstPublicTitle = nil
+            }
+            renamed = true
+        } else if target.firstPublicTitle != nil && source.firstPublicTitle == nil && key(source.name) == key(target.name) {
+            target.firstPublicTitle = nil
+        }
+
+        let candidateAliases = [source.name] + source.aliases + (renamed ? [originalTargetName] : [])
         for raw in candidateAliases {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, !matches(key(clean), target) else { continue }
+            guard !clean.isEmpty, key(clean) != key(target.name), !matches(key(clean), target) else { continue }
             target.aliases.append(clean)
         }
-        if target.appearanceTokens.isEmpty { target.appearanceTokens = source.appearanceTokens }
-        if target.outfitTokens.isEmpty { target.outfitTokens = source.outfitTokens }
-        if target.weaponAndPropsTokens.isEmpty { target.weaponAndPropsTokens = source.weaponAndPropsTokens }
-        if target.roleTag.isEmpty { target.roleTag = source.roleTag }
-        if target.notes.isEmpty { target.notes = source.notes }
+        func preferRicher(_ existing: String, _ incoming: String, locked: Bool) -> String {
+            let a = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+            let b = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+            if a.isEmpty { return b }
+            guard !locked, !b.isEmpty else { return existing }
+            return b.count > a.count + 12 ? b : existing
+        }
+        target.appearanceTokens = preferRicher(target.appearanceTokens, source.appearanceTokens, locked: target.locked)
+        target.outfitTokens = preferRicher(target.outfitTokens, source.outfitTokens, locked: target.locked)
+        target.weaponAndPropsTokens = preferRicher(target.weaponAndPropsTokens, source.weaponAndPropsTokens, locked: target.locked)
+        target.roleTag = preferRicher(target.roleTag, source.roleTag, locked: target.locked)
+        target.notes = preferRicher(target.notes, source.notes, locked: target.locked)
         if target.portraitDisplayPath == nil && source.portraitDisplayPath != nil {
             target.referenceImagePath = source.referenceImagePath
             target.portrait = source.portrait
         }
         target.dossier.merge(from: source.dossier, excludingSelf: target.id)
+        let summary = renamed ? "合并档案 · \(source.name)（定名 \(target.name)）" : ("合并档案 · " + source.name)
         target.dossier.remember(turn: max(0, turn), origin: .player,
-                                changes: ["合并档案 · " + source.name], reason: "玩家手动合并重复角色")
+                                changes: [summary], reason: "玩家手动合并重复角色")
         target.effectiveTurnIndex = max(target.effectiveTurnIndex, max(0, turn))
         target.automaticTurn = nil
         sheets[targetIndex] = target

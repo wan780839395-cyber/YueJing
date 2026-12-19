@@ -473,6 +473,7 @@ struct StoryModelConfigSheet: View {
                     }
                 }
         }
+        .storySheetChrome(appearance)
         .confirmationDialog(
             "删除模型配置？",
             isPresented: $isConfirmingClear,

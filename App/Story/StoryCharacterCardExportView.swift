@@ -40,12 +40,14 @@ struct StoryCharacterCardExportView: View {
                     Section { ProgressView("正在核对导出内容…") }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("导出角色卡")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
         }
+        .storyAutoSheetChrome()
         .task(id: selection) { await prepare(selection) }
         .fileExporter(isPresented: $exporting, document: document, contentType: selection.png ? .png : .json,
                       defaultFilename: selection.png ? "character-card-edited.png" : "character-card.json") { result in

@@ -388,6 +388,7 @@ struct StoryImageStylePickerSheet: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
         .sheet(item: $editorTarget) { target in
             StoryImageStyleEditorSheet(
                 appearance: appearance,

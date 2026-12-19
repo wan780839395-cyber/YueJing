@@ -227,6 +227,7 @@ struct StoryCinemaRetakeSheet: View {
                     Text("本次只请求一张图片，使用当前生图模型。原图保留在版本列表，正文和进度不变。")
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("导演，请再拍一条")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -238,6 +239,7 @@ struct StoryCinemaRetakeSheet: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
         .task(id: photo) { await prepareReference() }
         .task(id: candidateGuide?.id) {
             guideCheck = nil

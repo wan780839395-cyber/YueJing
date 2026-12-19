@@ -86,6 +86,13 @@ enum StoryStagePrivacy {
         if let anchor = document["stateAnchor"] as? [String:Any], !safeUpdate(anchor) {
             document.removeValue(forKey:"stateAnchor")
         }
+        if let altered = document["alteredCanon"] as? [String] {
+            document["alteredCanon"] = altered.compactMap { item -> String? in
+                let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, prose(trimmed) == trimmed else { return nil }
+                return trimmed
+            }
+        }
         return try JSONDecoder().decode(StoryBranchAnalysis.self,from:JSONSerialization.data(withJSONObject:document))
     }
 

@@ -789,7 +789,7 @@ struct StoryStyleCompareSheet: View {
                     }
 
                     dimensionSection(
-                        title: "色系基底（Palette）",
+                        title: "色系基底",
                         items: StoryResolvedStyle.PaletteKind.allCases.map { ($0.rawValue, $0.displayName) },
                         current: recipe.palette
                     ) { newVal in
@@ -811,7 +811,7 @@ struct StoryStyleCompareSheet: View {
                     }
 
                     dimensionSection(
-                        title: "字族排版（Typography）",
+                        title: "字族排版",
                         items: StoryResolvedStyle.TypographyKind.allCases.map { ($0.rawValue, $0.displayName) },
                         current: recipe.typography
                     ) { newVal in
@@ -829,6 +829,9 @@ struct StoryStyleCompareSheet: View {
             .foregroundStyle(appearance.foreground)
             .navigationTitle("书境视觉风格")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
@@ -838,6 +841,7 @@ struct StoryStyleCompareSheet: View {
                 }
             }
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.style.sheet")
     }
 

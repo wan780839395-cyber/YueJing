@@ -68,6 +68,7 @@ struct StoryWorldBookExportSheet: View {
                     }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("导出酒馆世界书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -80,6 +81,7 @@ struct StoryWorldBookExportSheet: View {
                     scope: StoryWorldBookOwnerOptions(session: source?.session).label(review.owner))
             }
         }
+        .storyAutoSheetChrome()
     }
 
     @ViewBuilder
@@ -261,10 +263,12 @@ private struct StoryWorldBookReviewSheet: View {
                     }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("核对世界书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() } } }
         }
+        .storyAutoSheetChrome()
         .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: "world-info") { result in
             document = nil
             switch result {

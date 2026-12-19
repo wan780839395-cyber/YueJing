@@ -139,6 +139,9 @@ struct StoryRecapTimelineSheet: View {
             .background(appearance.page.ignoresSafeArea())
             .navigationTitle("剧情回顾")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(appearance.page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(appearance.controlColorScheme, for: .navigationBar)
             .searchable(text: $filter.query, placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "搜人物、剧情或幕次")
             .toolbar {
@@ -146,8 +149,8 @@ struct StoryRecapTimelineSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .tint(appearance.accent)
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.recap.sheet")
         .task(id: input) {
             index = nil

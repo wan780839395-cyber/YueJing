@@ -140,10 +140,12 @@ struct StoryReplyChooser: View {
                     }
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle("对照候选")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }
+        .storyAutoSheetChrome()
     }
 }
 
@@ -199,10 +201,12 @@ struct StoryDraftProposalView: View {
                     Text("确认只会修改本地草稿和列出的变量。不会自动发送消息。")
                 }
             }
+            .storyAutoToolSurface()
             .navigationTitle(proposal.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }
+        .storyAutoSheetChrome()
     }
     private func accept(_ value: String) {
         dismiss()

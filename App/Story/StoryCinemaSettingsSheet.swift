@@ -208,7 +208,7 @@ struct StoryCinemaSettingsSheet: View {
                 }
             }
         }
-        .tint(appearance.accent)
+        .storySheetChrome(appearance)
         .sheet(isPresented: $showStyles) {
             StoryImageStylePickerSheet(appearance: appearance)
         }

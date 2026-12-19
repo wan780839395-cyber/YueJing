@@ -196,6 +196,7 @@ struct StoryMemoryRepairSheet: View {
                 Text("先在本地免费核对，再将剩余幕次的可见正文依次发给\(choice.usesSummary ? "摘要" : "正文")模型 \(model.model)（\(model.endpoint.host ?? "已配置接口")）。最多发送 \(choice.requestLimit) 次，可能产生费用。部分已核实的幕次会跳过，可单独预览。正文不会改写，可随时取消。")
             }
         }
+        .storySheetChrome(appearance)
         .accessibilityIdentifier("story.memory.sheet")
     }
 

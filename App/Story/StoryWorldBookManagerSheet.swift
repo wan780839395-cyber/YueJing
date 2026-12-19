@@ -259,6 +259,7 @@ struct StoryWorldBookManagerSheet: View {
                 Text(pendingDeletion?.message ?? "删除后将不再参与后续回合的关键词触发与上下文注入。")
             }
         }
+        .storySheetChrome(appearance)
     }
 
     @ViewBuilder

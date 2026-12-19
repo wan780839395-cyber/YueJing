@@ -110,6 +110,7 @@ struct StoryTavernLaunchView: View {
                 }
             }
         }
+        .storyAutoSheetChrome()
         .interactiveDismissDisabled(creation != nil)
         .onChange(of: cast.speaker?.id) { _ in
             if greetingID != "custom" && greetingID != "none" { greetingID = "automatic" }
