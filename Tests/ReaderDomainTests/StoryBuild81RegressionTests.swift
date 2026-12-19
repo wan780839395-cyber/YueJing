@@ -298,7 +298,7 @@ struct StoryBuild81RegressionTests {
         // Deceased 姬楚 must NOT trigger Hop-2 "姬楚在密室中与枭密谈".
         #expect(!hits.contains { $0.text.contains("姬楚在密室中与枭密谈") })
         // Unmet role 苏清婉 surfaces via progressive Discovery Slot!
-        let discovery = try #require(hits.first(where: \.isDiscovery))
+        let discovery = try #require(hits.first(where: { $0.isDiscovery }))
         #expect(discovery.text.contains("苏清婉"))
 
         // Offstage threads owned by deceased NPCs are filtered from StoryCanonTimeline prompt immediately.
@@ -376,7 +376,7 @@ struct StoryBuild81RegressionTests {
         #expect(after1.offstageThreads.count == 1)
         #expect(after1.offstageThreads[0].actorName == "姬楚" && !after1.offstageThreads[0].resolved)
 
-        let turn2 = try await f.service.writeStoryMessage("顾青提前在方盈院子识破并制服了姬楚，彻底粉碎了夜袭计划。", kind: .assistant, session: session, after: turn1.id)
+        let turn2 = try await f.service.writeStoryMessage("顾青提前在方盈院子识破并制服了姬楚，彻底粉碎了夜袭计划。", kind: .assistant, session: session, after: turn1)
         let prep2 = try await StoryBranchAnalysis.prepare(turn: turn2, interval: 4, sessionID: session.id, store: f.store, defaults: defaults)
         #expect(prep2.input.contains("knownOffstageThreads") && prep2.input.contains("夜袭方盈院子"))
         let reply2 = """

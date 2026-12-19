@@ -66,10 +66,6 @@
     {
       "file": "ReaderDomainTests/StoryCinemaTests.swift",
       "name": "fallbackRoutingSwitchesAcrossTextAndImageBackupsAndAppliesZeroOOCArtistic400Retry"
-    },
-    {
-      "file": "YueJingHostTests/StorySettingsPerformanceTests.swift",
-      "name": "settingsPresentationStaysLocalAndDeliversOneDismissal"
     }
   ]
 }
