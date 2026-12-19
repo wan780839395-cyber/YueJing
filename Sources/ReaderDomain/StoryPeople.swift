@@ -429,7 +429,8 @@ public enum StoryPeople {
             guard !locked, !b.isEmpty else { return existing }
             return b.count > a.count + 12 ? b : existing
         }
-        let appearanceLocked = target.dossier.isLocked(.appearance)
+        let appearanceLocked = [StoryPersonField.face, .body, .skin, .hairColor, .eyeColor, .marks, .hairstyle]
+            .contains { target.dossier.isLocked($0) }
         let identityLocked = target.dossier.isLocked(.identity)
         target.appearanceTokens = preferRicher(target.appearanceTokens, source.appearanceTokens, locked: appearanceLocked)
         target.outfitTokens = preferRicher(target.outfitTokens, source.outfitTokens, locked: appearanceLocked)

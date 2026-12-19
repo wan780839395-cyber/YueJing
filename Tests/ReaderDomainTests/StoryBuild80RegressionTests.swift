@@ -400,7 +400,7 @@ struct StoryBuild80RegressionTests {
 
         // Explicit preferredName overrides default, while dossier-locked target appearance is protected.
         var lockedTarget = StoryCharacterVisualSheet(name: "旧称", isProtagonist: false, appearanceTokens: "锁定短描")
-        lockedTarget.dossier.setLocked(true, for: .appearance)
+        lockedTarget.dossier.setLocked(true, for: .face)
         let other = StoryCharacterVisualSheet(name: "新名", isProtagonist: false, appearanceTokens: "非常非常非常长的一段新外观描写不应覆盖锁定值")
         var list = [lockedTarget, other]
         let overrideResult = try #require(StoryPeople.merge(sourceID: other.id, into: lockedTarget.id, preferredName: "新名", turn: 4, in: &list))
