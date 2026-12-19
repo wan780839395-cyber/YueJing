@@ -780,6 +780,13 @@ public enum StoryImageGenerator {
         )
     }
 
+    private struct ImageRouteCandidate {
+        let configuration: StoryImageModelConfiguration
+        let keyOverride: String?
+        let isPrimary: Bool
+        let displayName: String
+    }
+
     private static func perform<Output: Sendable>(prompt: String, configuration: StoryImageModelConfiguration,
                                 fetch: Fetch?, probeKey: String? = nil, referenceImageData: [Data] = [],
                                 referenceImagePaths: [String] = [], fallbackSize: String? = nil,
@@ -797,12 +804,6 @@ public enum StoryImageGenerator {
                                 promptLanguage: StoryIllustrationPromptLanguage? = nil,
                                 resolvePayload: (@Sendable () throws -> DynamicPayload)? = nil,
                                 save: @escaping @Sendable (StoryImageDelivery) async throws -> Output) async throws -> Output {
-        struct ImageRouteCandidate {
-            let configuration: StoryImageModelConfiguration
-            let keyOverride: String?
-            let isPrimary: Bool
-            let displayName: String
-        }
         let useCooldown = probeKey == nil && fetch == nil
         let backups: [StoryModelVault.FallbackImageRoute] = probeKey == nil
             ? (fallbackRoutes ?? (fetch == nil ? StoryModelVault.loadFallbackImageRoutes(excluding: configuration) : []))
