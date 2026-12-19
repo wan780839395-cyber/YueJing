@@ -44,32 +44,8 @@
       "name": "continuationInjectsGuardedLocalFactsFromActionSceneAndRole"
     },
     {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "defaultContinuationSendsGuardedExcerptsWithoutTheRestOfTheBook"
-    },
-    {
-      "file": "ReaderDomainTests/StoryImmersiveTests.swift",
-      "name": "epubFactMissLeavesRequestMessagesUnchanged"
-    },
-    {
-      "file": "ReaderDomainTests/StoryBookConnectionTests.swift",
-      "name": "chapterAttachmentForksInPlaceInHistoryWithoutChangingSourceOrProgress"
-    },
-    {
-      "file": "ReaderDomainTests/StoryStageAnalysisTests.swift",
-      "name": "stageNeverExportsHiddenContentOrConvertsPrivateResults"
-    },
-    {
-      "file": "ReaderDomainTests/StoryWorldInferenceAutomaticTests.swift",
-      "name": "threeLayerAutoDepartureTransitionsAwayAndProtectsProtagonistAndTravellingPartner"
-    },
-    {
       "file": "ReaderDomainTests/StoryBuild79RegressionTests.swift",
       "name": "blockCGuardedCanonWorksWithTavernPresetAndRespectsRewriteArbitration"
-    },
-    {
-      "file": "YueJingHostTests/StorySettingsPerformanceTests.swift",
-      "name": "settingsPresentationStaysLocalAndDeliversOneDismissal"
     }
   ]
 }

@@ -429,11 +429,13 @@ public enum StoryPeople {
             guard !locked, !b.isEmpty else { return existing }
             return b.count > a.count + 12 ? b : existing
         }
-        target.appearanceTokens = preferRicher(target.appearanceTokens, source.appearanceTokens, locked: target.locked)
-        target.outfitTokens = preferRicher(target.outfitTokens, source.outfitTokens, locked: target.locked)
-        target.weaponAndPropsTokens = preferRicher(target.weaponAndPropsTokens, source.weaponAndPropsTokens, locked: target.locked)
-        target.roleTag = preferRicher(target.roleTag, source.roleTag, locked: target.locked)
-        target.notes = preferRicher(target.notes, source.notes, locked: target.locked)
+        let appearanceLocked = target.dossier.isLocked(.appearance)
+        let identityLocked = target.dossier.isLocked(.identity)
+        target.appearanceTokens = preferRicher(target.appearanceTokens, source.appearanceTokens, locked: appearanceLocked)
+        target.outfitTokens = preferRicher(target.outfitTokens, source.outfitTokens, locked: appearanceLocked)
+        target.weaponAndPropsTokens = preferRicher(target.weaponAndPropsTokens, source.weaponAndPropsTokens, locked: appearanceLocked)
+        target.roleTag = preferRicher(target.roleTag, source.roleTag, locked: identityLocked)
+        target.notes = preferRicher(target.notes, source.notes, locked: identityLocked)
         if target.portraitDisplayPath == nil && source.portraitDisplayPath != nil {
             target.referenceImagePath = source.referenceImagePath
             target.portrait = source.portrait

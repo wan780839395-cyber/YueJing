@@ -470,6 +470,8 @@ enum StoryGenerationBuilder {
         let snippets: [StoryBookSnippet] = horizonCorpus.isEmpty
             ? rawSnippets
             : rawSnippets.filter { snippet in
+                // Never strip spoiler-guarded secrets from 【防穿帮保密红线】; deduplicate only ordinary read/unrestricted excerpts.
+                if snippet.spoilerGuard { return true }
                 let trimmed = snippet.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty || !horizonCorpus.contains(trimmed)
             }

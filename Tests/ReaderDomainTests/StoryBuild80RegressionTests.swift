@@ -398,9 +398,9 @@ struct StoryBuild80RegressionTests {
         #expect(syncedAnchor.presentCharacters == ["苏清婉", "主角"])
         #expect(syncedAnchor.metCharacters == ["苏清婉", "主角"])
 
-        // Explicit preferredName overrides default, while locked target appearance is protected.
+        // Explicit preferredName overrides default, while dossier-locked target appearance is protected.
         var lockedTarget = StoryCharacterVisualSheet(name: "旧称", isProtagonist: false, appearanceTokens: "锁定短描")
-        lockedTarget.locked = true
+        lockedTarget.dossier.setLocked(true, for: .appearance)
         let other = StoryCharacterVisualSheet(name: "新名", isProtagonist: false, appearanceTokens: "非常非常非常长的一段新外观描写不应覆盖锁定值")
         var list = [lockedTarget, other]
         let overrideResult = try #require(StoryPeople.merge(sourceID: other.id, into: lockedTarget.id, preferredName: "新名", turn: 4, in: &list))
@@ -421,7 +421,7 @@ struct StoryBuild80RegressionTests {
         // Opening at Chapter 3 must anchor the horizon window at Chapter 3, never Chapter 1.
         let chapters = try await f.service.storyOpeningChapters(for: book)
         let ch3Choice = try #require(chapters.first { $0.title.contains("观星高塔") })
-        let cast = StoryCast(playerName: "顾青", characterName: "执笔者")
+        let cast = StoryCast(playerName: "顾青", characterName: "执笔者", isPureTavern: false)
         let session = try await f.service.startStory(
             book: book, roleKind: .original, roleName: "顾青", premise: "夜访高塔",
             profile: cast.applying(to: .init()), chapter: ch3Choice
@@ -481,8 +481,8 @@ struct StoryBuild80RegressionTests {
             configuration: try model(),
             tavern: tavern,
             bookSnippets: [
-                StoryBookSnippet(text: dupExcerpt, spoilerGuard: true),
-                StoryBookSnippet(text: uniqueExcerpt, spoilerGuard: true)
+                StoryBookSnippet(text: dupExcerpt, spoilerGuard: false),
+                StoryBookSnippet(text: uniqueExcerpt, spoilerGuard: false)
             ],
             visualSheets: [archivedDead],
             canonHorizon: alignedWindow,
@@ -494,9 +494,9 @@ struct StoryBuild80RegressionTests {
         #expect(contents.filter { $0.contains("唯一禁演标记_FORBID_Y") }.count == 1)
         // Non-duplicated timeline items (agency / pending / offstage) still survive.
         #expect(contents.contains { $0.contains("宗门大比") && $0.contains("苏清婉的目标是观测星象") })
-        // Duplicate snippet already in horizon is filtered from guarded block, while unique snippet remains.
-        let guardedBlock = try #require(contents.first { $0.hasPrefix("【防穿帮保密红线") })
-        #expect(!guardedBlock.contains(dupExcerpt) && guardedBlock.contains(uniqueExcerpt))
+        // Duplicate ordinary snippet already in horizon is filtered out, while unique snippet remains.
+        let readBlock = try #require(contents.first { $0.hasPrefix("【原著已读参考】") || $0.hasPrefix("【原著全书参考】") })
+        #expect(!readBlock.contains(dupExcerpt) && readBlock.contains(uniqueExcerpt))
         // Archived deceased NPC is excluded from map card's unmet canon roles.
         let mapCard = try #require(contents.first { $0.hasPrefix("【原著沙盒坐标卡") })
         #expect(!mapCard.contains("林峰") && mapCard.contains("苏清婉"))
