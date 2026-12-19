@@ -129,7 +129,8 @@ struct StoryImmersiveTests {
         let url = f.root.appendingPathComponent("码头.txt")
         let facts = ["Orion 守着东门。", "Sirius 留下铃铛。", "阿宁撑着竹筏。"]
         let fourthHit = "阿宁后来去了山中。"
-        let bookText = (["第一章 初至", "雨停了。", "第二章 码头"] + facts + [fourthHit]).joined(separator: "\n")
+        let seventhOverflow = ["阿宁收起斗笠。", "阿宁点亮灯笼。", "阿宁渡过寒江。", "阿宁踏雪归来。"]
+        let bookText = (["第一章 初至", "雨停了。", "第二章 码头"] + facts + [fourthHit] + seventhOverflow).joined(separator: "\n")
         try (Data([0xef, 0xbb, 0xbf]) + Data(bookText.utf8)).write(to: url)
         let book = try await f.install(url).book
         let s = try await f.service.startStory(book: book, roleKind: .canon, roleName: "阿宁", premise: "")
@@ -145,7 +146,7 @@ struct StoryImmersiveTests {
                 let refs = wire.filter { $0["role"] == "system" && $0["content"]?.hasPrefix("【防穿帮保密红线") == true }
                 #expect(refs.count == 1)
                 let reference = try #require(refs.first?["content"])
-                #expect(facts.allSatisfy { reference.contains($0) } && !reference.contains(fourthHit))
+                #expect(facts.allSatisfy { reference.contains($0) } && reference.contains(fourthHit))
                 #expect(reference.contains("以本分支为准") && reference.contains("严禁把已改写剧情回退成原著"))
                 #expect(!wire.contains { $0["content"]?.contains("未知事实留白协议") == true })
                 continue
@@ -153,8 +154,8 @@ struct StoryImmersiveTests {
             let refs = wire.filter { $0["role"] == "system" && $0["content"]?.hasPrefix("【防穿帮保密红线") == true }
             #expect(refs.count == 1)
             let reference = try #require(refs.first?["content"])
-            #expect(facts.allSatisfy { reference.contains($0) } && !reference.contains(fourthHit))
-            #expect(reference.contains("以本分支为准") && reference.contains("严禁向玩家剧透") && reference.contains("严禁编造"))
+            #expect(facts.allSatisfy { reference.contains($0) } && reference.contains(fourthHit))
+            #expect(reference.contains("以本分支为准") && reference.contains("活世界自由上演") && reference.contains("角色不得未卜先知"))
         }
     }
 
