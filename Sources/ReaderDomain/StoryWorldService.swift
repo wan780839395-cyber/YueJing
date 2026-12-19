@@ -612,7 +612,7 @@ extension LibraryService {
                 name: sheet.name,
                 aliases: sheet.aliases,
                 firstPublicTitle: sheet.firstPublicTitle,
-                roleTag: sheet.dossier.roleTag
+                roleTag: sheet.roleTag
             )
             guard !terms.isEmpty else { continue }
             let mentioned = request.targets.contains(sheet.id)

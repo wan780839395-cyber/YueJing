@@ -1368,7 +1368,7 @@ extension LibraryService {
                     name: person.name,
                     aliases: person.aliases,
                     firstPublicTitle: person.firstPublicTitle,
-                    roleTag: person.dossier.roleTag
+                    roleTag: person.roleTag
                 )
             }.filter { !$0.isEmpty }
             let refSettings = effective.divergenceProfile?.references ?? .init()
@@ -1376,7 +1376,7 @@ extension LibraryService {
             let horizonState = (effective.divergenceProfile ?? .init()).effectiveHorizon
             let locChanged = StoryCanonSandbox.locationChanged(
                 from: horizonState.lastObservedLocation,
-                to: scene.anchor?.currentLocation ?? ""
+                to: scene.anchor.currentLocation
             )
             let horizonTone = StoryCanonSandbox.effectiveTone(
                 state: horizonState,
@@ -1409,7 +1409,7 @@ extension LibraryService {
                         state: horizonState,
                         settings: refSettings,
                         explorationAction: query,
-                        currentLocation: scene.anchor?.currentLocation ?? ""
+                        currentLocation: scene.anchor.currentLocation
                     )
                 } catch is CancellationError {
                     throw CancellationError()
