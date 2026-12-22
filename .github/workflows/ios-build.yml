@@ -1,0 +1,1002 @@
+name: Device IPA only (tests not run)
+run-name: Reading UI device package · TESTS NOT RUN · ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_scope:
+        description: Fixed approved package scope (build only; tests not run)
+        required: true
+        type: choice
+        default: reader-dock-exact8
+        options:
+          - reader-dock-exact8
+          - physical-recovery-32d6244-exact1
+          - interaction-diagnostics-2830bd0-exact4
+          - host-verified-natural-root-5c88543-exact3
+          - c-only-repro-09c61b5-exact1
+          - c-dock-failure-1b2117-exact6
+          - c-exit-recovery-2f962b6-exact5
+          - full146-package-66d1291-exact3
+          - bookmark-dock-da2f05a-exact8
+          - bookmark-host-log-a657de2-exact3
+          - bookmark-ui-locator-c77853a-exact3
+          - bookmark-timeout-fe09e95-exact3
+      host_validation_run_id:
+        description: Fixed prior native run ID required by the selected package scope
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      APPROVED_PARENT: fc3fe1e4818dba7143148a4e781e73c804215d84
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Reject unapproved package scopes before checkout
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+        run: |
+          set -euo pipefail
+          case "$PACKAGE_SCOPE" in
+            reader-dock-exact8|physical-recovery-32d6244-exact1|interaction-diagnostics-2830bd0-exact4|host-verified-natural-root-5c88543-exact3|c-only-repro-09c61b5-exact1|c-dock-failure-1b2117-exact6|c-exit-recovery-2f962b6-exact5|full146-package-66d1291-exact3|bookmark-dock-da2f05a-exact8|bookmark-host-log-a657de2-exact3|bookmark-ui-locator-c77853a-exact3|bookmark-timeout-fe09e95-exact3) ;;
+            *) printf '%s\n' 'Unapproved package_scope' >&2; exit 1 ;;
+          esac
+
+      - name: Check out this source revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.package_scope == 'interaction-diagnostics-2830bd0-exact4' && 5 || inputs.package_scope == 'physical-recovery-32d6244-exact1' && 4 || 2 }}
+
+      - name: Freeze the approved eight-file reader dock package and disclose no native test execution
+        if: ${{ inputs.package_scope == 'reader-dock-exact8' }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(git rev-parse HEAD^)" = "$APPROVED_PARENT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '%s\n' '::warning::TESTS NOT RUN in this attempt. Device compilation and packaging only; not full test acceptance.'
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from check_ui_control_cohesion import dock_release_gate, DOCK_RELEASE_FIXED
+          approved_parent = "fc3fe1e4818dba7143148a4e781e73c804215d84"
+          allowed, candidate_hashes = dock_release_gate()
+          frozen_candidates = {path: value["sha256"] for path, value in DOCK_RELEASE_FIXED.items()}
+          status = dict(purpose="reader dock refinement device compilation with unsigned packaging",
+                        qualification="TESTS NOT RUN",
+                        tests_run=False,
+                        full_test_gate="not run for this candidate; historical different-source Task3 gate failed",
+                        source_commit=os.environ["GITHUB_SHA"],
+                        previous_candidate=approved_parent,
+                        product_changes=[path for path in allowed if path.startswith(("App/", "Sources/"))],
+                        approved_changed_files=allowed,
+                        product_change_scope="3 fixed reader dock Swift candidates, 3 release/source checkers, 1 scope document and this workflow; bookshelf, settings, Core, Domain, native tests, project, resources and dependencies unchanged",
+                        candidate_sha256=candidate_hashes,
+                        frozen_f1_candidates=frozen_candidates,
+                        ui_candidate=dict(source_commit=os.environ["GITHUB_SHA"], approved_parent=approved_parent, scope="fixed reader dock refinement; no claim of native UI, touch, performance or physical-device acceptance", physical_device_acceptance="not performed"),
+                        native_tests_this_run=dict(status="not run", executions=0, selection=[]),
+                        native_execution=[],
+                        prior_validation_source_commit="3b72b9031e62f29a510e603a75f0d5f73744d67e",
+                        prior_validation_run=41162425493,
+                        prior_validation_attempt=1,
+                        prior_validation_url="https://github.com/wan780839395-cyber/YueJing/actions/runs/41162425493",
+                        prior_validation_declared=139,
+                        prior_validation_selected=138,
+                        prior_validation_started=135,
+                        prior_validation_finished=135,
+                        prior_validation_passed=134,
+                        prior_validation_failed=1,
+                        prior_validation_unexecuted=3,
+                        prior_validation_skipped=0,
+                        prior_validation_failure="exit readiness notHittable before actual tap; cause and physical reproduction unknown",
+                        prior_validation_applies_to_current_candidate=False,
+                        prior_task3_tests_rerun=False,
+                        original_task3_gate="unchanged in this batch; not executed",
+                        physical_device_acceptance="not performed")
+          Path("artifacts/verification-status.json").write_text(json.dumps(status, indent=2) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              output.write("## TESTS NOT RUN\n\nThis attempt only compiles and packages the approved exact eight-file reader dock candidate. "
+                           "Three fixed reader dock Swift candidates, three release/source checkers, one scope document and workflow eligibility/disclosure changed. Bookshelf, settings, Core, Domain, native tests, project, resources and dependencies are unchanged. "
+                           "No simulator, unit, host, UI or Canvas tests are executed (`tests_run: false`, native test executions: `0`, selection: `[]`, execution: `[]`). Offline source checks are not native or performance acceptance. "
+                           "Historical different-App-source Task3 run [41162425493](" + status["prior_validation_url"] +
+                           ") on `" + status["prior_validation_source_commit"] +
+                           "` declared 139 / selected 138 cases, with 135 started and finished: 134 passed / 1 failed / 3 unexecuted / 0 native skipped. This failed history is preserved, not a pass for this new UI candidate. "
+                           "Its exit readiness failure occurred before the actual tap; cause and physical reproduction remain unknown, and this package does not claim a bug fix. "
+                           "Physical-device acceptance is not performed.\n\n"
+                           "Build source: `" + status["source_commit"] + "`; approved single parent: `" +
+                           status["previous_candidate"] + "`. The original Task3 workflow is not run or modified in this batch.\n")
+          PY
+          python3 -B scripts/check_device_build_validation_entry.py
+          python3 -B scripts/check_reader_dock_schemes.py --device-release-ci > artifacts/reader-dock-source.json
+          python3 -B scripts/check_ui_motion_polish.py --device-release-ci > artifacts/reader-dock-motion.json
+          python3 -B scripts/check_ui_control_cohesion.py --device-release-ci > artifacts/reader-dock-cohesion.json
+
+      - name: Freeze the fixed parent32 workflow-only package and disclose the failed full regression
+        if: ${{ inputs.package_scope == 'physical-recovery-32d6244-exact1' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          python3 -B - <<'PY'
+          import hashlib, json, os, stat, subprocess
+          from pathlib import Path
+
+          def physical_recovery_gate_state(env, state):
+              parent = "32d6244c7e481de79d74e10a71ecae78635ffc0a"
+              workflow = ".github/workflows/ios-build.yml"
+              repo = "wan780839395-cyber/YueJing"
+              assert env["PACKAGE_SCOPE"] == "physical-recovery-32d6244-exact1", "Unapproved package scope"
+              assert env["GITHUB_REPOSITORY"] == repo, "Wrong repository"
+              assert env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_RUN_ATTEMPT"] == "1", "Manual attempt1 only"
+              assert env["GITHUB_REF"] == "refs/heads/main" and env["GITHUB_REF_NAME"] == "main", "Only main accepted"
+              assert env["GITHUB_WORKFLOW_REF"] == repo + "/" + workflow + "@refs/heads/main", "Wrong workflow"
+              assert state["head"] == env["GITHUB_SHA"] == env["GITHUB_WORKFLOW_SHA"], "Source/workflow SHA mismatch"
+              assert state["parents"] == [state["head"], parent], "Only the fixed single parent32 accepted"
+              assert not state["dirty"], "Tracked worktree/index must be clean"
+              assert state["changed"] == "M\t" + workflow + "\n", "Only one modified workflow accepted"
+              before, after = state["before_tree"], state["after_tree"]
+              assert set(before) == set(after) and workflow in after, "Tracked path set changed"
+              for tree in (before, after):
+                  assert tree[workflow][0:2] == ["100644", "blob"], "Workflow must be regular100644"
+              assert before[workflow][2] != after[workflow][2], "Workflow blob must change"
+              assert {p: v for p, v in before.items() if p != workflow} == {p: v for p, v in after.items() if p != workflow}, "Nonworkflow modes/types/blobs changed"
+              assert state["tracked"] == sorted(after), "Index tracked paths differ"
+              assert set(state["working"]) == set(after), "Working path set differs"
+              for path, entry in after.items():
+                  assert entry[0] in ("100644", "100755") and entry[1] == "blob", "Nonregular tracked entry: " + path
+                  assert state["working"][path] == dict(regular=True, blob=entry[2]), "Working bytes/symlink differ: " + path
+              return dict(source_commit=state["head"], single_parent=parent,
+                          approved_changed_files=[workflow], workflow_mode="100644",
+                          nonworkflow_tracked_entries_equal=len(after) - 1,
+                          nonworkflow_paths_modes_blobs_and_working_bytes_equal=True)
+
+          def git(*args):
+              return subprocess.check_output(["git", "--no-optional-locks", *args])
+
+          def tree_at(revision):
+              result = {}
+              for entry in git("ls-tree", "-r", "-z", revision).split(b"\0"):
+                  if entry:
+                      meta, path = entry.split(b"\t", 1)
+                      result[path.decode("utf-8")] = meta.decode("ascii").split()
+              return result
+
+          parent = "32d6244c7e481de79d74e10a71ecae78635ffc0a"
+          after = tree_at("HEAD")
+          working = {}
+          for path in sorted(after):
+              file = Path(path)
+              regular = stat.S_ISREG(file.lstat().st_mode) and not any(p.is_symlink() for p in (file, *file.parents))
+              data = file.read_bytes() if regular else b""
+              blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+              working[path] = dict(regular=regular, blob=blob)
+          state = dict(head=git("rev-parse", "HEAD").decode().strip(),
+                       parents=git("rev-list", "--parents", "-n", "1", "HEAD").decode().split(),
+                       dirty=git("status", "--porcelain=v1", "--untracked-files=no").decode(),
+                       changed=git("diff", "--no-renames", "--name-status", parent, "HEAD").decode(),
+                       before_tree=tree_at(parent), after_tree=after,
+                       tracked=sorted(p.decode("utf-8") for p in git("ls-files", "-z").split(b"\0") if p),
+                       working=working)
+          receipt = physical_recovery_gate_state(os.environ, state)
+          Path("artifacts/task3/physical-recovery-exact1-gate.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          status = dict(purpose="fixed parent32 product/test bytes; workflow-only child for device verification",
+                        qualification="TESTS NOT RUN",
+                        qualification_zh="完整回归未通过，供真机验证",
+                        tests_run=False,
+                        full_test_gate="NOT PASSED; run41261929914 failed on these identical product/test bytes",
+                        source_commit=receipt["source_commit"],
+                        previous_candidate=parent,
+                        product_test_source_commit=parent,
+                        product_test_bytes_equal_parent=True,
+                        approved_changed_files=receipt["approved_changed_files"],
+                        product_changes=[],
+                        product_change_scope="none; all nonworkflow tracked paths/modes/blobs and working bytes equal parent32",
+                        exact1_gate=receipt,
+                        native_tests_this_run=dict(status="not run", executions=0, selection=[]),
+                        native_execution=[],
+                        prior_validation_source_commit=parent,
+                        prior_validation_workflow_id=398234793,
+                        prior_validation_run=41261929914,
+                        prior_validation_attempt=1,
+                        prior_validation_url="https://github.com/wan780839395-cyber/YueJing/actions/runs/41261929914",
+                        prior_validation_conclusion="failure",
+                        prior_validation_declared=145,
+                        prior_validation_selected=144,
+                        prior_validation_started=141,
+                        prior_validation_finished=141,
+                        prior_validation_passed=140,
+                        prior_validation_failed=1,
+                        prior_validation_unexecuted=3,
+                        prior_validation_skipped=0,
+                        prior_validation_groups=dict(Core="25 passed", Domain="93 passed", Block="6 passed", serial="1 passed", Host="8 passed", UI="7 passed / 1 failed", Canvas="3 unexecuted"),
+                        prior_validation_failure="Tests/YueJingUITests/ReadingFlowUITests.swift:473 shared10s exit/settings hittable wait timed out before actual exit tap; exit exists=true/hittable=false; settings hittable; cause and physical reproduction unknown",
+                        prior_validation_applies_to_current_candidate=True,
+                        prior_task3_tests_rerun=False,
+                        original_task3_gate="unchanged and not executed; no full-pass claim",
+                        physical_device_acceptance="not performed")
+          Path("artifacts/verification-status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("::warning::TESTS NOT RUN / 完整回归未通过，供真机验证")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## TESTS NOT RUN / 完整回归未通过，供真机验证\n\n"
+                           "Build-only attempt: zero native tests; selection `[]`, execution `[]`. Full regression **NOT PASSED**. "
+                           "Source commit `" + status["source_commit"] + "` is a workflow-only child, NOT the original32 commit. "
+                           "Its unique parent and product/test byte source are `" + parent + "`; every nonworkflow tracked path/mode/blob and working byte is identical. "
+                           "The failed full Task3 [run41261929914](" + status["prior_validation_url"] + ") / workflow398234793 / attempt1 applies to these identical product/test bytes: "
+                           "145 declared / 144 selected / 141 started and completed; **140 passed / 1 failed / 3 unexecuted / nativeSkip0**. "
+                           "Core25, Domain93, Block6, serial1 and Host8 passed; UI7 passed/1 failed; Canvas3 unexecuted. "
+                           "ReadingFlowUITests.swift:473: shared10s exit/settings hittable wait timed out BEFORE actual exit tap; exit exists=true/hittable=false; settings hittable. "
+                           "Cause and physical reproduction remain unknown. No exit/App-switch/animation bug-fix, native-test, touch, performance or physical-device acceptance claim. "
+                           "The original full gate and its failure are preserved, not rerun or waived as a different product source. "
+                           "Only Release device compilation and unsigned packaging are attempted here.\n")
+          PY
+          python3 -B scripts/check_device_build_validation_entry.py
+          python3 -B scripts/check_reader_dock_schemes.py --device-release-ci > artifacts/task3/physical-recovery-dock-source.json
+          python3 -B scripts/check_ui_motion_polish.py --device-release-ci > artifacts/task3/physical-recovery-motion-source.json
+          python3 -B scripts/check_ui_control_cohesion.py --device-release-ci > artifacts/task3/physical-recovery-cohesion-source.json
+
+      - name: Freeze the exact4 passive interaction diagnostics and disclose no full regression pass
+        if: ${{ inputs.package_scope == 'interaction-diagnostics-2830bd0-exact4' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          python3 -B - <<'PY'
+          import base64, hashlib, json, os, re, stat, subprocess, zlib
+          from pathlib import Path
+
+          PARENT = "2830bd041fb6dc9267d2894c8283e7663dfa128d"
+          SCOPE = "interaction-diagnostics-2830bd0-exact4"
+          WORKFLOW = ".github/workflows/ios-build.yml"
+          REPO = "wan780839395-cyber/YueJing"
+          FIXED = {
+              "App/Reading/ReaderScreen.swift": "81d04c077efc92bd6b8156814c5d1409e47eeb0345a1b275d167f7f5d04f64ff",
+              "App/Reading/ReaderViewport.swift": "5dff5d62d72d561e39a0b39492427ad1850945f309e277216ad25041ea3cbb92",
+              "App/Reading/ReaderViewController.swift": "2ecadd2bc68ae7c2232b01d12c4947423df8d52e3e530785849cc3899ccbbce5",
+          }
+          PREIMAGE = {
+              "App/Reading/ReaderScreen.swift": "75207444a56915abfb049fe5ecac423822f80910471520b12e4faa5d97c0e92a",
+              "App/Reading/ReaderViewport.swift": "a749022cb0b1d6ab865cb9c3fb8c2c3ff395c5d7492fa307ffa2fbed94b1b52c",
+              "App/Reading/ReaderViewController.swift": "f2424be0236346bcda760251137f7d80089373dd5c3e5f18c7472025d9e2a6f6",
+          }
+          # Lossless original39 ledger, not a source mask; raw bytes are hash-bound before decoding JSON.
+          LEDGER_RAW = zlib.decompress(base64.b64decode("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", validate=True))
+          LEDGER_SHA = "3f1f5ce9cbf4b18d0b25d072356c63089118e3178ff3bc5202a486cda9f05c2a"
+          assert hashlib.sha256(LEDGER_RAW).hexdigest() == LEDGER_SHA, "Immutable fragment ledger changed"
+          FRAGMENTS = json.loads(LEDGER_RAW)
+          assert set(FRAGMENTS) == set(FIXED) and sum(map(len, FRAGMENTS.values())) == 39
+
+          def diagnostic_gate_state(env, state):
+              allowed = sorted([WORKFLOW, *FIXED])
+              assert env["PACKAGE_SCOPE"] == SCOPE, "Unapproved scope"
+              assert env["GITHUB_REPOSITORY"] == REPO, "Wrong repository"
+              assert env["GITHUB_EVENT_NAME"] == "workflow_dispatch", "Manual event only"
+              assert env["GITHUB_RUN_ATTEMPT"] == "1", "Attempt1 only"
+              assert env["GITHUB_REF"] == "refs/heads/main" and env["GITHUB_REF_NAME"] == "main", "Main only"
+              assert env["GITHUB_REF_TYPE"] == "branch", "Branch only"
+              assert env["GITHUB_WORKFLOW_REF"] == REPO + "/" + WORKFLOW + "@refs/heads/main", "Wrong workflow ref"
+              assert state["inputs"] == {"package_scope": SCOPE}, "Unknown or changed dispatch input"
+              assert re.fullmatch(r"[0-9a-f]{40}", state["head"]), "Invalid commit"
+              assert state["head"] == env["GITHUB_SHA"] == env["GITHUB_WORKFLOW_SHA"], "Source/workflow SHA differs"
+              assert state["parents"] == [state["head"], PARENT], "Fixed unique parent2830 only"
+              assert not state["dirty"], "Tracked worktree/index dirty"
+              assert state["changed"] == "".join("M\t" + p + "\n" for p in allowed), "Exact4 M only"
+              before, after = state["before_tree"], state["after_tree"]
+              assert len(before) == len(after) == 181 and set(before) == set(after), "Tracked path set changed"
+              for path in allowed:
+                  assert before[path][:2] == after[path][:2] == ["100644", "blob"], "Exact4 must be regular100644"
+                  assert before[path][2] != after[path][2], "Each approved blob must change"
+              assert {p:v for p,v in before.items() if p not in allowed} == {p:v for p,v in after.items() if p not in allowed}, "Other177 modes/types/blobs changed"
+              assert set(state["index"]) == set(after) == set(state["working"]), "Index/working path set differs"
+              for path, entry in after.items():
+                  assert entry[0] in ("100644", "100755") and entry[1] == "blob", "Nonregular tracked entry"
+                  assert state["index"][path] == [entry[0], entry[2], "0"], "Index mode/blob/stage differs: " + path
+                  assert state["working"][path] == dict(regular=True, blob=entry[2]), "Working bytes/symlink differ: " + path
+              for path, sha in FIXED.items():
+                  data = state["source"][path]
+                  assert hashlib.sha256(data).hexdigest() == sha, "Frozen source changed: " + path
+                  lines = data.decode("utf-8").splitlines(keepends=True)
+                  text = data.decode("utf-8")
+                  last = 0
+                  for fragment in FRAGMENTS[path]:
+                      start, end, value = fragment["start_line"], fragment["end_line"], fragment["text"]
+                      assert last < start <= end and text.count(value) == 1, "Fragment overlap/nonunique"
+                      assert "".join(lines[start-1:end]) == value, "Fragment placement differs"
+                      last = end
+                  for fragment in reversed(FRAGMENTS[path]):
+                      del lines[fragment["start_line"]-1:fragment["end_line"]]
+                  preimage = "".join(lines).encode("utf-8")
+                  assert preimage == state["preimage"][path], "Exact reverse differs from Git2830"
+                  assert hashlib.sha256(preimage).hexdigest() == PREIMAGE[path], "Preimage hash differs"
+              return dict(source_commit=state["head"], product_source_commit=state["head"],
+                          business_preimage_commit=PARENT, single_parent=PARENT, approved_changed_files=allowed,
+                          frozen_diagnostic_sha256=FIXED, fragment_ledger_sha256=LEDGER_SHA, exact_fragments_reversed=39,
+                          preimage_sha256=PREIMAGE, other_tracked_entries_equal=177,
+                          index_and_working_equal_commit=True, workflow_id_to_bind=397959305)
+
+          def git(*args):
+              return subprocess.check_output(["git", "--no-optional-locks", *args])
+
+          def tree_at(revision):
+              result = {}
+              for entry in git("ls-tree", "-r", "-z", revision).split(b"\0"):
+                  if entry:
+                      meta, path = entry.split(b"\t", 1)
+                      result[path.decode("utf-8")] = meta.decode("ascii").split()
+              return result
+
+          def gather_state():
+              after, working, index = tree_at("HEAD"), {}, {}
+              for path in sorted(after):
+                  file = Path(path)
+                  regular = stat.S_ISREG(file.lstat().st_mode) and not any(p.is_symlink() for p in (file, *file.parents))
+                  data = file.read_bytes() if regular else b""
+                  blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+                  working[path] = dict(regular=regular, blob=blob)
+              for entry in git("ls-files", "--stage", "-z").split(b"\0"):
+                  if entry:
+                      meta, path = entry.split(b"\t", 1)
+                      key = path.decode("utf-8")
+                      assert key not in index, "Unmerged index"
+                      index[key] = meta.decode("ascii").split()
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              return dict(head=git("rev-parse", "HEAD").decode().strip(),
+                          parents=git("rev-list", "--parents", "-n", "1", "HEAD").decode().split(),
+                          dirty=git("status", "--porcelain=v1", "--untracked-files=no").decode(),
+                          changed=git("diff", "--no-renames", "--name-status", PARENT, "HEAD").decode(),
+                          before_tree=tree_at(PARENT), after_tree=after, index=index, working=working,
+                          source={p:Path(p).read_bytes() for p in FIXED},
+                          preimage={p:git("show", PARENT + ":" + p) for p in FIXED}, inputs=event.get("inputs"))
+
+          receipt = diagnostic_gate_state(os.environ, gather_state())
+          Path("artifacts/task3/interaction-diagnostics-exact4-gate.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          status = dict(purpose="passive interaction evidence only; not a fix", qualification="TESTS NOT RUN",
+                        qualification_zh="仅取证、完整回归未通过，供真机验证", tests_run=False, full_test_gate="NOT PASSED",
+                        source_commit=receipt["source_commit"], product_source_commit=receipt["source_commit"],
+                        business_preimage_commit=PARENT, previous_candidate=PARENT,
+                        product_test_bytes_equal_parent32=False, diagnostic_is_not_a_fix=True,
+                        approved_changed_files=receipt["approved_changed_files"], product_changes=sorted(FIXED),
+                        product_change_scope="three frozen diagnostic Swift files differ from32; other177 tracked entries equal2830; workflow gate only",
+                        exact4_gate=receipt, native_tests_this_run=dict(status="not run", executions=0, selection=[]),
+                        native_execution=[], physical_device_acceptance="not performed",
+                        prior_validation_source_commit="32d6244c7e481de79d74e10a71ecae78635ffc0a",
+                        prior_validation_workflow_id=398234793, prior_validation_run=41261929914,
+                        prior_validation_attempt=1, prior_validation_conclusion="failure",
+                        prior_validation_url="https://github.com/wan780839395-cyber/YueJing/actions/runs/41261929914",
+                        prior_validation_declared=145, prior_validation_selected=144,
+                        prior_validation_started=141, prior_validation_finished=141,
+                        prior_validation_passed=140, prior_validation_failed=1, prior_validation_unexecuted=3, prior_validation_skipped=0,
+                        prior_validation_failure="Tests/YueJingUITests/ReadingFlowUITests.swift:473 shared10s exit/settings hittable wait timed out BEFORE actual exit tap; root cause unknown",
+                        prior_Host8_pass="old32 only; not transferred to diagnostic source N",
+                        prior_validation_applies_to_current_candidate=False, prior_task3_tests_rerun=False,
+                        original_task3_gate="unchanged, failed history preserved; not executed",
+                        physical_2830_feedback="User confirms body scrolls after App switch but central taps cannot recall tools; root unknown; passive diagnosis not repair; nonreproduction is not a fix")
+          Path("artifacts/verification-status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("::warning::TESTS NOT RUN / 仅取证、完整回归未通过，供真机验证")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## TESTS NOT RUN / 仅取证、完整回归未通过，供真机验证\n\n"
+                           "Source/product N: `" + receipt["source_commit"] + "`; unique parent/business preimage: `" + PARENT + "`. "
+                           "Three frozen diagnostic Swift files differ from32; not an identical-product workflow-only build. "
+                           "Full regression **NOT PASSED**. Native test executions0, selection[], native_execution[]; physical-device acceptance not performed. "
+                           "Old32 full Task3 workflow398234793/run41261929914/attempt1 failed: 145declared/144selected/141started+completed/140pass/1fail/3unexecuted/nativeSkip0. "
+                           "ReadingFlowUITests.swift:473 shared10s exit/settings hittable wait failed BEFORE actual exit tap; root unknown. Host8pass belongs only to32, not N. "
+                           "User confirmed2830 App-switch body scrolling works but central recall fails. This passive diagnostic is NOT a fix; nonreproduction is not repair acceptance. "
+                           "No simulator, unit, host, UI, Canvas or full Task3 tests run. Device Release compilation and unsigned packaging only.\n")
+          PY
+          python3 -B scripts/check_device_build_validation_entry.py
+          python3 -B scripts/check_reader_dock_schemes.py --device-release-ci > artifacts/task3/interaction-diagnostics-dock-source.json
+          python3 -B scripts/check_ui_motion_polish.py --device-release-ci > artifacts/task3/interaction-diagnostics-motion-source.json
+          python3 -B scripts/check_ui_control_cohesion.py --device-release-ci > artifacts/task3/interaction-diagnostics-cohesion-source.json
+
+      - name: Require same-source Host9 and lifecycle audit before the natural-root device package
+        if: ${{ inputs.package_scope == 'host-verified-natural-root-5c88543-exact3' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os, re, stat, subprocess, urllib.request
+          from pathlib import Path
+          BASE = '5c88543dc7857cfaa1bfc6944a4dbe96bc1b7de2'
+          REPO = 'wan780839395-cyber/YueJing'
+          SCOPE = 'host-verified-natural-root-5c88543-exact3'
+          HOST = 'Tests/YueJingHostTests/ReaderSceneAuthorityTests.swift'
+          TASK = '.github/workflows/task3-validate.yml'
+          DEVICE = '.github/workflows/ios-build.yml'
+          FIXED = {HOST: (23330, '08a325fff97999c55e6b20923e9f71d37ca4ea6df5b206e9b15f338ba04a2f2c'),
+                   TASK: (26998, 'f692534ab4b229cabf68992462d1a7a56be2a843d356f7b3a458f0e1f6f0ddc6')}
+          REQUIRED = {
+              3: 'Guard the approved Host-only scope before native preparation',
+              13: 'Confirm the prepared Host-only dependency and frozen selection',
+              14: 'Run the 8 real App-host UIKit tests once',
+              15: 'Audit Host9 and lifecycle warnings without another native invocation'}
+          EXCLUDED = {
+              9: 'Run the original 25 TXTCore tests once',
+              10: 'Run 93 ReaderDomain cases (original 89 plus 4 typography cases)',
+              11: 'Run the 6 decoder differential tests and one timed pair in Release',
+              12: 'Measure one sequential synthetic reuse path in Release',
+              16: 'Run 8 real App UI flows (original 6 plus 2 typography and relaunch cases)',
+              17: 'Run the 3 existing Canvas App-host regressions in the same attempt',
+              18: 'Require the exact reviewed 144-case union before device App compilation',
+              19: 'Compile the actual unsigned iPhoneOS arm64 App',
+              20: 'Validate embedded dependencies and resources then package the same commit',
+              22: 'Publish the validated unsigned IPA separately'}
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def validate_source(env, state):
+              require(env['PACKAGE_SCOPE'] == SCOPE and env['GITHUB_REPOSITORY'] == REPO, 'Scope/repository differs')
+              require(env['GITHUB_RUN_ATTEMPT'] == '1' and env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Manual attempt1 only')
+              require(env['GITHUB_REF'] == 'refs/heads/main' and env['GITHUB_WORKFLOW_REF'] == REPO + '/' + DEVICE + '@refs/heads/main', 'Main/workflow differs')
+              head = state['head']
+              require(re.fullmatch(r'[0-9a-f]{40}', head) and head == env['GITHUB_SHA'] == env['GITHUB_WORKFLOW_SHA'], 'Source/workflow SHA differs')
+              require(state['parents'] == [head, BASE] and not state['dirty'], 'Unique parent/clean checkout differs')
+              before, after = state['before'], state['after']
+              allowed = {HOST, TASK, DEVICE}
+              require(len(before) == len(after) == 182 and set(before) == set(after), 'Tracked path set differs')
+              changed = {p for p in before if before[p] != after[p]}
+              require(changed == allowed and all(before[p][:2] == after[p][:2] == ['100644', 'blob'] for p in allowed), 'Exact3 regular changed blobs required')
+              require(set(state['working']) == set(after) == set(state['index']), 'Working/index path set differs')
+              for path, entry in after.items():
+                  require(state['working'][path] == dict(regular=True, blob=entry[2]) and state['index'][path] == [entry[0], entry[2], '0'], 'Working/index differs: ' + path)
+              for path, (size, digest) in FIXED.items():
+                  data = state['source'][path]
+                  require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, 'Frozen source differs: ' + path)
+              run_id = env['HOST_VALIDATION_RUN_ID']
+              require(re.fullmatch(r'[1-9][0-9]*', run_id) and run_id != env['GITHUB_RUN_ID'], 'A distinct positive Host run ID is required')
+              require(state['inputs'] == dict(package_scope=SCOPE, host_validation_run_id=run_id), 'Dispatch inputs differ')
+              return dict(source_commit=head, parent=BASE, approved_changed_files=sorted(allowed), other_tracked_entries_equal=179,
+                          frozen_source_sha256={p:v[1] for p,v in FIXED.items()}, index_and_working_equal_commit=True)
+          def validate_host_run(run, jobs, sha, run_id):
+              require(run['id'] == int(run_id) and run['workflow_id'] == 398234793 and run['run_attempt'] == 1, 'Host run/workflow/attempt differs')
+              require(run['repository']['full_name'] == REPO and run['head_sha'] == sha and run['head_branch'] == 'main', 'Host source/repository differs')
+              require(run['event'] == 'workflow_dispatch' and run['path'] == TASK and run['status'] == 'completed' and run['conclusion'] == 'success', 'Host run not successful manual Task3')
+              require(jobs['total_count'] == len(jobs['jobs']) == 1, 'Expected one unpaginated Host job')
+              job = jobs['jobs'][0]
+              require(job['run_id'] == int(run_id) and job['run_attempt'] == 1 and job['head_sha'] == sha, 'Host job identity differs')
+              require(job['name'] == 'validate' and job['status'] == 'completed' and job['conclusion'] == 'success', 'Host validate job not successful')
+              steps = {step['number']: step for step in job['steps']}
+              require(len(steps) == len(job['steps']), 'Duplicate Host step numbers')
+              for number, name in REQUIRED.items():
+                  step = steps.get(number, {})
+                  require(step.get('name') == name and step.get('status') == 'completed' and step.get('conclusion') == 'success', 'Required Host step did not succeed: ' + name)
+              for number, name in EXCLUDED.items():
+                  step = steps.get(number, {})
+                  require(step.get('name') == name and step.get('conclusion') == 'skipped', 'Out-of-scope Host step was not skipped: ' + name)
+              return dict(run_id=int(run_id), url=run['html_url'], source_commit=sha, workflow_id=398234793, attempt=1,
+                          qualification='HOST_ONLY_NOT_FULL_REGRESSION', host_selected=9, host_passed=9,
+                          native_exit=0, skipped=0, lifecycle_audit='passed', full_regression_passed=False)
+          def git(*args):
+              return subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], *args])
+          def tree(revision):
+              result = {}
+              for row in git('ls-tree', '-r', '-z', revision).split(b'\0'):
+                  if row:
+                      meta, path = row.split(b'\t', 1)
+                      result[path.decode('utf-8')] = meta.decode('ascii').split()
+              return result
+          def gather():
+              after, working, index = tree('HEAD'), {}, {}
+              for path in after:
+                  file = Path(path)
+                  regular = stat.S_ISREG(file.lstat().st_mode) and not any(p.is_symlink() for p in (file, *file.parents))
+                  data = file.read_bytes() if regular else b''
+                  working[path] = dict(regular=regular, blob=hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data).hexdigest())
+              for row in git('ls-files', '--stage', '-z').split(b'\0'):
+                  if row:
+                      meta, path = row.split(b'\t', 1)
+                      key = path.decode('utf-8')
+                      require(key not in index, 'Unmerged index')
+                      index[key] = meta.decode('ascii').split()
+              return dict(head=git('rev-parse', 'HEAD').decode().strip(), parents=git('rev-list', '--parents', '-n', '1', 'HEAD').decode().split(),
+                          dirty=git('status', '--porcelain=v1', '--untracked-files=all'), before=tree(BASE), after=after,
+                          working=working, index=index, source={p:Path(p).read_bytes() for p in FIXED},
+                          inputs=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8')).get('inputs'))
+          receipt = validate_source(os.environ, gather())
+          out = Path('artifacts/task3')
+          out.mkdir(parents=True, exist_ok=True)
+          def public_get(suffix, filename):
+              request = urllib.request.Request('https://api.github.com/repos/' + REPO + suffix,
+                  headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'YueJing-same-source-Host-gate', 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  raw = response.read()
+              (out / filename).write_bytes(raw)
+              return json.loads(raw)
+          run_id = os.environ['HOST_VALIDATION_RUN_ID']
+          run = public_get('/actions/runs/' + run_id, 'host-prerequisite-run.json')
+          jobs = public_get('/actions/runs/' + run_id + '/attempts/1/jobs?per_page=100', 'host-prerequisite-jobs.json')
+          host_validation = validate_host_run(run, jobs, receipt['source_commit'], run_id)
+          receipt['host_validation'] = host_validation
+          (out / 'natural-root-exact3-gate.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+          status = dict(purpose='device validation of existing native-scene recovery after Host fixture correction',
+                        qualification='TESTS NOT RUN', tests_run=False, source_commit=receipt['source_commit'], previous_candidate=BASE,
+                        full_test_gate='NOT PASSED: only previous same-source Host9 passed; other137 outside this Host scope',
+                        approved_changed_files=receipt['approved_changed_files'], product_changes=[],
+                        product_change_scope='Host fixture and two workflow gates only; production source equals parent5c',
+                        native_tests_this_run=dict(status='not run', executions=0, selection=[]), native_execution=[],
+                        physical_device_acceptance='not performed', host_validation=host_validation, exact3_gate=receipt)
+          Path('artifacts/verification-status.json').write_text(json.dumps(status, indent=2) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+              output.write('## Device build only: TESTS NOT RUN in this attempt\n\nSame-source Host9 and lifecycle audit passed: ' + host_validation['url']
+                  + '. Full146 regression not passed. Physical-device acceptance not performed; original App-switch symptom remains for user retest.\n')
+          print(json.dumps(receipt, indent=2))
+          PY
+
+      - name: Freeze the workflow-only single C reproduction package and retain the nine UI failures
+        if: ${{ inputs.package_scope == 'c-only-repro-09c61b5-exact1' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os, re, stat, subprocess, sys
+          from pathlib import Path
+          BASE = '09c61b53f456ef8ddf9319f96bbde8c7f6b1db81'
+          REPO = 'wan780839395-cyber/YueJing'
+          DEVICE = '.github/workflows/ios-build.yml'
+          SCOPE = 'c-only-repro-09c61b5-exact1'
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def validate_c_repro_source(env, state):
+              require(env['PACKAGE_SCOPE'] == SCOPE and env['GITHUB_REPOSITORY'] == REPO, 'Single C scope/repository differs')
+              require(env['GITHUB_RUN_ATTEMPT'] == '1' and env['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Manual attempt1 only')
+              require(env['GITHUB_REF'] == 'refs/heads/main' and env['GITHUB_WORKFLOW_REF'] == REPO + '/' + DEVICE + '@refs/heads/main', 'Main/workflow differs')
+              head = state['head']
+              require(re.fullmatch(r'[0-9a-f]{40}', head) and head == env['GITHUB_SHA'] == env['GITHUB_WORKFLOW_SHA'], 'Source/workflow SHA differs')
+              require(state['parents'] == [head, BASE] and not state['dirty'], 'Unique parent/clean checkout differs')
+              before, after = state['before'], state['after']
+              require(len(before) == len(after) == 186 and set(before) == set(after), 'Tracked path set differs')
+              changed = {p for p in before if before[p] != after[p]}
+              require(changed == {DEVICE} and before[DEVICE][:2] == after[DEVICE][:2] == ['100644', 'blob'], 'Only the regular device workflow may change')
+              require(set(state['working']) == set(after) == set(state['index']), 'Working/index path set differs')
+              for path, entry in after.items():
+                  require(state['working'][path] == dict(regular=True, blob=entry[2]) and state['index'][path] == [entry[0], entry[2], '0'], 'Working/index differs: ' + path)
+              inputs = state['inputs']
+              require(isinstance(inputs, dict) and set(inputs) <= {'package_scope', 'host_validation_run_id'} and inputs.get('package_scope') == SCOPE and inputs.get('host_validation_run_id', '') == '', 'Dispatch inputs differ')
+              return dict(source_commit=head, parent=BASE, app_candidate=BASE, approved_changed_files=[DEVICE],
+                          other_tracked_entries_equal=185, production_source_equals_app_candidate=True, index_and_working_equal_commit=True)
+          def git(*args):
+              return subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], *args])
+          def tree(revision):
+              result = {}
+              for row in git('ls-tree', '-r', '-z', revision).split(b'\0'):
+                  if row:
+                      meta, path = row.split(b'\t', 1)
+                      result[path.decode('utf-8')] = meta.decode('ascii').split()
+              return result
+          after, working, index, source_hashes = tree('HEAD'), {}, {}, {}
+          for path in after:
+              file = Path(path)
+              regular = stat.S_ISREG(file.lstat().st_mode) and not any(p.is_symlink() for p in (file, *file.parents))
+              data = file.read_bytes() if regular else b''
+              working[path] = dict(regular=regular, blob=hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data).hexdigest())
+              source_hashes[path] = hashlib.sha256(data).hexdigest()
+          for row in git('ls-files', '--stage', '-z').split(b'\0'):
+              if row:
+                  meta, path = row.split(b'\t', 1)
+                  key = path.decode('utf-8')
+                  require(key not in index, 'Unmerged index')
+                  index[key] = meta.decode('ascii').split()
+          state = dict(head=git('rev-parse', 'HEAD').decode().strip(), parents=git('rev-list', '--parents', '-n', '1', 'HEAD').decode().split(),
+                       dirty=git('status', '--porcelain=v1', '--untracked-files=all'), before=tree(BASE), after=after, working=working, index=index,
+                       inputs=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8')).get('inputs'))
+          receipt = validate_c_repro_source(os.environ, state)
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          import task3_test_inventory as inventory
+          reviewed = inventory.validate_source()
+          require(reviewed['all_declared'] == 147 and reviewed['selected'] == 146, 'Reviewed inventory changed')
+          out = Path('artifacts/task3')
+          out.mkdir(parents=True, exist_ok=True)
+          receipt.update(run_id=os.environ['GITHUB_RUN_ID'], run_attempt='1', files=source_hashes)
+          (out / 'c-only-repro-exact1-gate.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+          status = dict(purpose='unchanged single C App for iPhone13/iOS16.6.1 manual reproduction; not a fix',
+                        qualification='TESTS NOT RUN', tests_run=False, full_test_gate='NOT PASSED: prior App candidate has nine UI failures',
+                        full_regression_passed=False, source_commit=receipt['source_commit'], app_candidate=BASE, previous_candidate=BASE,
+                        approved_changed_files=[DEVICE], product_changes=[], product_change_scope='Device workflow only; all App, Sources, Tests, project, dependencies and resources equal parent09c61b5',
+                        native_tests_this_run=dict(status='not run', executions=0, selection=[]), native_execution=[],
+                        prior_validation_source_commit=BASE, prior_validation_run=41424997189, prior_validation_attempt=1,
+                        prior_validation_url='https://github.com/' + REPO + '/actions/runs/41424997189',
+                        prior_validation_selected=146, prior_validation_started=143, prior_validation_finished=143,
+                        prior_validation_passed=134, prior_validation_failed=9, prior_validation_unexecuted=3, prior_validation_skipped=0,
+                        prior_validation_failure='Eight UI cases fail ReadingFlowUITests.swift:547 before expand; accessibility case waits for offscreen collapse and fails at656. Business assertions and App-return recall were not reached.',
+                        original_task3_gate='unchanged; not executed in this build-only attempt', physical_device_acceptance='not performed',
+                        user_operations='iPhone only: existing TrollStore, Files, synthetic TXT import and screen recording; no user Mac required', exact1_gate=receipt)
+          Path('artifacts/verification-status.json').write_text(json.dumps(status, indent=2) + '\n', encoding='utf-8')
+          print('::warning::TESTS NOT RUN / full regression NOT PASSED / single C reproduction package, not a repair')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+              output.write('## Single C manual reproduction IPA: TESTS NOT RUN\n\nWorkflow-only child of `' + BASE + '`. App and tests unchanged. '
+                  + 'Prior full run41424997189/1:146 selected,143 completed,134 passed,9 UI failed,3 unexecuted,0 skipped. '
+                  + 'No unit, Host, UI or Canvas test runs in this attempt. Full regression NOT PASSED. '
+                  + 'Device build/package checks remain required. User operates iPhone only; physical-device acceptance is not performed.\n')
+          print(json.dumps(receipt, indent=2))
+          PY
+
+      - name: Require the exact six-path C dock repair and its same-source UI assertion failure
+        if: ${{ inputs.package_scope == 'c-dock-failure-1b2117-exact6' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_c_dock_failure_repair.py --device-repro-gate
+
+      - name: Require the exact five-path exit recovery and same-source UI-only failure evidence
+        if: ${{ inputs.package_scope == 'c-exit-recovery-2f962b6-exact5' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_c_exit_recovery.py --device-repro-gate
+
+      - name: Require unchanged parent66 App and tests plus its audited146 before package-only continuation
+        if: ${{ inputs.package_scope == 'full146-package-66d1291-exact3' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_full146_package_resume.py --device-package-gate
+
+      - name: Require exact eight-path bookmark dock recovery and same-source full UI-only failure
+        if: ${{ inputs.package_scope == 'bookmark-dock-da2f05a-exact8' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_dock_recovery.py --device-repro-gate
+
+      - name: Require exact three-path Host log diagnostic continuation from fixed a657de2 evidence
+        if: ${{ inputs.package_scope == 'bookmark-host-log-a657de2-exact3' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_dock_recovery.py --host-log-package-gate
+
+      # BEGIN BOOKMARK UI LOCATOR PACKAGE GATE
+      - name: Require the fixed bookmark UI locator evidence and exact three-file package scope
+        if: ${{ inputs.package_scope == 'bookmark-ui-locator-c77853a-exact3' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_ui_locator_package.py --package-gate
+      # END BOOKMARK UI LOCATOR PACKAGE GATE
+
+      # BEGIN BOOKMARK TIMEOUT PACKAGE GATE
+      - name: Require the fixed bookmark timeout evidence and exact three-file package scope
+        if: ${{ inputs.package_scope == 'bookmark-timeout-fe09e95-exact3' }}
+        env:
+          PACKAGE_SCOPE: ${{ inputs.package_scope }}
+          HOST_VALIDATION_RUN_ID: ${{ inputs.host_validation_run_id }}
+          NATIVE_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_timeout_package.py --package-gate --source "$GITHUB_SHA" --run-id "$HOST_VALIDATION_RUN_ID"
+      # END BOOKMARK TIMEOUT PACKAGE GATE
+
+      - name: Verify the selected native toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          test -d "$DEVELOPER_DIR"
+          {
+            printf 'Source: %s\n' "$GITHUB_SHA"
+            sw_vers
+            uname -m
+            xcodebuild -version
+            xcrun swift --version
+          } 2>&1 | tee artifacts/toolchain.log
+          grep -Fx 'Xcode 16.4' artifacts/toolchain.log
+          grep -Fx 'Build version 16F6' artifacts/toolchain.log
+          grep -F 'Apple Swift version 6.1.2 ' artifacts/toolchain.log
+          test "$(uname -m)" = arm64
+
+      - name: Verify XcodeGen release and generate the project
+        run: |
+          set -euo pipefail
+          mkdir -p _tooling
+          curl --fail --location --proto '=https' --tlsv1.2 --max-time 120 \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" \
+            --output _tooling/xcodegen.zip
+          printf '%s  %s\n' "$XCODEGEN_SHA256" '_tooling/xcodegen.zip' | shasum -a 256 -c -
+          ditto -x -k _tooling/xcodegen.zip _tooling
+          test -x _tooling/xcodegen/bin/xcodegen
+          _tooling/xcodegen/bin/xcodegen --version | tee artifacts/xcodegen.log
+          python3 -c 'import os, re, sys; from pathlib import Path; actual = re.findall(r"\b[0-9]+\.[0-9]+\.[0-9]+\b", Path("artifacts/xcodegen.log").read_text()); sys.exit(0 if actual == [os.environ["XCODEGEN_VERSION"]] else "Unexpected XcodeGen version output")'
+          _tooling/xcodegen/bin/xcodegen generate --spec project.yml --project . \
+            2>&1 | tee artifacts/project-generation.log
+
+      - name: Resolve and verify the official pinned GRDB dependency once
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            2>&1 | tee artifacts/dependency-resolution.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/dependency-resolution-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 scripts/validate_task3.py resolved
+
+      - name: Require the original fixed GRDB checkout for the single C reproduction package
+        if: ${{ inputs.package_scope == 'c-only-repro-09c61b5-exact1' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          receipt = json.loads(Path('artifacts/task3/dependency-resolution.json').read_text(encoding='utf-8'))
+          fixed = '4de97e6903d29697caae1179cdef8479c64c2639'
+          if not (receipt['package']['location'] == 'https://github.com/groue/GRDB.swift.git'
+                  and receipt['package']['state'] == dict(revision=fixed, version='7.0.0')
+                  and receipt['checkout_revision'] == fixed
+                  and receipt['package_manifest_sha256'] == '8140971be34f0cc80ef71e96a2b709ff98358a5c7412fe2e2a1687a4cb21867a'):
+              raise ValueError('GRDB differs from the original single C candidate dependency')
+          Path('artifacts/task3/c-only-fixed-dependency.json').write_text(json.dumps(dict(source_commit=os.environ['GITHUB_SHA'], revision=fixed,
+              package_manifest_sha256=receipt['package_manifest_sha256'], passed=True), indent=2) + '\n', encoding='utf-8')
+          PY
+
+      - name: Require the original fixed GRDB checkout for the C dock failure reproduction package
+        if: ${{ inputs.package_scope == 'c-dock-failure-1b2117-exact6' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_c_dock_failure_repair.py --fixed-dependency
+
+      - name: Require the original fixed GRDB checkout for the exit recovery diagnosis package
+        if: ${{ inputs.package_scope == 'c-exit-recovery-2f962b6-exact5' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_c_exit_recovery.py --fixed-dependency
+
+      - name: Require the fixed official GRDB checkout for the audited146 package continuation
+        if: ${{ inputs.package_scope == 'full146-package-66d1291-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_full146_package_resume.py --fixed-dependency
+
+      - name: Require fixed official GRDB for the bookmark dock diagnostic package
+        if: ${{ inputs.package_scope == 'bookmark-dock-da2f05a-exact8' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_dock_recovery.py --fixed-dependency
+
+      - name: Require fixed official GRDB for the Host log diagnostic continuation
+        if: ${{ inputs.package_scope == 'bookmark-host-log-a657de2-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_dock_recovery.py --host-log-fixed-dependency
+
+      # BEGIN BOOKMARK UI LOCATOR PACKAGE DEPENDENCY
+      - name: Require fixed official GRDB for the bookmark UI locator diagnostic package
+        if: ${{ inputs.package_scope == 'bookmark-ui-locator-c77853a-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_ui_locator_package.py --fixed-dependency
+      # END BOOKMARK UI LOCATOR PACKAGE DEPENDENCY
+
+      # BEGIN BOOKMARK TIMEOUT PACKAGE DEPENDENCY
+      - name: Require fixed official GRDB for the bookmark timeout diagnostic package
+        if: ${{ inputs.package_scope == 'bookmark-timeout-fe09e95-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_bookmark_timeout_package.py --fixed-dependency --source "$GITHUB_SHA"
+      # END BOOKMARK TIMEOUT PACKAGE DEPENDENCY
+
+      - name: Verify Release settings exclude the test-only diagnostics
+        run: |
+          set -euo pipefail
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO -showBuildSettings -json \
+            > artifacts/release-build-settings.json
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          selected = {item["target"]: item["buildSettings"] for item in json.loads(Path("artifacts/release-build-settings.json").read_text())
+                      if item["target"] == "YueJing"}
+          assert set(selected) == {"YueJing"}, "Missing App settings"
+          for target, values in selected.items():
+              assert values["CONFIGURATION"] == "Release" and values["SWIFT_VERSION"] == "6.0", target
+              assert values["IPHONEOS_DEPLOYMENT_TARGET"] == "16.6" and values["CODE_SIGNING_ALLOWED"] == "NO", target
+              assert "DEBUG" not in values.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split(), target
+              assert not re.search(r"(?:^|\s)-D\s*DEBUG(?:\s|$)", values.get("OTHER_SWIFT_FLAGS", "")), target
+          Path("artifacts/release-settings-verification.json").write_text(json.dumps(dict(configuration="Release", DEBUG=False, targets=sorted(selected)), indent=2) + "\n")
+          PY
+
+      - name: Build one unsigned iPhoneOS arm64 App for device verification only
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild \
+            -project YueJing.xcodeproj \
+            -scheme YueJing \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/build.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate device dependencies and package an IPA with TESTS NOT RUN manifest
+        id: package
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, runpy, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          g = runpy.run_path("scripts/validate_task3.py")
+          app, require, run, digest = g["APP"], g["require"], g["run"], g["digest"]
+          require(Path("artifacts/build-exit-code.txt").read_text().strip() == "0", "Device build failed")
+          g["unsigned"](app)
+          require(not list(app.rglob("embedded.mobileprovision")) and not list(app.rglob("_CodeSignature")), "Signing material present")
+          import plistlib
+          binaries = [app / "YueJing"]
+          for name, identity in (("TXTCore", "dev.yuejing.txtcore"), ("ReaderDomain", "dev.yuejing.reader-domain")):
+              framework = app / "Frameworks" / (name + ".framework")
+              require(framework.is_dir() and not framework.is_symlink(), "Missing embedded framework: " + name)
+              info = plistlib.loads((framework / "Info.plist").read_bytes())
+              require(info.get("CFBundleIdentifier") == identity and info.get("MinimumOSVersion") == "16.6"
+                      and info.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Framework metadata mismatch")
+          for framework in (app / "Frameworks").glob("*.framework"):
+              info = plistlib.loads((framework / "Info.plist").read_bytes())
+              binaries.append(framework / info["CFBundleExecutable"])
+          binaries += list((app / "Frameworks").glob("*.dylib"))
+          images, rpaths, evidence = {}, {}, []
+          for binary in binaries:
+              require(binary.is_file() and not binary.is_symlink(), "Missing embedded binary")
+              require(run(["xcrun", "lipo", "-archs", str(binary)]).split() == ["arm64"], "Non-arm64 binary")
+              build = run(["xcrun", "vtool", "-show-build", str(binary)])
+              require(re.search(r"^\s*platform IOS\s*$", build, re.MULTILINE), "Not a device image")
+              minimum = re.search(r"^\s*minos (\d+)\.(\d+)(?:\.\d+)?\s*$", build, re.MULTILINE)
+              require(minimum and tuple(map(int, minimum.groups())) <= (16, 6), "Requires newer iOS")
+              g["unsigned"](binary)
+              load = run(["xcrun", "otool", "-l", str(binary)])
+              rpaths[binary] = re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset \d+\)", load)
+              images[binary] = [line.strip().split(" (", 1)[0] for line in run(["xcrun", "otool", "-L", str(binary)]).splitlines()[1:] if line.strip()]
+          graph = {}
+          for binary, links in images.items():
+              edges = []
+              for link in links:
+                  if link.startswith(("/System/Library/", "/usr/lib/")):
+                      continue
+                  paths = []
+                  if link.startswith("@rpath/"):
+                      for base in rpaths[binary] + rpaths[binaries[0]]:
+                          base = base.replace("@executable_path", str(app)).replace("@loader_path", str(binary.parent))
+                          paths.append(Path(base) / link[len("@rpath/"):])
+                  elif link.startswith(("@executable_path/", "@loader_path/")):
+                      paths.append(Path(link.replace("@executable_path", str(app)).replace("@loader_path", str(binary.parent))))
+                  matches = [path.resolve() for path in paths if path.is_file() and path.resolve().is_relative_to(app.resolve())]
+                  require(matches and matches[0] in images, "Unresolved dependency: " + link)
+                  edges.append(matches[0])
+              graph[binary] = edges
+              evidence.append(dict(binary=str(binary.relative_to(app)), sha256=digest(binary), dependencies=links))
+          reached, pending = set(), [binaries[0]]
+          while pending:
+              binary = pending.pop()
+              if binary not in reached:
+                  reached.add(binary)
+                  pending.extend(graph[binary])
+          require(all(app / "Frameworks" / (name + ".framework") / name in reached for name in ("TXTCore", "ReaderDomain")), "Custom framework not loaded")
+          checkout = g["grdb_checkout"]()
+          privacy = checkout / "GRDB/PrivacyInfo.xcprivacy"
+          resources = [path for path in app.rglob("PrivacyInfo.xcprivacy") if digest(path) == digest(privacy)]
+          require(resources, "Missing or changed GRDB privacy resource")
+          license_path = app / "GRDB-LICENSE.txt"
+          require(license_path.is_file() and digest(license_path) == digest(Path("App/Resources/GRDB-LICENSE.txt"))
+                  and digest(license_path) == digest(checkout / "LICENSE"), "GRDB license mismatch")
+          report = dict(source_commit=os.environ["GITHUB_SHA"], actual_images=evidence, signing="unsigned",
+                        grdb_privacy_resources=[str(path.relative_to(app)) for path in resources],
+                        grdb_privacy_sha256=digest(privacy), grdb_license_sha256=digest(license_path),
+                        full_test_gate=('NOT RUN THIS BUILD; prior146 passed on identical App/Tests bytes'
+                            if json.loads(Path('artifacts/verification-status.json').read_text(encoding='utf-8')).get('prior_full146_passed') is True
+                            else 'not passed'), purpose="independent device verification only")
+          Path("artifacts/device-dependency-verification.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+          python3 scripts/package_ipa.py 2>&1 | tee artifacts/package.log
+          python3 - <<'PY'
+          import hashlib, json, os, plistlib, re, zipfile
+          from pathlib import Path
+          out = Path("artifacts")
+          app = Path("build/DerivedData/Build/Products/Release-iphoneos/YueJing.app")
+          manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+          version = manifest.get("version")
+          build = manifest.get("build")
+          ipa_name = manifest.get("ipa_file")
+          assert isinstance(version, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", version), "Invalid manifest version"
+          assert isinstance(build, str) and re.fullmatch(r"[1-9][0-9]*", build), "Invalid manifest build"
+          assert ipa_name == f"YueJing-{version}.ipa" and "TESTS-NOT-RUN" not in ipa_name, "Unexpected manifest IPA filename"
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          assert info.get("CFBundleShortVersionString") == version and info.get("CFBundleVersion") == build, "Manifest version/build differs from built App"
+          ipa = out / ipa_name
+          assert ipa.is_file() and not ipa.is_symlink(), "Expected packaged IPA is missing"
+          assert [path.name for path in out.glob("*.ipa")] == [ipa_name], "Unexpected extra IPA in artifacts"
+          expected = {"Payload/YueJing.app/" + path.relative_to(app).as_posix(): path for path in app.rglob("*") if path.is_file()}
+          assert "Payload/YueJing.app/Assets.car" in expected and manifest.get("app_icon_files"), "Missing compiled icon resources"
+          assert all("Payload/YueJing.app/" + name in expected for name in manifest["app_icon_files"]), "Missing referenced icon PNG"
+          with zipfile.ZipFile(ipa) as archive:
+              names = archive.namelist()
+              assert len(names) == len(set(names)) and archive.testzip() is None, "Duplicate/corrupt IPA entries"
+              assert all(name.startswith("Payload/") and ".." not in Path(name).parts for name in names), "Unexpected IPA layout"
+              assert {name for name in names if not name.endswith("/")} == set(expected), "Packaged file set differs"
+              assert all(archive.read(name) == path.read_bytes() for name, path in expected.items()), "Packaged bytes differ"
+          status = json.loads((out / "verification-status.json").read_text(encoding="utf-8"))
+          assert status["source_commit"] == manifest["source_commit"], "Package source differs from frozen status"
+          assert status["qualification"] == "TESTS NOT RUN" and status["tests_run"] is False
+          assert status["native_tests_this_run"] == dict(status="not run", executions=0, selection=[])
+          assert status["physical_device_acceptance"] == "not performed"
+          manifest.update(status)
+          manifest.update(ipa_file=ipa.name, verified_packaged_files=len(expected), device_build="passed",
+                          device_dependencies="passed", packaging="passed")
+          assert manifest["ipa_bytes"] == ipa.stat().st_size, "IPA size mismatch"
+          assert manifest["ipa_sha256"] == hashlib.sha256(ipa.read_bytes()).hexdigest(), "IPA hash mismatch"
+          (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          names = [ipa.name, "manifest.json", "verification-status.json", "device-dependency-verification.json"]
+          (out / "SHA256SUMS").write_text("".join(hashlib.sha256((out / name).read_bytes()).hexdigest() + "  " + name + "\n" for name in names), encoding="utf-8")
+          if os.environ.get("GITHUB_OUTPUT"):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write(f"ipa_file={ipa.name}\nipa_path=artifacts/{ipa.name}\n")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Preserve this attempt's products and raw evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reading-ui-TESTS-NOT-RUN-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            ${{ steps.package.outputs.ipa_path || 'artifacts/YueJing-*.ipa' }}
+            artifacts/manifest.json
+            artifacts/verification-status.json
+            artifacts/device-dependency-verification.json
+            artifacts/release-build-settings.json
+            artifacts/release-settings-verification.json
+            artifacts/SHA256SUMS
+            artifacts/*.log
+            artifacts/*-exit-code.txt
+            artifacts/task3/
+            artifacts/build.xcresult
+          retention-days: 3
+          if-no-files-found: warn

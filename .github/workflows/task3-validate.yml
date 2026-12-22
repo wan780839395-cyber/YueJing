@@ -1,0 +1,1948 @@
+name: Task 3 tests and conditional unsigned IPA
+run-name: Task 3 validate once · ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      validation_scope:
+        description: Explicit development or acceptance scope; frozen historical scopes are not general defaults
+        required: true
+        type: choice
+        default: select-explicit-scope
+        options:
+          - select-explicit-scope
+          - development-targeted
+          - full
+          - host-natural-root-5c88543-exact3
+          - reuse-native-205-d2110a9
+          - epub-compat-33
+          - epub-paging-6
+          - epub-reading-15
+          - epub-diagnostic-a0fbb60
+          - neon-device-022
+          - neon-device-023
+          - woff2-native-024
+          - userfont-native-025
+          - fontpicker-native-026
+          - fontcopy-native-027
+          - bookmark-device-028
+          - search-device-029
+          - search-return-device-030
+          - device-active
+          - epub-opening-followup-3
+          - epub-author-layout
+      scope_acknowledgement:
+        description: For device-only, full or historical scopes, repeat the exact scope after reviewing its frozen contract
+        type: string
+        default: ''
+      development_source_sha:
+        description: Approved full candidate SHA for scopes requiring source binding
+        type: string
+        default: ''
+      development_plan_sha256:
+        description: Approved SHA256 of the exact plan bound to the selected scope
+        type: string
+        default: ''
+      allow_unqualified_ipa:
+        description: Explicitly allow DEVICE_DIAGNOSTIC_ONLY / UI_NOT_QUALIFIED when native tests fail
+        required: true
+        type: boolean
+        default: false
+      build_ipa:
+        description: Build device IPA after all selected validation attempts; qualification remains independent
+        required: true
+        type: boolean
+        default: false
+      prior_validation_run:
+        description: Delivery only - successful same-source followup validation run; empty for new targeted validation
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      device_route: ${{ steps.admit.outputs.device_route }}
+      delivery_mode: ${{ steps.privacy.outputs.delivery_mode }}
+      development_partitions: ${{ steps.admit.outputs.development_partitions || '["all"]' }}
+      development_single_mac: ${{ steps.admit.outputs.development_single_mac }}
+    env:
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      SCOPE_ACKNOWLEDGEMENT: ${{ inputs.scope_acknowledgement }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Reject default unknown unbound or unacknowledged scopes before native preparation
+        id: admit
+        run: python3 -B scripts/workflow_admission.py
+      - name: Bind delivery policy to checked-out product before any artifact-producing job
+        id: privacy
+        run: python3 -B scripts/private_kokoro_delivery.py policy
+
+  validate:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'full' || inputs.validation_scope == 'host-natural-root-5c88543-exact3' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out this source revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.validation_scope == 'host-natural-root-5c88543-exact3' && 2 || 1 }}
+
+      - name: Guard the approved Host-only scope before native preparation
+        id: scope
+        env:
+          VALIDATION_SCOPE: ${{ inputs.validation_scope || 'full' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          BASE = '5c88543dc7857cfaa1bfc6944a4dbe96bc1b7de2'
+          HOST = 'Tests/YueJingHostTests/ReaderSceneAuthorityTests.swift'
+          WORKFLOW = '.github/workflows/task3-validate.yml'
+          DEVICE_WORKFLOW = '.github/workflows/ios-build.yml'
+          SCOPE = 'host-natural-root-5c88543-exact3'
+          FROZEN = '08a325fff97999c55e6b20923e9f71d37ca4ea6df5b206e9b15f338ba04a2f2c'
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def validate_host(scope, attempt, event, ref, sha, head, parents, previous, current, blob, worktree, status):
+              require(scope == SCOPE, 'Unapproved Host-only scope')
+              require(attempt == '1' and event == 'workflow_dispatch' and ref == 'refs/heads/main', 'Host-only run identity differs')
+              require(head == sha and parents == [head, BASE] and not status, 'Host-only checkout/unique parent/clean state differs')
+              changed = {p for p in set(previous) | set(current) if previous.get(p) != current.get(p)}
+              require(changed == {HOST, WORKFLOW, DEVICE_WORKFLOW}, 'Host-only commit must change exactly the three approved paths')
+              require(all(current[p][0:2] == ['100644', 'blob'] for p in changed), 'Host-only paths must be regular 100644 blobs')
+              require(len(blob) == 23330 and hashlib.sha256(blob).hexdigest() == FROZEN and worktree == blob, 'Frozen Host blob/worktree differs')
+              return dict(scope=scope, qualification='HOST_ONLY_NOT_FULL_REGRESSION', source_commit=sha,
+                          parent=BASE, changed_paths=sorted(changed), host_sha256=FROZEN, host_bytes=len(blob),
+                          selected=9, full_selected=146, full_passed=False, ui_execution_authorized=False, ipa_authorized=False)
+          def git(*args):
+              return subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], *args])
+          def tree(revision):
+              result = {}
+              for row in git('ls-tree', '-r', '-z', revision).split(b'\0'):
+                  if row:
+                      meta, path = row.split(b'\t', 1)
+                      result[path.decode('utf-8')] = meta.decode('ascii').split()
+              return result
+          scope = os.environ['VALIDATION_SCOPE']
+          require(scope in ('full', SCOPE), 'Unknown validation scope')
+          if scope == SCOPE:
+              head = git('rev-parse', 'HEAD').decode().strip()
+              receipt = validate_host(scope, os.environ['GITHUB_RUN_ATTEMPT'], os.environ['GITHUB_EVENT_NAME'],
+                  os.environ['GITHUB_REF'], os.environ['GITHUB_SHA'], head,
+                  git('rev-list', '--parents', '-n', '1', 'HEAD').decode().split(), tree(BASE), tree('HEAD'),
+                  git('show', 'HEAD:' + HOST), Path(HOST).read_bytes(), git('status', '--porcelain=v1', '--untracked-files=all'))
+              receipt.update(run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+              Path('artifacts/task3').mkdir(parents=True, exist_ok=True)
+              with Path('artifacts/task3/host-only-scope.json').open('x', encoding='utf-8') as output:
+                  json.dump(receipt, output, indent=2)
+              print(json.dumps(receipt))
+          else:
+              print('Full regression selected; original full gates remain required.')
+          PY
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        id: toolchain
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Confirm generated project from the shared preparation receipt
+        id: project
+        run: test -f YueJing.xcodeproj/project.pbxproj
+
+      - name: Resolve the official pinned GRDB and ZIPFoundation dependencies once
+        id: dependencies
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            2>&1 | tee artifacts/task3/dependency-resolution.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/dependency-resolution-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 scripts/validate_task3.py resolved
+
+      - name: Select an installed arm64 iPhone simulator and verify test targets
+        id: simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > artifacts/task3/devices.json
+          xcrun simctl list runtimes -j > artifacts/task3/runtimes.json
+          python3 scripts/validate_task3.py select-simulator
+          python3 scripts/validate_task3.py settings
+
+      - name: Freeze reviewed case inventory and this committed candidate
+        id: candidate
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B scripts/task3_test_inventory.py --self-check > artifacts/task3/reviewed-inventory.json.log
+          python3 -B scripts/run_reading_ui_tests.py --preflight --self-check > artifacts/task3/app-parser-preflight.json.log
+          python3 -B scripts/check_epub_batch.py --self-check > artifacts/task3/epub-batch-preflight.json
+          python3 -B scripts/audit_native_case_events.py --self-check > artifacts/task3/native-event-parser-preflight.json
+          python3 -B scripts/check_validation_aggregation.py > artifacts/task3/aggregation-preflight.log
+          python3 -B scripts/check_webkit_linkage.py --self-check > artifacts/task3/webkit-linkage-preflight.json
+          python3 -B scripts/validate_task3.py freeze-candidate
+
+      - name: Display current full selection counts without implying execution
+        if: ${{ inputs.validation_scope == 'full' }}
+        run: python3 -B scripts/workflow_selection.py --full
+
+      - name: Run reviewed TXTCore selection from inventory
+        id: core
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          selection_text="$(python3 -B scripts/task3_test_inventory.py --selection TXTCoreTests)" || exit "$?"
+          read -r -a selection <<< "$selection_text"
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme TXTCore -configuration Debug \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath build/Task3Tests -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/TXTCoreTests.xcresult \
+            -parallel-testing-enabled NO "${selection[@]}" \
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test 2>&1 | tee artifacts/task3/TXTCoreTests.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/TXTCoreTests-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 -B scripts/validate_task3.py test-counts TXTCoreTests
+
+      - name: Run reviewed ReaderDomain selection including EPUB and A06
+        id: domain
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          selection_text="$(python3 -B scripts/task3_test_inventory.py --selection ReaderDomainTests)" || exit "$?"
+          read -r -a selection <<< "$selection_text"
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme ReaderDomain -configuration Debug \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath build/Task3Tests -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/ReaderDomainTests.xcresult \
+            -parallel-testing-enabled NO "${selection[@]}" \
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test 2>&1 | tee artifacts/task3/ReaderDomainTests.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/ReaderDomainTests-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 -B scripts/validate_task3.py test-counts ReaderDomainTests
+
+      - name: Run reviewed decoder differential selection in Release
+        id: block
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          python3 scripts/validate_task3.py decoder-comparison-settings || exit "$?"
+          selection_text="$(python3 -B scripts/task3_test_inventory.py --selection TXTBlockDecoderTests)" || exit "$?"
+          read -r -a selection <<< "$selection_text"
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme TXTCore -configuration Release \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath build/Task3DecoderComparison -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/TXTBlockDecoderTests.xcresult \
+            -parallel-testing-enabled NO "${selection[@]}" \
+            CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test 2>&1 | tee artifacts/task3/TXTBlockDecoderTests.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/TXTBlockDecoderTests-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 -B scripts/validate_task3.py test-counts TXTBlockDecoderTests || exit "$?"
+          python3 scripts/validate_task3.py decoder-comparison
+
+      - name: Measure one sequential synthetic reuse path in Release
+        id: measurement
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          python3 scripts/validate_task3.py measurement-settings || exit "$?"
+          selection_text="$(python3 -B scripts/task3_test_inventory.py --selection ProcessingReuseMeasurementTests)" || exit "$?"
+          read -r -a selection <<< "$selection_text"
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme ReaderDomain -configuration Release \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath build/Task3Measurements -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/ProcessingReuseMeasurementTests.xcresult \
+            -parallel-testing-enabled NO "${selection[@]}" \
+            CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test 2>&1 | tee artifacts/task3/ProcessingReuseMeasurementTests.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/ProcessingReuseMeasurementTests-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 -B scripts/validate_task3.py test-counts ProcessingReuseMeasurementTests || exit "$?"
+          python3 scripts/validate_task3.py processing-measurements
+
+      - name: Confirm the prepared Host-only dependency and frozen selection
+        id: host_preflight
+        if: ${{ success() && inputs.validation_scope == 'host-natural-root-5c88543-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          import task3_test_inventory as inventory
+          import validate_task3 as validator
+          validator.check_candidate()
+          dependency = json.loads(Path('artifacts/task3/dependency-resolution.json').read_text(encoding='utf-8'))
+          if dependency['package']['state']['revision'] != '4de97e6903d29697caae1179cdef8479c64c2639' or dependency['checkout_revision'] != '4de97e6903d29697caae1179cdef8479c64c2639':
+              raise ValueError('Host-only GRDB revision differs from the approved official 7.0.0 pin')
+          scope = json.loads(Path('artifacts/task3/host-only-scope.json').read_text(encoding='utf-8'))
+          if scope['source_commit'] != os.environ['GITHUB_SHA'] or scope['run_id'] != os.environ['GITHUB_RUN_ID'] or scope['run_attempt'] != '1':
+              raise ValueError('Host-only scope receipt provenance differs')
+          names = inventory.expected_names('YueJingHostTests')
+          if inventory.COUNTS['YueJingHostTests'] != 9 or len(names) != 9 or inventory.selection('YueJingHostTests') != ['-only-testing:YueJingHostTests']:
+              raise ValueError('Host-only exact-nine identity/selection differs')
+          print(json.dumps(dict(qualification='HOST_ONLY_NOT_FULL_REGRESSION', selected=9, cases=names,
+              ui_execution_authorized=False, device_build=False, ipa=False, full_regression_passed=False)))
+          PY
+
+      - name: Run reviewed App-host UIKit and WebKit selection
+        id: host
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && ((inputs.validation_scope == 'full' || inputs.validation_scope == '') || (inputs.validation_scope == 'host-natural-root-5c88543-exact3' && steps.host_preflight.outcome == 'success')) }}
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          python3 -u scripts/run_reading_ui_tests.py --run --target YueJingHostTests \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            --evidence-dir artifacts/reading-ui-native
+
+      - name: Audit Host9 and lifecycle warnings without another native invocation
+        if: ${{ success() && inputs.validation_scope == 'host-natural-root-5c88543-exact3' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os, re, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          import run_reading_ui_tests as runner
+          import validate_task3 as validator
+          validator.check_candidate()
+          out = Path('artifacts/reading-ui-native')
+          def load(name):
+              return json.loads((out / name).read_text(encoding='utf-8'))
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          execution = load('YueJingHostTests-execution.json')
+          counts = load('YueJingHostTests-counts.json')
+          selection = load('YueJingHostTests-selection.json')
+          scope = json.loads(Path('artifacts/task3/host-only-scope.json').read_text(encoding='utf-8'))
+          for record in (execution, counts, selection, scope):
+              require(record['source_commit'] == os.environ['GITHUB_SHA'] and record['run_id'] == os.environ['GITHUB_RUN_ID']
+                      and record['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'Host-only result provenance differs')
+          require(execution['native_exit'] == counts['native_exit'] == 0 and execution['timed_out'] is False, 'Host execution failed or timed out')
+          require(int((out / 'YueJingHostTests-exit-code.txt').read_text()) == 0, 'Host raw exit differs')
+          require(selection['expected'] == 9 and selection['timeout_seconds'] == 480 and selection['configuration'] == 'Debug', 'Host selection/budget differs')
+          command = selection['command']
+          require(command == execution['command'] == counts['command'] and command.count('-only-testing:YueJingHostTests') == 1
+                  and not any(a.startswith('-only-testing:') and a != '-only-testing:YueJingHostTests' for a in command), 'Non-Host test selection')
+          raw = (out / 'YueJingHostTests.log').read_bytes()
+          log = raw.decode('utf-8', errors='replace')
+          parsed = runner.count_log('YueJingHostTests', log, execution['native_exit'])
+          require(len(parsed['passed']) == len(counts['passed']) == 9 and parsed['passed'] == counts['passed']
+                  and all(counts[k] == 0 for k in ('failed', 'skipped', 'unexecuted'))
+                  and counts['log_sha256'] == hashlib.sha256(raw).hexdigest(), 'Host exact-nine ledger/log differs')
+          require(not any(p.name.startswith('YueJingUITests') for p in out.iterdir()), 'Unexpected UI execution evidence')
+          require(not list(Path('artifacts').glob('*.ipa')) and not Path('artifacts/manifest.json').exists(), 'Unexpected IPA evidence')
+          lines = log.splitlines()
+          direct = []
+          unbalanced = []
+          suite_marker = None
+          for number, line in enumerate(lines, 1):
+              if re.search(r'\bSuite\b.*\b(?:started|passed|failed)\b', line):
+                  suite_marker = dict(line=number, text=line)
+              if re.search(r'Calling\s+-viewDid(?:Appear|Disappear):[^\r\n]*directly[^\r\n]*not supported', line):
+                  direct.append(dict(line=number, text=line))
+              if 'Unbalanced' in line:
+                  unbalanced.append(dict(line=number, text=line, nearest_suite_marker=suite_marker,
+                      attribution='UNCONFIRMED: nearest suite marker is context, not object ownership',
+                      context=[dict(line=i + 1, text=lines[i]) for i in range(max(0, number - 9), min(len(lines), number + 8))]))
+          explicit_fixture = [row for row in unbalanced if 'AppearanceContainer' in row['text'] or 'ReaderSceneAuthorityTests' in row['text']]
+          audit = dict(qualification='HOST_ONLY_NOT_FULL_REGRESSION', source_commit=os.environ['GITHUB_SHA'],
+              run_id=os.environ['GITHUB_RUN_ID'], run_attempt='1', selected=9, actual_passed=len(parsed['passed']),
+              native_exit=execution['native_exit'], timed_out=execution['timed_out'], skipped=0,
+              direct_lifecycle_misuse=direct, unbalanced=unbalanced, explicit_fixture_unbalanced=explicit_fixture,
+              unbalanced_attribution='UNCONFIRMED_REQUIRES_INDEPENDENT_COLLECTION' if unbalanced else 'No Unbalanced lines in this Host log',
+              ui_cases_executed=0, device_build=False, ipa=False, full_regression_passed=False,
+              limitation='Host-only; scheme may compile UI modules. No App UI flow, device, IPA or full146 acceptance.')
+          with Path('artifacts/task3/host-only-audit.json').open('x', encoding='utf-8') as output:
+              json.dump(audit, output, indent=2)
+          print(json.dumps(audit))
+          require(not direct, 'Direct UIKit lifecycle misuse warning remains; stop')
+          require(not explicit_fixture, 'Explicit new fixture Unbalanced warning remains; stop')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('## HOST_ONLY_NOT_FULL_REGRESSION\nSelected9: actual9 passed, skip0; direct lifecycle misuse warnings0.\n')
+              summary.write('Unbalanced lines: ' + str(len(unbalanced)) + '; attribution requires independent collection if present. No blanket all-warning-clear claim.\n')
+              summary.write('UI cases0; no device build or IPA; full146 regression NOT run/passed.\n')
+          PY
+
+      - name: Run reviewed App UI selection
+        id: txt_ui
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        timeout-minutes: 23
+        run: |
+          set -euo pipefail
+          python3 -u scripts/run_reading_ui_tests.py --run --target YueJingUITests \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            --evidence-dir artifacts/reading-ui-native
+
+      - name: Run reviewed independent EPUB App UI selection
+        id: epub_ui
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 -u scripts/run_reading_ui_tests.py --run --target YueJingEPUBUITests \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            --evidence-dir artifacts/epub-ui-native
+
+      - name: Run reviewed Canvas App-host selection
+        id: canvas
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          python3 -B scripts/validate_task3.py canvas-settings || exit "$?"
+          selection_text="$(python3 -B scripts/task3_test_inventory.py --selection YueJingCanvasTests)" || exit "$?"
+          read -r -a selection <<< "$selection_text"
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJingCanvas -configuration Debug \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath build/Task3Canvas -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/YueJingCanvasTests.xcresult \
+            -parallel-testing-enabled NO "${selection[@]}" \
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            test 2>&1 | tee artifacts/task3/YueJingCanvasTests.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/YueJingCanvasTests-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          if [ "${pipeline[1]}" -ne 0 ]; then exit "${pipeline[1]}"; fi
+          python3 -B scripts/validate_task3.py test-counts YueJingCanvasTests
+
+      - name: Verify and preserve actual simulator WebKit overlay linkage
+        id: webkit_linkage
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --app build/Task3Canvas/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --output artifacts/task3/webkit-simulator-linkage
+
+      - name: Require the exact reviewed inventory union before device App compilation
+        id: test_gate
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -euo pipefail
+          python3 scripts/validate_task3.py all-test-gate
+
+      - name: Compile the actual unsigned iPhoneOS arm64 App
+        id: device_build
+        if: ${{ success() && steps.test_gate.outcome == 'success' && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate embedded dependencies and resources then package the same commit
+        if: ${{ success() && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        id: package
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 scripts/validate_task3.py package-gate 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 scripts/validate_task3.py verify-ipa 2>&1 | tee artifacts/task3/ipa-verification.log
+          ipa_file="$(python3 -c 'import json, re; from pathlib import Path; name = json.loads(Path("artifacts/manifest.json").read_text(encoding="utf-8"))["ipa_file"]; assert re.fullmatch(r"YueJing-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?\.ipa", name) and "TESTS-NOT-RUN" not in name and (Path("artifacts") / name).is_file(); print(name)')"
+          printf 'ipa_file=%s\nipa_path=artifacts/%s\n' "$ipa_file" "$ipa_file" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize every validation group and all discovered issues
+        id: validation_summary
+        if: ${{ always() && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        env:
+          VALIDATION_STEPS: ${{ toJSON(steps) }}
+        run: |
+          python3 -B scripts/task3_validation_report.py \
+            --evidence artifacts --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --output artifacts/task3/validation-summary.json \
+            --markdown artifacts/task3/validation-summary.md
+
+      - name: Preserve raw evidence from this single attempt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/task3/
+            artifacts/reading-ui-native/
+            artifacts/epub-ui-native/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish the validated unsigned IPA separately
+        if: ${{ success() && (inputs.validation_scope == 'full' || inputs.validation_scope == '') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            ${{ steps.package.outputs.ipa_path }}
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+          retention-days: 3
+          if-no-files-found: error
+
+  package_reused:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'reuse-native-205-d2110a9' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: reuse-native-205-d2110a9
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the candidate and its tested ancestor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check only the changed packaging and reuse contracts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B scripts/check_reuse_native_evidence.py | tee artifacts/task3/reuse-self-check.log
+          python3 -B scripts/validate_task3.py freeze-candidate
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve the unchanged official dependency pins
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+
+      - name: Verify original native205 evidence and unchanged product inputs without rerunning tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/reuse_native_evidence.py download
+          python3 -B scripts/reuse_native_evidence.py qualify | tee artifacts/task3/reuse-qualification.log
+
+      - name: Compile the actual unsigned iPhoneOS arm64 App without native test execution
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate actual device linkage and package with explicit reused-test qualification
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-reused 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-reused 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve current device build and evidence-reuse receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish the validated unsigned IPA with reused-native qualification
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/reused-native-gate.json
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_compat:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'epub-compat-33' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: epub-compat-33
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the approved candidate and scope baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Freeze source and validate targeted selection contracts without native execution
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B scripts/check_epub_compat_validation.py 2>&1 | tee artifacts/task3/epub-compat-self-check.log
+          python3 -B scripts/task3_test_inventory.py --self-check > artifacts/task3/reviewed-inventory.json.log
+          python3 -B scripts/audit_native_case_events.py --self-check > artifacts/task3/native-event-parser-preflight.json
+          python3 -B scripts/validate_task3.py freeze-candidate
+          python3 -B scripts/run_epub_compat_validation.py scope
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve fixed dependencies and select an installed arm64 simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+          xcrun simctl list devices available --json > artifacts/task3/devices.json
+          xcrun simctl list runtimes --json > artifacts/task3/runtimes.json
+          python3 -B scripts/validate_task3.py select-simulator
+          python3 -B scripts/validate_task3.py settings
+
+      - name: Run only 28 EPUB Domain cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_compat_validation.py run domain \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Run only 5 EPUB WebKit Host cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_compat_validation.py run host \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Require real simulator linkage and exact same-run targeted33 acceptance
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --output artifacts/task3/webkit-simulator-linkage
+          python3 -B scripts/run_epub_compat_validation.py gate
+
+      - name: Compile the actual unsigned iPhoneOS arm64 release
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate device linkage and package versioned IPA with targeted qualification
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-compat 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-compat 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve all targeted native and build evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish the verified unsigned EPUB compatibility IPA
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/epub-compat-gate.json
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_paging:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'epub-paging-6' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: epub-paging-6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the approved candidate and scope baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Freeze source and validate targeted selection contracts without native execution
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B scripts/check_epub_paging_validation.py 2>&1 | tee artifacts/task3/epub-paging-self-check.log
+          python3 -B scripts/task3_test_inventory.py --self-check > artifacts/task3/reviewed-inventory.json.log
+          python3 -B scripts/audit_native_case_events.py --self-check > artifacts/task3/native-event-parser-preflight.json
+          python3 -B scripts/validate_task3.py freeze-candidate
+          python3 -B scripts/run_epub_paging_validation.py scope
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve fixed dependencies and select an installed arm64 simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+          xcrun simctl list devices available --json > artifacts/task3/devices.json
+          xcrun simctl list runtimes --json > artifacts/task3/runtimes.json
+          python3 -B scripts/validate_task3.py select-simulator
+          python3 -B scripts/validate_task3.py settings
+
+      - name: Run only 4 EPUB WebKit Host cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_paging_validation.py run host \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Run only 2 EPUB gesture and progress UI cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_paging_validation.py run ui \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Require real simulator linkage and exact same-run targeted6 acceptance
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --output artifacts/task3/webkit-simulator-linkage
+          python3 -B scripts/run_epub_paging_validation.py gate
+
+      - name: Compile the actual unsigned iPhoneOS arm64 release
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate device linkage and package versioned IPA with targeted qualification
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-paging 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-paging 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve all targeted native and build evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish the verified unsigned EPUB paging IPA
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/epub-paging-gate.json
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_reading:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'epub-reading-15' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: epub-reading-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the approved candidate and scope baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Freeze source and validate targeted selection contracts without native execution
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B scripts/check_epub_reading_validation.py 2>&1 | tee artifacts/task3/epub-reading-self-check.log
+          python3 -B scripts/task3_test_inventory.py --self-check > artifacts/task3/reviewed-inventory.json.log
+          python3 -B scripts/audit_native_case_events.py --self-check > artifacts/task3/native-event-parser-preflight.json
+          python3 -B scripts/validate_task3.py freeze-candidate
+          python3 -B scripts/run_epub_reading_validation.py scope
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve fixed dependencies and select an installed arm64 simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+          xcrun simctl list devices available --json > artifacts/task3/devices.json
+          xcrun simctl list runtimes --json > artifacts/task3/runtimes.json
+          python3 -B scripts/validate_task3.py select-simulator
+          python3 -B scripts/validate_task3.py settings
+
+      - name: Boot the selected simulator once before native execution
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+          out = Path('artifacts/task3')
+          selected = json.loads((out / 'simulator-selection.json').read_text())
+          assert selected['udid'] == os.environ['SIMULATOR_UDID']
+          command = ['xcrun', 'simctl', 'bootstatus', selected['udid'], '-b']
+          started = time.monotonic()
+          code, timed_out = None, False
+          try:
+              with (out / 'simulator-boot.log').open('x') as log:
+                  code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=120).returncode
+          except subprocess.TimeoutExpired:
+              timed_out = True
+          receipt = dict(command=command, exit_code=code, timed_out=timed_out,
+                         timeout_seconds=120, elapsed_seconds=time.monotonic()-started,
+                         source_commit=os.environ['GITHUB_SHA'], run_id=os.environ['GITHUB_RUN_ID'],
+                         run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+          (out / 'simulator-boot.json').write_text(json.dumps(receipt, indent=2))
+          assert code == 0 and not timed_out, 'Selected simulator did not become ready'
+          PY
+
+      - name: Run only 8 EPUB cache and progress Domain cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_reading_validation.py run domain \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Run only 4 EPUB continuous-window WebKit Host cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_reading_validation.py run host \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Run only 3 EPUB gesture reflow and relaunch UI cases once
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_reading_validation.py run ui \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Require real simulator linkage and exact same-run targeted15 acceptance
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --output artifacts/task3/webkit-simulator-linkage
+          python3 -B scripts/run_epub_reading_validation.py gate
+
+      - name: Compile the actual unsigned iPhoneOS arm64 release
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Validate device linkage and package versioned IPA with targeted qualification
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-reading 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-reading 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve all targeted native and build evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish the verified unsigned EPUB reading IPA
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/epub-reading-gate.json
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_diagnostic:
+    needs: admission
+    if: >-
+      ${{ inputs.validation_scope == 'epub-diagnostic-a0fbb60' || inputs.validation_scope == 'neon-device-022' || inputs.validation_scope == 'neon-device-023' ||
+          (inputs.validation_scope == 'woff2-native-024' && inputs.build_ipa) || fromJSON(needs.admission.outputs.device_route).batch != '' }}
+    runs-on: ${{ fromJSON(needs.admission.outputs.device_route).runner }}
+    timeout-minutes: ${{ fromJSON(needs.admission.outputs.device_route).job_minutes }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa && 'true' || 'false' }}
+      BUILD_IPA: ${{ inputs.build_ipa && 'true' || 'false' }}
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVICE_BATCH_KEY: ${{ fromJSON(needs.admission.outputs.device_route).batch }}
+      DEVICE_HOST_ARCH: ${{ fromJSON(needs.admission.outputs.device_route).architecture }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the diagnostic package candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Freeze device-only source and disclose UI NOT QUALIFIED
+        run: |
+          set -euo pipefail
+          python3 -B scripts/epub_diagnostic_package.py freeze
+
+      - name: Verify fixed device toolchain and generate project through shared contract
+        timeout-minutes: ${{ fromJSON(needs.admission.outputs.device_route).prepare_minutes }}
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3 --allowed-architectures "$DEVICE_HOST_ARCH"
+
+      - name: Resolve and verify fixed dependencies without simulator preparation
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+
+      - name: Compile actual unsigned arm64 device Release - TESTS NOT RUN
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Verify device dependencies and package diagnostic IPA
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-diagnostic 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-diagnostic 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Replay the registered diagnostic delivery before upload
+        if: ${{ env.DEVICE_BATCH_KEY != '' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/bookmark_device_package.py verify-batch-download "$DEVICE_BATCH_KEY" artifacts \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$(awk 'NR == 1 { print $1 }' artifacts/SHA256SUMS)"
+
+      - name: Preserve diagnostic build evidence including failures
+        if: ${{ always() && needs.admission.outputs.delivery_mode == 'legacy' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish diagnostic IPA - UI NOT QUALIFIED
+        if: ${{ success() && needs.admission.outputs.delivery_mode == 'legacy' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/epub-diagnostic-scope.json
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Seal private diagnostic evidence including failures
+        id: seal_evidence
+        if: ${{ always() && needs.admission.outputs.delivery_mode == 'cms40' }}
+        run: python3 -B scripts/private_kokoro_delivery.py device-evidence
+      - name: Preserve sealed diagnostic evidence only
+        if: ${{ always() && steps.seal_evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/kokoro-device-evidence/device-evidence.cms
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Seal verified private diagnostic delivery after batch replay
+        if: ${{ success() && needs.admission.outputs.delivery_mode == 'cms40' }}
+        run: python3 -B scripts/private_kokoro_delivery.py device-delivery
+      - name: Publish sealed diagnostic IPA - UI NOT QUALIFIED
+        if: ${{ success() && needs.admission.outputs.delivery_mode == 'cms40' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/kokoro-device-delivery/device-delivery.cms
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_freeze:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'epub-opening-followup-3' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa && 'true' || 'false' }}
+      BUILD_IPA: ${{ inputs.build_ipa && 'true' || 'false' }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the approved opening continuity candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Freeze exact release boundary and check selection contracts
+        id: scope
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          python3 -B scripts/check_epub_freeze_validation.py 2>&1 | tee artifacts/task3/epub-freeze-self-check.log
+          python3 -B scripts/check_epub_opening_presentation.py 2>&1 | tee artifacts/task3/epub-opening-source-check.log
+          python3 -B scripts/run_epub_freeze_validation.py scope
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        id: toolchain
+        timeout-minutes: 5
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve and verify fixed dependencies
+        id: dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+
+      - name: Verify bound historical evidence independently of new test execution
+        id: reuse
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/run_epub_freeze_validation.py reuse 2>&1 | tee artifacts/task3/reuse-evidence-check.log
+
+      - name: Select installed arm64 simulator and verify test settings
+        id: simulator
+        if: ${{ !cancelled() && inputs.prior_validation_run == '' && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > artifacts/task3/devices.json
+          xcrun simctl list runtimes --json > artifacts/task3/runtimes.json
+          python3 -B scripts/validate_task3.py select-simulator
+          python3 -B scripts/validate_task3.py settings
+
+      - name: Boot selected simulator once with original readiness budget
+        id: boot
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+          out = Path('artifacts/task3')
+          selected = json.loads((out / 'simulator-selection.json').read_text())
+          assert selected['udid'] == os.environ['SIMULATOR_UDID']
+          command = ['xcrun', 'simctl', 'bootstatus', selected['udid'], '-b']
+          started = time.monotonic()
+          code, timed_out = None, False
+          try:
+              with (out / 'simulator-boot.log').open('x') as log:
+                  code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=120).returncode
+          except subprocess.TimeoutExpired:
+              timed_out = True
+          receipt = dict(command=command, exit_code=code, timed_out=timed_out,
+                         timeout_seconds=120, elapsed_seconds=time.monotonic()-started,
+                         source_commit=os.environ['GITHUB_SHA'], run_id=os.environ['GITHUB_RUN_ID'],
+                         run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+          (out / 'simulator-boot.json').write_text(json.dumps(receipt, indent=2))
+          assert code == 0 and not timed_out, 'Selected simulator did not become ready'
+          PY
+
+      - name: Run every selected case independently and continue after individual failures
+        id: tests
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_freeze_validation.py run-all \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Show every selected result and the complete UI inventory
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 -B scripts/run_epub_freeze_validation.py report
+
+      - name: Verify actual simulator WebKit linkage
+        id: simulator_linkage
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+            --output artifacts/task3/webkit-simulator-linkage
+
+      - name: Require all selected native executions for strict qualification
+        id: native_gate
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/run_epub_freeze_validation.py gate
+
+      - name: Compile actual unsigned iPhoneOS arm64 Release after validation and repair
+        id: device
+        if: ${{ !cancelled() && inputs.build_ipa && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Verify device dependency graph and every IPA payload byte
+        id: package
+        if: ${{ !cancelled() && inputs.build_ipa && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.device.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-freeze 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-freeze 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Summarize independent tests device build and package qualification
+        id: final_summary
+        if: always()
+        env:
+          STEP_RESULTS: ${{ toJSON(steps) }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          out = Path('artifacts/task3')
+          out.mkdir(parents=True, exist_ok=True)
+          outcomes = {key: value['outcome'] for key, value in json.loads(os.environ['STEP_RESULTS']).items()}
+          receipt = out / 'epub-freeze-package.json'
+          package = json.loads(receipt.read_text()) if outcomes.get('package') == 'success' and receipt.is_file() else None
+          result = dict(source_commit=os.environ['GITHUB_SHA'], run_id=os.environ['GITHUB_RUN_ID'],
+                        run_attempt=os.environ['GITHUB_RUN_ATTEMPT'], steps=outcomes,
+                        phase='delivery' if os.environ['PRIOR_VALIDATION_RUN'] else 'validation',
+                        prior_validation_run=os.environ['PRIOR_VALIDATION_RUN'],
+                        package_qualification=package['qualification'] if package else 'NOT_DELIVERABLE')
+          (out / 'delivery-summary.json').write_text(json.dumps(result, indent=2))
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+              stream.write('\n## Independent build / test / package outcomes\n\n```json\n' + json.dumps(result, indent=2) + '\n```\n')
+          PY
+
+      - name: Preserve targeted validation and build evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish verified unsigned IPA with explicit qualification receipt
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/epub-freeze-package.json
+            artifacts/task3/case-results.json
+            artifacts/task3/delivery-summary.json
+            artifacts/task3/epub-freeze-scope.json
+          retention-days: 3
+          if-no-files-found: error
+
+  epub_author_layout:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'epub-author-layout' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa && 'true' || 'false' }}
+      BUILD_IPA: ${{ inputs.build_ipa && 'true' || 'false' }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the approved author layout candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind this source and exact targeted inventory with optional pinned prior
+        id: scope
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/task3
+          python3 -B scripts/check_epub_author_layout_validation.py 2>&1 | tee artifacts/task3/author-layout-self-check.log
+          python3 -B scripts/run_epub_author_layout_validation.py scope
+
+      - name: Verify fixed toolchain and generate project through shared contract
+        id: toolchain
+        timeout-minutes: 5
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+
+      - name: Resolve and verify fixed dependencies
+        id: dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project YueJing.xcodeproj -scheme YueJing \
+            -clonedSourcePackagesDirPath build/SourcePackages 2>&1 | tee artifacts/task3/dependency-resolution.log
+          python3 -B scripts/validate_task3.py resolved
+
+      - name: Verify and preserve immutable prior evidence when requested
+        id: reuse
+        if: ${{ !cancelled() && inputs.prior_validation_run != '' && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/run_epub_author_layout_validation.py reuse 2>&1 | tee artifacts/task3/reuse-evidence-check.log
+
+      - name: Select installed arm64 simulator and verify test settings
+        id: simulator
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' && (inputs.prior_validation_run == '' || steps.reuse.outcome == 'success') }}
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > artifacts/task3/devices.json
+          xcrun simctl list runtimes --json > artifacts/task3/runtimes.json
+          python3 -B scripts/validate_task3.py select-simulator
+          python3 -B scripts/validate_task3.py settings
+
+      - name: Boot selected simulator with unchanged readiness budget
+        id: boot
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+          out = Path('artifacts/task3')
+          selected = json.loads((out / 'simulator-selection.json').read_text())
+          assert selected['udid'] == os.environ['SIMULATOR_UDID']
+          command = ['xcrun', 'simctl', 'bootstatus', selected['udid'], '-b']
+          started = time.monotonic()
+          code, timed_out = None, False
+          try:
+              with (out / 'simulator-boot.log').open('x') as log:
+                  code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=120).returncode
+          except subprocess.TimeoutExpired:
+              timed_out = True
+          receipt = dict(command=command, exit_code=code, timed_out=timed_out,
+                         timeout_seconds=120, elapsed_seconds=time.monotonic()-started,
+                         source_commit=os.environ['GITHUB_SHA'], run_id=os.environ['GITHUB_RUN_ID'],
+                         run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+          (out / 'simulator-boot.json').write_text(json.dumps(receipt, indent=2))
+          assert code == 0 and not timed_out, 'Selected simulator did not become ready'
+          PY
+
+      - name: Run selected fresh groups and retain independent failures
+        id: tests
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' && (inputs.prior_validation_run == '' || steps.reuse.outcome == 'success') }}
+        run: |
+          set -euo pipefail
+          python3 -u -B scripts/run_epub_author_layout_validation.py run-all \
+            --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+
+      - name: Report every selected and omitted case
+        if: always()
+        run: python3 -B scripts/run_epub_author_layout_validation.py report
+
+      - name: Verify actual simulator WebKit linkage
+        id: simulator_linkage
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' && (inputs.prior_validation_run == '' || steps.reuse.outcome == 'success') }}
+        run: |
+          set -euo pipefail
+          if [ "$PRIOR_VALIDATION_RUN" = '43196231175' ]; then
+            python3 -B scripts/run_epub_author_layout_validation.py p2-linkage
+          else
+            python3 -B scripts/check_webkit_linkage.py \
+              --app build/ReadingUIDerivedData/Build/Products/Debug-iphonesimulator/YueJing.app \
+              --output artifacts/task3/webkit-simulator-linkage
+          fi
+
+      - name: Require strict native qualification across fresh and any reused groups
+        id: native_gate
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' && (inputs.prior_validation_run == '' || steps.reuse.outcome == 'success') }}
+        run: python3 -B scripts/run_epub_author_layout_validation.py gate
+
+      - name: Compile actual unsigned iPhoneOS arm64 Release independently
+        id: device
+        if: ${{ !cancelled() && inputs.build_ipa && steps.scope.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Verify device dependency graph and every IPA payload byte
+        id: package
+        if: ${{ !cancelled() && inputs.build_ipa && steps.native_gate.outcome == 'success' && steps.device.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-epub-author-layout 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-epub-author-layout 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Summarize independent validation and package outcomes
+        if: always()
+        env:
+          STEP_RESULTS: ${{ toJSON(steps) }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          out = Path('artifacts/task3')
+          out.mkdir(parents=True, exist_ok=True)
+          outcomes = {key: value['outcome'] for key, value in json.loads(os.environ['STEP_RESULTS']).items()}
+          receipt = out / 'author-layout-package.json'
+          gate_path = out / 'author-layout-gate.json'
+          case_results_path = out / 'case-results.json'
+          package = json.loads(receipt.read_text()) if outcomes.get('package') == 'success' and receipt.is_file() else None
+          gate = json.loads(gate_path.read_text()) if gate_path.is_file() else None
+          case_results = json.loads(case_results_path.read_text()) if case_results_path.is_file() else None
+          src = gate or case_results or {}
+          result = dict(
+              source_commit=os.environ['GITHUB_SHA'],
+              run_id=os.environ['GITHUB_RUN_ID'],
+              run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+              prior_validation_run=os.environ.get('PRIOR_VALIDATION_RUN', ''),
+              steps=outcomes,
+              fresh_native_executed=src.get('native_tests_executed_this_run'),
+              fresh_declarations_passed=(gate or {}).get('fresh_declarations_passed'),
+              reused_declarations=src.get('reused_declarations'),
+              reused_native_passed=src.get('reused_native_passed'),
+              verified_declarations=src.get('verified_declarations'),
+              verified_passed=src.get('verified_passed'),
+              prior_reuse_proof_sha256=src.get('prior_reuse_proof_sha256'),
+              prior_origins=src.get('prior_origins', []),
+              package_qualification=package['qualification'] if package else 'NOT_DELIVERABLE',
+          )
+          (out / 'delivery-summary.json').write_text(json.dumps(result, indent=2))
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+              stream.write('\n## Author layout outcomes\n\n```json\n' + json.dumps(result, indent=2) + '\n```\n')
+          PY
+
+      - name: Preserve selected validation and build evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Publish only strictly verified unsigned IPA
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: task3-unsigned-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+            artifacts/task3/author-layout-package.json
+            artifacts/task3/author-layout-gate.json
+            artifacts/task3/author-layout-scope.json
+            artifacts/task3/case-results.json
+            artifacts/task3/delivery-summary.json
+          retention-days: 3
+          if-no-files-found: error
+
+  development:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'development-targeted' && needs.admission.outputs.development_single_mac == 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(needs.admission.outputs.development_partitions) }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPMENT_PARTITION: ${{ matrix.partition }}
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bind development source selection and budgets before preparation
+        run: python3 -B scripts/workflow_development.py preflight
+      - name: Prepare the fixed native tools and generate isolated schemes
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/development/preparation
+      - name: Resolve pins, build selected simulator schemes, then boot for runnable cases
+        run: python3 -B scripts/workflow_development.py run
+      - name: Display development outcomes without release qualification
+        if: always()
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path('artifacts/development/execution/development-summary.json')
+          if path.is_file():
+              data = json.loads(path.read_text())
+          else:
+              from sys import path as search_path
+              search_path.insert(0, 'scripts')
+              from workflow_development import selection_summary
+              plan = json.loads(Path('scripts/development_scope.json').read_text())
+              data = selection_summary(plan, os.environ['DEVELOPMENT_PARTITION'])
+              data.update(status='blocked', reason='preparation or execution receipt incomplete',
+                          cases=[dict(row, status='blocked', reason='no verified execution receipt') for row in data['selected']])
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open('x') as receipt:
+                  json.dump(data, receipt, indent=2)
+          # Keep raw logs, failed assertions and paths in the sealed bundle.
+          from collections import Counter
+          summary = {k: data.get(k) for k in ('qualification', 'release_qualified', 'status', 'partition',
+                     'plan_declarations', 'plan_executions', 'plan_invocations',
+                     'selected_declarations', 'planned_executions', 'planned_invocations',
+                     'native_executions', 'observed_passed_executions', 'not_selected_declarations')}
+          summary['declarations'] = Counter(row['status'] for row in data['cases'])
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('\n## Development only — no IPA or release qualification\n```json\n'+json.dumps(summary, indent=2)+'\n```\n')
+          print(json.dumps(summary, indent=2))
+          PY
+      - name: Preserve development raw evidence and preparation failures
+        if: ${{ always() && needs.admission.outputs.delivery_mode == 'legacy' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.partition == 'all' && 'development-evidence' || format('development-evidence-{0}', matrix.partition) }}-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/development/
+            artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Seal private development evidence including preparation and test failures
+        id: seal_evidence
+        if: ${{ always() && needs.admission.outputs.delivery_mode == 'cms40' }}
+        run: python3 -B scripts/private_kokoro_delivery.py development-evidence
+      - name: Preserve sealed development evidence only
+        if: ${{ always() && steps.seal_evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.partition == 'all' && 'development-evidence' || format('development-evidence-{0}', matrix.partition) }}-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/kokoro-development-evidence/development-evidence.cms
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  development_single_mac:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'development-targeted' && needs.admission.outputs.development_single_mac == 'true' && needs.admission.outputs.delivery_mode == 'cms40' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+      DELIVERY_MODE: ${{ needs.admission.outputs.delivery_mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bind both phases to one checkout and deadline
+        id: start
+        run: python3 -B scripts/workflow_single_mac.py start
+      - name: Run ReaderDomain on the shared Mac
+        id: run_domain
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 -B scripts/workflow_single_mac.py run ReaderDomain
+      - name: Seal ReaderDomain evidence separately
+        id: seal_domain
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 -B scripts/workflow_single_mac.py seal ReaderDomain
+      - name: Upload ReaderDomain encrypted evidence
+        id: upload_domain
+        if: ${{ !cancelled() && steps.seal_domain.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: development-evidence-ReaderDomain-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/yuejing-development/ReaderDomain/kokoro-development-evidence/development-evidence.cms
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Run YueJingUI on the shared Mac
+        id: run_app
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        env:
+          DOMAIN_ARTIFACT_ID: ${{ steps.upload_domain.outputs.artifact-id }}
+        run: python3 -B scripts/workflow_single_mac.py run YueJingUI
+      - name: Seal YueJingUI evidence separately
+        id: seal_app
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 -B scripts/workflow_single_mac.py seal YueJingUI
+      - name: Upload YueJingUI encrypted evidence
+        id: upload_app
+        if: ${{ !cancelled() && steps.seal_app.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: development-evidence-YueJingUI-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/yuejing-development/YueJingUI/kokoro-development-evidence/development-evidence.cms
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Verify both isolated uploads and development results
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        env:
+          DOMAIN_ARTIFACT_ID: ${{ steps.upload_domain.outputs.artifact-id }}
+          APP_ARTIFACT_ID: ${{ steps.upload_app.outputs.artifact-id }}
+        run: python3 -B scripts/workflow_single_mac.py finish
+
+  woff2_native:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'woff2-native-024' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bind WOFF2 source selection and budgets before preparation
+        run: python3 -B scripts/run_woff2_native.py preflight
+      - name: Prepare the fixed native tools and generate isolated schemes
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/development/preparation
+      - name: Resolve pinned dependencies and boot an installed simulator
+        run: python3 -B scripts/run_woff2_native.py prepare-runtime
+      - name: Build each required scheme once and execute selected cases serially
+        run: python3 -B scripts/run_woff2_native.py run --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+      - name: Display development outcomes without release qualification
+        if: always()
+        run: |
+          python3 -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path('artifacts/development/execution/development-summary.json')
+          if path.is_file():
+              data = json.loads(path.read_text())
+          else:
+              plan = json.loads(Path('scripts/woff2_native_plan.json').read_text())
+              data = {'qualification':'DEVELOPMENT_ONLY', 'release_qualified':False, 'status':'blocked',
+                      'native_executions':None, 'reason':'preparation or execution receipt incomplete',
+                      'cases':[dict(row, status='blocked', reason='no verified execution receipt') for row in plan['cases']]}
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with path.open('x') as receipt:
+                  json.dump(data, receipt, indent=2)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('\n## WOFF2 native results — device package is qualified independently\n```json\n'+json.dumps(data, indent=2)+'\n```\n')
+          PY
+      - name: Preserve development raw evidence and preparation failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: woff2-native-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/development/
+            artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+
+  userfont_native:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'userfont-native-025' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bind six custom font tests and source selection and budgets before preparation
+        run: python3 -B scripts/run_userfont_native.py preflight
+      - name: Prepare the fixed native tools and generate isolated schemes
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+      - name: Resolve pinned dependencies and boot an installed simulator
+        run: python3 -B scripts/run_userfont_native.py prepare-runtime
+      - name: Build each required scheme once and execute selected cases serially
+        run: python3 -B scripts/run_userfont_native.py run --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+      - name: Verify native evidence before device build
+        run: python3 -B scripts/run_userfont_native.py verify
+      - name: Verify actual Host app simulator linkage
+        run: python3 -B scripts/check_webkit_linkage.py --app build/userfont-native-025/YueJingHost/Build/Products/Debug-iphonesimulator/YueJing.app --output artifacts/task3/webkit-simulator-linkage
+      - name: Compile same-source arm64 device Release after six native passes
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Verify device Release and package only the qualified IPA
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-userfont 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-userfont 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve custom font test and build evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: userfont-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/development/
+            artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Publish verified targeted IPA
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: userfont-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+          retention-days: 3
+          if-no-files-found: error
+
+  fontpicker_native:
+    needs: admission
+    if: ${{ inputs.validation_scope == 'fontpicker-native-026' || inputs.validation_scope == 'fontcopy-native-027' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      VALIDATION_SCOPE: ${{ inputs.validation_scope }}
+      DEVELOPMENT_SOURCE_SHA: ${{ inputs.development_source_sha }}
+      DEVELOPMENT_PLAN_SHA256: ${{ inputs.development_plan_sha256 }}
+      BUILD_IPA: ${{ inputs.build_ipa }}
+      ALLOW_UNQUALIFIED_IPA: ${{ inputs.allow_unqualified_ipa }}
+      PRIOR_VALIDATION_RUN: ${{ inputs.prior_validation_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bind selected font picker tests and source selection and budgets before preparation
+        run: python3 -B scripts/run_fontpicker_native.py preflight
+      - name: Prepare the fixed native tools and generate isolated schemes
+        run: python3 -B scripts/workflow_tools.py prepare --evidence artifacts/task3
+      - name: Resolve pinned dependencies and boot an installed simulator
+        run: python3 -B scripts/run_fontpicker_native.py prepare-runtime
+      - name: Build each required scheme once and execute selected cases serially
+        run: python3 -B scripts/run_fontpicker_native.py run --destination "platform=iOS Simulator,id=${SIMULATOR_UDID}"
+      - name: Verify native evidence before device build
+        run: python3 -B scripts/run_fontpicker_native.py verify
+      - name: Verify UI app simulator linkage for copy import
+        if: ${{ inputs.validation_scope == 'fontcopy-native-027' }}
+        run: python3 -B scripts/check_webkit_linkage.py --app build/fontcopy-native-027/YueJingEPUBUI/Build/Products/Debug-iphonesimulator/YueJing.app --output artifacts/task3/webkit-simulator-linkage
+      - name: Verify actual Host app simulator linkage
+        if: ${{ inputs.validation_scope == 'fontpicker-native-026' }}
+        run: python3 -B scripts/check_webkit_linkage.py --app build/fontpicker-native-026/YueJingHost/Build/Products/Debug-iphonesimulator/YueJing.app --output artifacts/task3/webkit-simulator-linkage
+      - name: Compile same-source arm64 device Release after targeted native acceptance
+        run: |
+          set -uo pipefail
+          set +e
+          xcodebuild -project YueJing.xcodeproj -scheme YueJing -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -clonedSourcePackagesDirPath build/SourcePackages \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath artifacts/task3/AppBuild.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee artifacts/task3/app-build.log
+          pipeline=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline[0]}" > artifacts/task3/app-build-exit-code.txt
+          if [ "${pipeline[0]}" -ne 0 ]; then exit "${pipeline[0]}"; fi
+          exit "${pipeline[1]}"
+
+      - name: Verify device Release and package only the qualified IPA
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check_webkit_linkage.py \
+            --app build/DerivedData/Build/Products/Release-iphoneos/YueJing.app \
+            --output artifacts/task3/webkit-device-linkage
+          python3 -B scripts/validate_task3.py package-gate-userfont 2>&1 | tee artifacts/task3/dependency-gate.log
+          python3 -B scripts/package_ipa.py 2>&1 | tee artifacts/task3/package.log
+          python3 -B scripts/validate_task3.py verify-ipa-userfont 2>&1 | tee artifacts/task3/ipa-verification.log
+
+      - name: Preserve custom font test and build evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fontpicker-evidence-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/development/
+            artifacts/task3/
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Publish verified targeted IPA
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fontpicker-ipa-${{ github.run_id }}-${{ github.sha }}
+          path: |
+            artifacts/*.ipa
+            artifacts/manifest.json
+            artifacts/SHA256SUMS
+            artifacts/task3/app-dependency-gate.json
+            artifacts/task3/ipa-verification.json
+          retention-days: 3
+          if-no-files-found: error

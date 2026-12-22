@@ -1,0 +1,293 @@
+{
+  "sillytavern": {
+    "revision": "82b64a45c34facbc98ff4b9f33c067d3ccab6a17",
+    "version": "1.19.1"
+  },
+  "packages": {
+    "lodash": {
+      "version": "4.18.1",
+      "integrity": "sha512-dMInicTPVE8d1e5otfwmmjlxkZoUpiVLwyeTdUsi/Caj/gfzzblBcCE5sRHV/AsjuCmxWrte2TNGSYuCeCq+0Q==",
+      "url": "https://registry.npmjs.org/lodash/-/lodash-4.18.1.tgz",
+      "group": "lib"
+    },
+    "fuse.js": {
+      "version": "7.1.0",
+      "integrity": "sha512-trLf4SzuuUxfusZADLINj+dE8clK1frKdmqiJNb1Es75fmI5oY6X2mxLVUciLLjxqw/xr72Dhy+lER6dGd02FQ==",
+      "url": "https://registry.npmjs.org/fuse.js/-/fuse.js-7.1.0.tgz",
+      "group": "lib"
+    },
+    "dompurify": {
+      "version": "3.4.2",
+      "integrity": "sha512-lHeS9SA/IKeIFFyYciHBr2n0v1VMPlSj843HdLOwjb2OxNwdq9Xykxqhk+FE42MzAdHvInbAolSE4mhahPpjXA==",
+      "url": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.2.tgz",
+      "group": "lib"
+    },
+    "highlight.js": {
+      "version": "11.11.1",
+      "integrity": "sha512-Xwwo44whKBVCYoliBQwaPvtd/2tYFkRQtXDWj1nackaV2JPXx3L0+Jvd8/qCJ2p+ML0/XVkJ2q+Mr+UVdpJK5w==",
+      "url": "https://registry.npmjs.org/highlight.js/-/highlight.js-11.11.1.tgz",
+      "group": "lib"
+    },
+    "localforage": {
+      "version": "1.10.0",
+      "integrity": "sha512-14/H1aX7hzBBmmh7sGPd+AOMkkIrHM3Z1PAyGgZigA1H1p5O5ANnMyWzvpAETtG68/dC4pC0ncy3+PPGzXZHPg==",
+      "url": "https://registry.npmjs.org/localforage/-/localforage-1.10.0.tgz",
+      "group": "lib"
+    },
+    "handlebars": {
+      "version": "4.7.9",
+      "integrity": "sha512-4E71E0rpOaQuJR2A3xDZ+GM1HyWYv1clR58tC8emQNeQe3RH7MAzSbat+V0wG78LQBo6m6bzSG/L4pBuCsgnUQ==",
+      "url": "https://registry.npmjs.org/handlebars/-/handlebars-4.7.9.tgz",
+      "group": "lib"
+    },
+    "@adobe/css-tools": {
+      "version": "4.4.4",
+      "integrity": "sha512-Elp+iwUx5rN5+Y8xLt5/GRoG20WGoDCQ/1Fb+1LiGtvwbDavuSk0jhD/eZdckHAuzcDzccnkv+rEjyWfRx18gg==",
+      "url": "https://registry.npmjs.org/@adobe/css-tools/-/css-tools-4.4.4.tgz",
+      "group": "lib"
+    },
+    "bowser": {
+      "version": "2.12.1",
+      "integrity": "sha512-z4rE2Gxh7tvshQ4hluIT7XcFrgLIQaw9X3A+kTTRdovCz5PMukm/0QC/BKSYPj3omF5Qfypn9O/c5kgpmvYUCw==",
+      "url": "https://registry.npmjs.org/bowser/-/bowser-2.12.1.tgz",
+      "group": "lib"
+    },
+    "diff-match-patch": {
+      "version": "1.0.5",
+      "integrity": "sha512-IayShXAgj/QMXgB0IWmKx+rOPuGMhqm5w6jvFxmVenXKIzRqTAAsbBPT3kWQeGANj3jGgvcvv4yK6SxqYmikgw==",
+      "url": "https://registry.npmjs.org/diff-match-patch/-/diff-match-patch-1.0.5.tgz",
+      "group": "lib"
+    },
+    "@mozilla/readability": {
+      "version": "0.6.0",
+      "integrity": "sha512-juG5VWh4qAivzTAeMzvY9xs9HY5rAcr2E4I7tiSSCokRFi7XIZCAu92ZkSTsIj1OPceCifL3cpfteP3pDT9/QQ==",
+      "url": "https://registry.npmjs.org/@mozilla/readability/-/readability-0.6.0.tgz",
+      "group": "lib"
+    },
+    "@iconfu/svg-inject": {
+      "version": "1.2.3",
+      "integrity": "sha512-3v1MUAJqmJS4jmhHoCkSxt+EdJrjPHlLXrWocCT25kCxnxJto8028Z6CC406EL11KA53SDZgI/QQA5GEJAoiRw==",
+      "url": "https://registry.npmjs.org/@iconfu/svg-inject/-/svg-inject-1.2.3.tgz",
+      "group": "lib"
+    },
+    "showdown": {
+      "version": "2.1.0",
+      "integrity": "sha512-/6NVYu4U819R2pUIk79n67SYgJHWCce0a5xTP979WbNp0FL9MN1I1QK662IDU1b6JzKTvmhgI7T7JYIxBi3kMQ==",
+      "url": "https://registry.npmjs.org/showdown/-/showdown-2.1.0.tgz",
+      "group": "lib"
+    },
+    "moment": {
+      "version": "2.30.1",
+      "integrity": "sha512-uEmtNhbDOrWPFS+hdjFCBfy9f2YoyzRpwcl+DqpC6taX21FzsTLQVbMV/W7PzNSX6x/bhC1zA3c2UQ5NzH6how==",
+      "url": "https://registry.npmjs.org/moment/-/moment-2.30.1.tgz",
+      "group": "lib"
+    },
+    "seedrandom": {
+      "version": "3.0.5",
+      "integrity": "sha512-8OwmbklUNzwezjGInmZ+2clQmExQPvomqjL7LFqOYqtmuxRgQYqOD3mHaU+MvZn5FLUeVxVfQjwLZW/n/JFuqg==",
+      "url": "https://registry.npmjs.org/seedrandom/-/seedrandom-3.0.5.tgz",
+      "group": "lib"
+    },
+    "@popperjs/core": {
+      "version": "2.11.8",
+      "integrity": "sha512-P1st0aksCrn9sGZhp8GMYwBnQsbvAWsZAX44oXNNvLHGqAOcoVxmjZiohstwQ7SqKnbR47akdNi+uleWD8+g6A==",
+      "url": "https://registry.npmjs.org/@popperjs/core/-/core-2.11.8.tgz",
+      "group": "lib"
+    },
+    "droll": {
+      "version": "0.2.1",
+      "integrity": "sha512-fXxtxZSwGK6afeG18Vk6q/8LQDAnIylsvk/2tQhHwDOJmdB/x+YL9GLoSZUZXJkQ8LrBcyU/1EoIL1eSlpDMsg==",
+      "url": "https://registry.npmjs.org/droll/-/droll-0.2.1.tgz",
+      "group": "lib"
+    },
+    "morphdom": {
+      "version": "2.7.7",
+      "integrity": "sha512-04GmsiBcalrSCNmzfo+UjU8tt3PhZJKzcOy+r1FlGA7/zri8wre3I1WkYN9PT3sIeIKfW9bpyElA+VzOg2E24g==",
+      "url": "https://registry.npmjs.org/morphdom/-/morphdom-2.7.7.tgz",
+      "group": "lib"
+    },
+    "slidetoggle": {
+      "version": "4.0.0",
+      "integrity": "sha512-6qvrOS1dnDFEr41UEEFFRQE8nswaAFIYZAHer6dVlznRIjHyCISjNJoxIn5U5QlAbZfBBxTELQk4jS7miHto1A==",
+      "url": "https://registry.npmjs.org/slidetoggle/-/slidetoggle-4.0.0.tgz",
+      "group": "lib"
+    },
+    "chalk": {
+      "version": "5.6.0",
+      "integrity": "sha512-46QrSQFyVSEyYAgQ22hQ+zDa60YHA4fBstHmtSApj1Y5vKtG27fWowW03jCk5KcbXEWPZUIR894aARCA/G1kfQ==",
+      "url": "https://registry.npmjs.org/chalk/-/chalk-5.6.0.tgz",
+      "group": "lib"
+    },
+    "yaml": {
+      "version": "2.8.3",
+      "integrity": "sha512-AvbaCLOO2Otw/lW5bmh9d/WEdcDFdQp2Z2ZUH3pX9U2ihyUY0nvLv7J6TrWowklRGPYbB/IuIMfYgxaCPg5Bpg==",
+      "url": "https://registry.npmjs.org/yaml/-/yaml-2.8.3.tgz",
+      "group": "lib"
+    },
+    "chevrotain": {
+      "version": "11.2.0",
+      "integrity": "sha512-mHCHTxM51nCklUw9RzRVc0DLjAh/SAUPM4k/zMInlTIo25ldWXOZoPt7XEIk/LwoT4lFVmJcu9g5MHtx371x3A==",
+      "url": "https://registry.npmjs.org/chevrotain/-/chevrotain-11.2.0.tgz",
+      "group": "lib"
+    },
+    "fflate": {
+      "version": "0.8.2",
+      "integrity": "sha512-cPJU47OaAoCbg0pBvzsgpTPhmhqI5eJjh/JIu8tPj5q+T7iLvW/JAYUqmE7KOB4R1ZyEhzBaIQpQpardBF5z8A==",
+      "url": "https://registry.npmjs.org/fflate/-/fflate-0.8.2.tgz",
+      "group": "lib"
+    },
+    "js-sha256": {
+      "version": "0.11.1",
+      "integrity": "sha512-o6WSo/LUvY2uC4j7mO50a2ms7E/EAdbP0swigLV+nzHKTTaYnaLIWJ02VdXrsJX0vGedDESQnLsOekr94ryfjg==",
+      "url": "https://registry.npmjs.org/js-sha256/-/js-sha256-0.11.1.tgz",
+      "group": "lib"
+    },
+    "marked": {
+      "version": "15.0.7",
+      "integrity": "sha512-dgLIeKGLx5FwziAnsk4ONoGwHwGPJzselimvlVskE9XLN4Orv9u2VA3GWw/lYUqjfA0rUT/6fqKwfZJapP9BEg==",
+      "url": "https://registry.npmjs.org/marked/-/marked-15.0.7.tgz",
+      "group": "lib"
+    },
+    "json5": {
+      "version": "2.2.3",
+      "integrity": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==",
+      "url": "https://registry.npmjs.org/json5/-/json5-2.2.3.tgz",
+      "group": "lib"
+    },
+    "zod": {
+      "version": "3.24.2",
+      "integrity": "sha512-lY7CDW43ECgW9u1TcT3IoXHflywfVqDYze4waEz812jR/bZ8FHDsl7pFQoSZTz5N+2NqRXs8GBwnAwo3ZNxqhQ==",
+      "url": "https://registry.npmjs.org/zod/-/zod-3.24.2.tgz",
+      "group": "lib"
+    },
+    "jszip": {
+      "version": "3.10.1",
+      "integrity": "sha512-xXDvecyTpGLrqFrvkrUSoxxfJI5AH7U8zxxtVclpsUtMCq4JQ290LY8AW5c7Ggnr/Y/oK+bQMbqK2qmtk3pN4g==",
+      "url": "https://registry.npmjs.org/jszip/-/jszip-3.10.1.tgz",
+      "group": "lib"
+    },
+    "dayjs": {
+      "version": "1.11.13",
+      "integrity": "sha512-oaMBel6gjolK862uaPQOVTA7q3TZhuSvuMQAAglQDOWYO9A91IrAOUJEyKVlqJlHE0vq5p5UXxzdPfMH/x6xNg==",
+      "url": "https://registry.npmjs.org/dayjs/-/dayjs-1.11.13.tgz",
+      "group": "lib"
+    },
+    "react": {
+      "version": "18.3.1",
+      "integrity": "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==",
+      "url": "https://registry.npmjs.org/react/-/react-18.3.1.tgz",
+      "group": "lib"
+    },
+    "react-dom": {
+      "version": "18.3.1",
+      "integrity": "sha512-5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==",
+      "url": "https://registry.npmjs.org/react-dom/-/react-dom-18.3.1.tgz",
+      "group": "lib"
+    },
+    "jquery": {
+      "version": "3.7.1",
+      "integrity": "sha512-m4avr8yL8kmFN8psrbFFFmB/If14iN5o9nw/NgnnM+kybDJpRsAynV2BsfpTYrTRysYUdADVD7CkUUizgkpLfg==",
+      "url": "https://registry.npmjs.org/jquery/-/jquery-3.7.1.tgz",
+      "group": "ui"
+    },
+    "jquery-ui-dist": {
+      "version": "1.13.3",
+      "integrity": "sha512-qeTR3SOSQ0jgxaNXSFU6+JtxdzNUSJKgp8LCzVrVKntM25+2YBJW1Ea8B2AwjmmSHfPLy2dSlZxJQN06OfVFhg==",
+      "url": "https://registry.npmjs.org/jquery-ui-dist/-/jquery-ui-dist-1.13.3.tgz",
+      "group": "ui"
+    },
+    "jquery.transit": {
+      "version": "0.9.12",
+      "integrity": "sha512-wn2kHOZWBOJOc8ozEPvBPTNF6tCJTAQfRFLfm0H2p3cM7pdbzkKZYGzqmGeYka7yLmQ27ckiddyVzq+/jfbwcA==",
+      "url": "https://registry.npmjs.org/jquery.transit/-/jquery.transit-0.9.12.tgz",
+      "group": "ui"
+    },
+    "jquery.cookie": {
+      "version": "1.4.1",
+      "integrity": "sha512-c/hZOOL+8VSw/FkTVH637gS1/6YzMSCROpTZ2qBYwJ7s7sHajU7uBkSSiE5+GXWwrfCCyO+jsYjUQ7Hs2rIxAA==",
+      "url": "https://registry.npmjs.org/jquery.cookie/-/jquery.cookie-1.4.1.tgz",
+      "group": "ui"
+    },
+    "jquery-ui-touch-punch": {
+      "version": "0.2.3",
+      "integrity": "sha512-Q/7aAd+SjbV0SspHO7Kuk96NJIbLwJAS0lD81U1PKcU2T5ZKayXMORH+Y5qvYLuy41xqVQbWimsRKDn1v3oI2Q==",
+      "url": "https://registry.npmjs.org/jquery-ui-touch-punch/-/jquery-ui-touch-punch-0.2.3.tgz",
+      "group": "ui"
+    },
+    "cropperjs": {
+      "version": "1.6.2",
+      "integrity": "sha512-nhymn9GdnV3CqiEHJVai54TULFAE3VshJTXSqSJKa8yXAKyBKDWdhHarnlIPrshJ0WMFTGuFvG02YjLXfPiuOA==",
+      "url": "https://registry.npmjs.org/cropperjs/-/cropperjs-1.6.2.tgz",
+      "group": "ui"
+    },
+    "jquery-cropper": {
+      "version": "1.0.2",
+      "integrity": "sha512-UHjQNcuBoQspdVNx9JwA3bEFCo4crQ0RWL6PgFcfvq7Tx3n3WFzueoNHiRhsyC2eujZF8Udmts9Yqo9YJgnxmA==",
+      "url": "https://registry.npmjs.org/jquery-cropper/-/jquery-cropper-1.0.2.tgz",
+      "group": "ui"
+    },
+    "select2": {
+      "version": "4.1.0-rc.0",
+      "integrity": "sha512-Hr9TdhyHCZUtwznEH2CBf7967mEM0idtJ5nMtjvk3Up5tPukOLXbHUNmh10oRfeNIhj+3GD3niu+g6sVK+gK0A==",
+      "url": "https://registry.npmjs.org/select2/-/select2-4.1.0-rc.0.tgz",
+      "group": "ui"
+    },
+    "paginationjs": {
+      "version": "2.6.0",
+      "integrity": "sha512-xjmHtEjVXh4s4hBGrjENx+VduJ+tIzO/9eh72nys6vkLCleTlHQzg7felJ9IHGPRivlHRc+v/IYHtrbnVx+IoQ==",
+      "url": "https://registry.npmjs.org/paginationjs/-/paginationjs-2.6.0.tgz",
+      "group": "ui"
+    },
+    "toolcool-color-picker": {
+      "version": "1.0.14",
+      "integrity": "sha512-qE23C0+E98IGCGTNeGBZazlSs44YD638TIfRywhNjKQrN2UyvVcTwgaYkp0VZMyRaQTmwoG0nXlJyXTEwxagHA==",
+      "url": "https://registry.npmjs.org/toolcool-color-picker/-/toolcool-color-picker-1.0.14.tgz",
+      "group": "ui"
+    },
+    "swiped-events": {
+      "version": "1.2.0",
+      "integrity": "sha512-KRu67z1hb4sPxMdFIF2kaufYHTcWOb8NVLbIl2g5dPWZkEQ6D3wfSIVJ7iXbicTt9cO3e0vARqgx9fITtTZxQw==",
+      "url": "https://registry.npmjs.org/swiped-events/-/swiped-events-1.2.0.tgz",
+      "group": "ui"
+    },
+    "toastr": {
+      "version": "2.1.4",
+      "integrity": "sha512-LIy77F5n+sz4tefMmFOntcJ6HL0Fv3k1TDnNmFZ0bU/GcvIIfy6eG2v7zQmMiYgaalAiUv75ttFrPn5s0gyqlA==",
+      "url": "https://registry.npmjs.org/toastr/-/toastr-2.1.4.tgz",
+      "group": "ui"
+    },
+    "gpt-tokenizer": {
+      "version": "4.1.2",
+      "integrity": "sha512-5GwcLcZd6IqCdrGTTPcoKqbJk8cCWHHsoTHR/uQGZKT29CFcnJEg69qisGbKesQpzxRq9yQO4lBgsaZ8SawcGQ==",
+      "url": "https://registry.npmjs.org/gpt-tokenizer/-/gpt-tokenizer-4.1.2.tgz",
+      "group": "tokenizer"
+    },
+    "@fortawesome/fontawesome-free": {
+      "version": "6.5.2",
+      "integrity": "sha512-hRILoInAx8GNT5IMkrtIt9blOdrqHOnPBH+k70aWUAqPZPgopb9G5EQJFpaBx/S8zp2fC+mPW349Bziuk1o28Q==",
+      "url": "https://registry.npmjs.org/@fortawesome/fontawesome-free/-/fontawesome-free-6.5.2.tgz",
+      "group": "ui"
+    },
+    "vue": {
+      "version": "3.5.47",
+      "integrity": "sha512-eb2WX28Y895u9wSVVDXr5pvipHb3U8wSvYqoT5UUqG5idmNjT169BDnhigOfkEP+zI6nDVnhHqZgrERpJ90M0w==",
+      "url": "https://registry.npmjs.org/vue/-/vue-3.5.47.tgz",
+      "group": "frames"
+    },
+    "vue-router": {
+      "version": "5.6.1",
+      "integrity": "sha512-CgcxR/XBuqaDKwu0QnSEzosjPq7hbLXVhov5SD8CHmnh6NYjJRHuWFOfJhZvB6XCc7NGYl6sttHRxai+VUJ30g==",
+      "url": "https://registry.npmjs.org/vue-router/-/vue-router-5.6.1.tgz",
+      "group": "frames"
+    }
+  },
+  "sha256": {
+    "YueJingTavernCore.js": "6147fde1776ba0d51aefbcebd4f411b48cd3d4b757118bb4de92e7d78a5b4eac",
+    "YueJingTavernLib.js": "075d7624b2a192130ae6ad24da84459e6fe34923afc61bd114fe9729a28ea7a5",
+    "YueJingTavernHL.js": "478d28fa3dcb2a715263a84f9ee4882e4f4b2ecae3ac42e142f69e7e23e52583",
+    "YueJingTavernUI.js": "0ed99bb71d11e7a7897f6452d7e8438b516e6f57bed0938ce439faa49da8a453",
+    "YueJingTavernTokens.js": "804203ea6dd485ccde6395d9997308a70731a779b1541f12235ace2039389645",
+    "YueJingTavernFrames.json": "e0b8d445294e00784335e36c16a8853f0ad1343e5a619807dbd6aecc5615c273",
+    "YueJingTavern-LICENSE.txt": "dc74ee2895c3288ac98b08a2210826f1f45986a3ea04ca01947b186e1b3b9d73"
+  }
+}

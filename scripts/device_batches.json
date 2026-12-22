@@ -1,0 +1,798 @@
+{
+  "schema": 1,
+  "active": "story-device-139",
+  "defaults": {
+    "branch": "dev/workflow-optimization",
+    "runner": "macos-15",
+    "job_minutes": 30,
+    "prepare_minutes": 5,
+    "plan_path": "scripts/development_scope.json"
+  },
+  "batches": {
+    "bookmark-device-028": {
+      "version": "0.2.28",
+      "build": "30",
+      "product": "765fc4e1f09b1d09554b60e2016b1b34bc9aabbb",
+      "legacy_source": "71bb06339341d33b33b5d0ff6dc95165be605de4",
+      "plan_sha256": "6a618ed99773c0f2ff626c633cefd08b60b1c3a9f60a5c4106a96ac82d780e2d"
+    },
+    "search-device-029": {
+      "version": "0.2.29",
+      "build": "31",
+      "product": "13bb9b05d6dac14a55e5f34b9f683b4b869331df",
+      "legacy_source": "d47b450f9dcda93945c7e42a5235e90549c4dc9d",
+      "plan_sha256": "5ff8ec571ff8d613554103737af40096b4bc60eb9c4adbb6b9f7cb65d67d51f8"
+    },
+    "search-return-device-030": {
+      "version": "0.2.30",
+      "build": "32",
+      "product": "077de6cbe1fca1eaca76bd9ce96244087d0ec673",
+      "legacy_source": "f50c2ff934de04526f2bc576002e1e03495b0f36",
+      "plan_sha256": "5fed7bbeec3d1432ad6a0ac1c928f7b34f997c35c6daf649ad887cbb1ce7774f",
+      "runner": "macos-15-intel"
+    },
+    "unified-tools-device-031": {
+      "version": "0.2.31",
+      "build": "33",
+      "product": "d5ad348a69958adf04945dcc69b87f8735294958",
+      "plan_sha256": "19ce7b3b2d14744f52e3dd03c6c09201cf4e3b16c66bbd1b982998c831bcceda",
+      "runner": "macos-15-intel"
+    },
+    "txt-font-device-032": {
+      "version": "0.2.32",
+      "build": "34",
+      "product": "715b9fde5a4229c0f24a9ff829dcf22c30df5786",
+      "plan_sha256": "09a63f2c2eb708e677c35265a1fcc8e78709e94112450ca0256229221c0c8603",
+      "runner": "macos-15-intel"
+    },
+    "txt-font-device-032-r1": {
+      "version": "0.2.32",
+      "build": "34",
+      "product": "7bc8b0a008f2283598e41aef25d14759c91fae3d",
+      "plan_sha256": "09a63f2c2eb708e677c35265a1fcc8e78709e94112450ca0256229221c0c8603",
+      "runner": "macos-15-intel"
+    },
+    "shelf-device-033": {
+      "version": "0.2.33",
+      "build": "35",
+      "product": "b80157083bdf05c160f0a4ce51b96270ce2ef208",
+      "plan_sha256": "f6cbd27697cbc5d7587f0712c01176e392d449b74ba61271c1db1c06b0e2b903",
+      "runner": "macos-15-intel"
+    },
+    "shelf-device-033-r1": {
+      "version": "0.2.33",
+      "build": "35",
+      "product": "a58284bc3ce93ce4c92329bcadcf90e11abec95d",
+      "plan_sha256": "f6cbd27697cbc5d7587f0712c01176e392d449b74ba61271c1db1c06b0e2b903",
+      "runner": "macos-15-intel"
+    },
+    "shelf-device-033-r2": {
+      "version": "0.2.33",
+      "build": "35",
+      "product": "89adf946e4f204fc9acad7b232894a124f873d8b",
+      "plan_sha256": "f6cbd27697cbc5d7587f0712c01176e392d449b74ba61271c1db1c06b0e2b903",
+      "runner": "macos-15-intel"
+    },
+    "autoread-device-034": {
+      "version": "0.2.34",
+      "build": "36",
+      "product": "7eff521c90e2c3be3807eab8159f3dfd3b71a860",
+      "plan_sha256": "d6fadfbba1a43aec8074b72bacddcd56d19ecc0b74b071deffdfed3eecf1a84e",
+      "runner": "macos-15-intel"
+    },
+    "motion-device-035": {
+      "version": "0.2.35",
+      "build": "37",
+      "product": "f715d8536c83cff033ce5ea1a3fba8a46be102e8",
+      "plan_sha256": "353cfe77a5ed8bf9c29fff0f89867c9f319830ddf1bc0b414d313904d9f88a10",
+      "runner": "macos-15-intel"
+    },
+    "speech-device-036": {
+      "version": "0.2.36",
+      "build": "38",
+      "product": "9b6719a02f7823738deff6c64f0f93f2dd13fa75",
+      "plan_sha256": "656567ad4ebd30acc73d9aaebf762e55ed229d09a852740c8c051a41126ac339",
+      "runner": "macos-15-intel"
+    },
+    "lock-device-037": {
+      "version": "0.2.37",
+      "build": "39",
+      "product": "0d1542e03020b90c02bcd5576d65b4a18c243b3e",
+      "plan_sha256": "36873ad723aa9911a0ac72f0d0f8137618b72b75d44c7f97c95673ef10d4b280",
+      "runner": "macos-15-intel"
+    },
+    "lock-device-037-r2": {
+      "version": "0.2.37",
+      "build": "39",
+      "product": "30eeeef579ba089637b0908be01b99deedbd2911",
+      "plan_sha256": "36873ad723aa9911a0ac72f0d0f8137618b72b75d44c7f97c95673ef10d4b280",
+      "runner": "macos-15-intel"
+    },
+    "lock-device-037-r3": {
+      "version": "0.2.37",
+      "build": "39",
+      "product": "30f40ae63392a0015f2055d3cd81c4488fbca512",
+      "plan_sha256": "36873ad723aa9911a0ac72f0d0f8137618b72b75d44c7f97c95673ef10d4b280",
+      "runner": "macos-15-intel"
+    },
+    "lock-device-037-r4": {
+      "version": "0.2.37",
+      "build": "39",
+      "product": "09fefb3126520ea533016599f0f5b1b9ab648c9d",
+      "plan_sha256": "36873ad723aa9911a0ac72f0d0f8137618b72b75d44c7f97c95673ef10d4b280",
+      "runner": "macos-15-intel"
+    },
+    "lock-device-037-r5": {
+      "version": "0.2.37",
+      "build": "39",
+      "product": "6a8557a064d3aae31d57925e78ab11795ddcaadb",
+      "plan_sha256": "36873ad723aa9911a0ac72f0d0f8137618b72b75d44c7f97c95673ef10d4b280",
+      "runner": "macos-15-intel"
+    },
+    "kokoro-device-038": {
+      "version": "0.2.38",
+      "build": "40",
+      "product": "b8eebbc55503a3f982fef3ea668720f6e93f2596",
+      "plan_sha256": "eacbf1d967b761d0db29660dbf87a8ebfa1183aa67fd702299e077e1c79e10f1",
+      "runner": "macos-15-intel"
+    },
+    "kokoro-device-038-r2": {
+      "version": "0.2.38",
+      "build": "40",
+      "product": "ae288182ea6d0462ae5d6abb337a01d8cff8a5dd",
+      "plan_sha256": "eacbf1d967b761d0db29660dbf87a8ebfa1183aa67fd702299e077e1c79e10f1",
+      "runner": "macos-15-intel"
+    },
+    "kokoro-device-038-r3": {
+      "version": "0.2.38",
+      "build": "40",
+      "product": "cfb82a90e6b5c8595628251ff097b9e8fafdd258",
+      "plan_sha256": "eacbf1d967b761d0db29660dbf87a8ebfa1183aa67fd702299e077e1c79e10f1",
+      "runner": "macos-15-intel"
+    },
+    "kokoro-device-038-r4": {
+      "version": "0.2.38",
+      "build": "40",
+      "product": "dddf97ceee9455f8be9aeecac1773498834e4193",
+      "plan_sha256": "eacbf1d967b761d0db29660dbf87a8ebfa1183aa67fd702299e077e1c79e10f1",
+      "runner": "macos-15-intel"
+    },
+    "kokoro-device-038-r5": {
+      "version": "0.2.38",
+      "build": "40",
+      "product": "af8c3b0d3a3375461b5f02a148cd842213fb5a30",
+      "plan_sha256": "eacbf1d967b761d0db29660dbf87a8ebfa1183aa67fd702299e077e1c79e10f1",
+      "runner": "macos-15-intel"
+    },
+    "story-device-039": {
+      "version": "0.2.39",
+      "build": "41",
+      "product": "7ddb76c97ff187ceaae85ea5d29d8fc5e5250ccd",
+      "plan_sha256": "f1be0f1d138f62e2240650d3994f785726fe9afc6b9d33ed2dea1fe103a4bf98",
+      "runner": "macos-15-intel"
+    },
+    "story-device-040": {
+      "version": "0.2.40",
+      "build": "42",
+      "product": "fae293b3621196cc6392d254e246e06523deddb3",
+      "plan_sha256": "e3aecffdb2e3699c5448565b0a3c95e0499ae71a804823fed1f98185bad9f653",
+      "runner": "macos-15-intel"
+    },
+    "story-device-041": {
+      "version": "0.2.41",
+      "build": "43",
+      "product": "6d1f24015d83d3a26567128facb8cc06e7e3daa8",
+      "plan_sha256": "79f29572792d4941022b13e55f3b16e6ecc0fbe42278b38f805132b298282515",
+      "runner": "macos-15-intel"
+    },
+    "story-device-041-r2": {
+      "version": "0.2.41",
+      "build": "43",
+      "product": "b568a1bbb050aaec56565380dce33efe59f5ce28",
+      "plan_sha256": "79f29572792d4941022b13e55f3b16e6ecc0fbe42278b38f805132b298282515",
+      "runner": "macos-15-intel"
+    },
+    "story-device-042": {
+      "version": "0.2.42",
+      "build": "44",
+      "product": "43a58cd7e00a79629e9f81ab3530fb9371350dec",
+      "plan_sha256": "79f29572792d4941022b13e55f3b16e6ecc0fbe42278b38f805132b298282515",
+      "runner": "macos-15-intel"
+    },
+    "story-device-043": {
+      "version": "0.2.43",
+      "build": "45",
+      "product": "924f1e1351735ca4a9edf97743f9596e63db6c56",
+      "plan_sha256": "43f441e67af28daada66e22d9dc13749989ecdbe4f0181463564d31e8cd1a01d",
+      "runner": "macos-15-intel"
+    },
+    "story-device-043-r2": {
+      "version": "0.2.43",
+      "build": "45",
+      "product": "a7b77e1b4ce3a94ae4e7bef4f8a76b7df4c90fcc",
+      "plan_sha256": "43f441e67af28daada66e22d9dc13749989ecdbe4f0181463564d31e8cd1a01d",
+      "runner": "macos-15-intel"
+    },
+    "story-device-043-r3": {
+      "version": "0.2.43",
+      "build": "45",
+      "product": "f3fc45a083b2e7bf670426a30cf0d95fa125c16a",
+      "plan_sha256": "52b6513c34223ff1546b959c36e53716404173cc829a42df7e344f3de318206c",
+      "runner": "macos-15-intel"
+    },
+    "story-device-044": {
+      "version": "0.2.44",
+      "build": "46",
+      "product": "8096587a43a376f003bbef36368dc1bb416e9298",
+      "plan_sha256": "a2e4a21e1243074192e204f1f3076ef237089001dc6b6b3c2bf1a617e5ad3844",
+      "runner": "macos-15-intel"
+    },
+    "story-device-045": {
+      "version": "0.2.45",
+      "build": "47",
+      "product": "308659cd669b458a8d0ef53ba09b2d50772d83d3",
+      "plan_sha256": "61e578e98b652bd1a2acfccf239417c8efa6d44e338383df0e45d88726659f64",
+      "runner": "macos-15-intel"
+    },
+    "story-device-046": {
+      "version": "0.2.46",
+      "build": "48",
+      "product": "1e1cd1845cc89abf2407098d427196bb467c8418",
+      "plan_sha256": "d1279051a39a1e2b9b8e87638accee3b52655583ad8ce3a10fa85658ce7c4874",
+      "runner": "macos-15-intel"
+    },
+    "story-device-047": {
+      "version": "0.2.47",
+      "build": "49",
+      "product": "835817b2bc144db4d2d131b029fbfbc1aea91b0b",
+      "plan_sha256": "94d25a5152e9c6c75a66bebbe38194daaf211b2e4d49a8d4f732f4a9781b89f2",
+      "runner": "macos-15-intel"
+    },
+    "story-device-048": {
+      "version": "0.2.48",
+      "build": "50",
+      "product": "18422d36059eb38563f6efbd6a8589a05d46ee44",
+      "plan_sha256": "d8425343999d3fe9b6f23e96c58b4eac7b2104f539fd430f8115c4adf29f60f6",
+      "runner": "macos-15-intel"
+    },
+    "story-device-049": {
+      "version": "0.2.49",
+      "build": "51",
+      "product": "7011ae99892b16b2eb31c70d3e0c404b860f95d2",
+      "plan_sha256": "157a46fc85de88f7720572d17e3ad0b708ea980438cc16c2fddbeaa7664716f5",
+      "runner": "macos-15-intel"
+    },
+    "story-device-050": {
+      "version": "0.2.50",
+      "build": "52",
+      "product": "50609c5b97844fc1f61abcd51897918f4f80e99d",
+      "plan_sha256": "c67e1ccf948e8eb67185fcb4d32e272eb06e5244846914ff306a62f2d1a1081d",
+      "runner": "macos-15-intel"
+    },
+    "story-device-052": {
+      "version": "0.2.52",
+      "build": "54",
+      "product": "04c694c18419e5915206bb61726e78ceaabb4bc6",
+      "plan_sha256": "d26941a1cd577485c10323296e3c6f6f0219e7d1ba5aad56a301f1e8488cb534",
+      "runner": "macos-15-intel"
+    },
+    "story-device-053": {
+      "version": "0.2.53",
+      "build": "55",
+      "product": "0c9e4d400380880d96ce6dd15b59509513b1f53e",
+      "plan_sha256": "2cfc1a1c94ced7d4b782c1f6ae21e3626e32ec51f715fc226202fcb458de2e66",
+      "runner": "macos-15-intel"
+    },
+    "story-device-054": {
+      "version": "0.2.54",
+      "build": "56",
+      "product": "a737582f4929cd979351610a547f1f7c008d4b61",
+      "plan_sha256": "d41214ce5c2b623150c8829e4616875bdba80003b35bec9b7d28c942b5f9aeac",
+      "runner": "macos-15-intel"
+    },
+    "story-device-055": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "ff83aa5225f304eebecf11b59fcb3adbc60d7e01",
+      "plan_sha256": "fa73f955ecec58d6cfb9c3a385d979f453683f62926ec78238dee2bfea956c66"
+    },
+    "story-device-056": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "1faf6d5574bb4c192c333f541cfac235f7a7db90",
+      "plan_sha256": "fa73f955ecec58d6cfb9c3a385d979f453683f62926ec78238dee2bfea956c66"
+    },
+    "story-device-057": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "51d86a93115efad487775df15c1dfe36c65c19e2",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-058": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "cdd5b85a42f11584b45be5d19e0da6e79121f06a",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-059": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "20a4c19c3e1fcd95775262a33b0275d96b0920e9",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-060": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "a3a5afaa3617f188688aaf9bbbd842b652d56a02",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-061": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "fbbbfdf29496ecb76e27f4d345302b993a7ffd00",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-064": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "512956c864d0ad4e3b2c639f66ad59959deb11d6",
+      "plan_sha256": "d6e7e290f5c7ad3b602cd7f0237583efda0a2c9de060ac8ce27c064c96991c70"
+    },
+    "story-device-065": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "1f00eade59b7b19aaf38e62c008ba692d17ac285",
+      "plan_sha256": "f0778d165d8f9dccd1e976ab303e45ca9588d140f245432465fdb839fdd8cd8b"
+    },
+    "story-device-066": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "6b8b2bbc67da778a805e9b9b9ebefdd8c59e6a58",
+      "plan_sha256": "d5751d6df849bde92e521b826e2cc8faa2d0c05b955fb4c81ff3ba6979efc129"
+    },
+    "story-device-067": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "6bbe0263dd573309cdc7f28e2492e6638a1effd3",
+      "plan_sha256": "d5751d6df849bde92e521b826e2cc8faa2d0c05b955fb4c81ff3ba6979efc129"
+    },
+    "story-device-068": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "954e86287ad2bfa5f77bf07c467641d60eb55a71",
+      "plan_sha256": "d5751d6df849bde92e521b826e2cc8faa2d0c05b955fb4c81ff3ba6979efc129"
+    },
+    "story-device-069": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "2af95897223ce11d5026bf8b30cb7cb06ed8c436",
+      "plan_sha256": "5d89d642cf5338b89881956330031589465584a2589aa21fe4a5d83ebbca57d0"
+    },
+    "story-device-070": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "e561db13590017817b499ecf6e45cfb39c607cb3",
+      "plan_sha256": "2ca2b5be292b5d475132fc288fb65b653e3148fa3e74d7062a9c47e6c6543037"
+    },
+    "story-device-071": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "61920d68056dc55e53a181c49ceef6fc9849053e",
+      "plan_sha256": "338fac4da6173549d1bd74bd78c7758619c3acd1fb88502232269f5336021709"
+    },
+    "story-device-072": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "adad60ebf707484ba2813ae79b725b209b035eca",
+      "plan_sha256": "e3471599680627f1b6559d117b844426abc7a0910d2cb00574153e1565815110"
+    },
+    "story-device-073": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "5bc53e906a51a62e12a94ec86708d63c36de62dd",
+      "plan_sha256": "57492339bba736b402fbd7ec75d51d7e15616377790cb561e5b9ba66642d37ab"
+    },
+    "story-device-074": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "4532f2a5bf6a1f7a7ca0e9408946f553e02b5a3c",
+      "plan_sha256": "8b8c10fb9a8e06dd91dccd83715d112c1aba9f948a8fbb09cedd85c455d93ffb"
+    },
+    "story-device-075": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "e742ce40d969b1fec2e286bb48b6b418cd0bc97a",
+      "plan_sha256": "8b8c10fb9a8e06dd91dccd83715d112c1aba9f948a8fbb09cedd85c455d93ffb"
+    },
+    "story-device-076": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "dd3c95356044a2581dbd6b3fa39237d1589dc4bc",
+      "plan_sha256": "3e970ba27663cbf19e3a73e90ba1d2a72322a469a145cfc2d6d0b60a81a95020"
+    },
+    "story-device-077": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "59009db7cdbb3ea90ad20b28599d10ef2fe01147",
+      "plan_sha256": "3e970ba27663cbf19e3a73e90ba1d2a72322a469a145cfc2d6d0b60a81a95020"
+    },
+    "story-device-078": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "de261a534acc3888b88a1a7f507986eb4c6baaff",
+      "plan_sha256": "7707645b5dcfb76e15160abd4e981ccb8ba0ee6e433a387cf8ab3061c088037d"
+    },
+    "story-device-079": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "b825a0ca05969a2150ed33e7dea193250b20b231",
+      "plan_sha256": "7707645b5dcfb76e15160abd4e981ccb8ba0ee6e433a387cf8ab3061c088037d"
+    },
+    "story-device-080": {
+      "version": "0.2.56",
+      "build": "58",
+      "product": "4703667140be1fe8f8b82d6ab3b2bbb70ec36269",
+      "plan_sha256": "f38c9760376b48d3ef48d54df84cd6c930a75d39b02db12092da7e2bc7915647"
+    },
+    "story-device-081": {
+      "version": "0.3.0",
+      "build": "59",
+      "product": "1f6765ff6bdc685e4d60721c7078b1c8cb9a7861",
+      "plan_sha256": "b69f32b67d75fbeb611855c4fe474d5e56404780f8f810f5488e108481fb0705"
+    },
+    "story-device-082": {
+      "version": "0.3.0",
+      "build": "60",
+      "product": "ff52900cdd03a7ad583718e5b29365c6bc5eaae7",
+      "plan_sha256": "b69f32b67d75fbeb611855c4fe474d5e56404780f8f810f5488e108481fb0705"
+    },
+    "story-device-083": {
+      "version": "0.4.0",
+      "build": "61",
+      "product": "e3ec51c871fd46f87bc5a78533c2583c5e28548e",
+      "plan_sha256": "b69f32b67d75fbeb611855c4fe474d5e56404780f8f810f5488e108481fb0705"
+    },
+    "story-device-084": {
+      "version": "0.5.0",
+      "build": "62",
+      "product": "86f5d3e1fc1a23fa511f1267d57a0501c1249f04",
+      "plan_sha256": "b69f32b67d75fbeb611855c4fe474d5e56404780f8f810f5488e108481fb0705"
+    },
+    "story-device-085": {
+      "version": "0.5.1",
+      "build": "63",
+      "product": "c3fd40c2de5bfc67ba592a9d3244ecd70d79e44f",
+      "plan_sha256": "bfb8ba516be7543d6727ae1f0467d1ae688eba89efb0ac8737c33d1aaf09c51f"
+    },
+    "story-device-086": {
+      "version": "0.5.1",
+      "build": "63",
+      "product": "32c23677e31f51ab4b37b3f46b6e3eaec939d8e8",
+      "plan_sha256": "3805bdd431b6312819d001b20f9d9080a4dc1780769b5e53c756d6aada3d7395"
+    },
+    "story-device-087": {
+      "version": "0.5.1",
+      "build": "63",
+      "product": "0f2f36d87b8439f71ff743639f0fe6fca154a7f0",
+      "plan_sha256": "5d5c19e0cef33ac70668d358c47e35eb3d9d40fdbcb47600d226ffd1db1b28b8"
+    },
+    "story-device-088": {
+      "version": "0.5.1",
+      "build": "63",
+      "product": "3a53a6473e90c624076f3b1647875f43651ed6ef",
+      "plan_sha256": "ca523acf4b1fe1af035bb606fa7b418e1e419ee8008a2625212dd9941ac97b28"
+    },
+    "story-device-089": {
+      "version": "0.5.2",
+      "build": "64",
+      "product": "833ca3219d9f775d88db1533467746e0e53a68ee",
+      "plan_sha256": "8f1c216d8e55445b7a15adae3e1fe3c83d333ebd01877a8ded56dea0127609c0"
+    },
+    "story-device-090": {
+      "version": "0.5.2",
+      "build": "64",
+      "product": "b634673c466b3b560888cadc802682f72d17b013",
+      "plan_sha256": "8f1c216d8e55445b7a15adae3e1fe3c83d333ebd01877a8ded56dea0127609c0"
+    },
+    "story-device-091": {
+      "version": "0.5.2",
+      "build": "64",
+      "product": "05364cdd71be0812c294a36b8425cfe94a480db0",
+      "plan_sha256": "8f1c216d8e55445b7a15adae3e1fe3c83d333ebd01877a8ded56dea0127609c0"
+    },
+    "story-device-092": {
+      "version": "0.5.2",
+      "build": "64",
+      "product": "1361026ab69b94aa01e6c9ca561cead34238f00f",
+      "plan_sha256": "be1ec550a19265bb543bce9b362acefdba252bbece84067c091597a8a61d4377"
+    },
+    "story-device-093": {
+      "version": "0.5.3",
+      "build": "65",
+      "product": "01cbfc90c371fcf7721d8e9849eeb7b4778125cd",
+      "plan_sha256": "f5e7883e7c171f468892c7da5f6119b772f8a145469a97b08a5b53350b7ad315"
+    },
+    "story-device-094": {
+      "version": "0.5.4",
+      "build": "66",
+      "product": "2c82c61e3e84679e9caa946bf79da77b6b768e12",
+      "plan_sha256": "6676fc95f3f370d1b6fb496205ba3fb4087aad266a9d7f0236eea72921ca5bdb"
+    },
+    "story-device-095": {
+      "version": "0.5.5",
+      "build": "67",
+      "product": "6f3f176a10889de8599b518643f64f3357e61e69",
+      "plan_sha256": "d72fa1530be520e960d7288ad78bc591141e84dcd1a26dba379f72684827cb12"
+    },
+    "story-device-096": {
+      "version": "0.5.6",
+      "build": "68",
+      "product": "180ede5991ae1bccc7c35622307ccd7969aed74c",
+      "plan_sha256": "9da4bf04f5b1217535b62ebe54517068048fd4b01131b38e4b24a4b1a499d94a"
+    },
+    "story-device-097": {
+      "version": "0.5.7",
+      "build": "69",
+      "product": "559a661003301804ad301e299ef9f28e325970e8",
+      "plan_sha256": "d4be714bb2f20312238f11f788096dab78a9a2ed078115f26ff72bc5fdb06d7d",
+      "runner": "macos-15-intel",
+      "job_minutes": 45
+    },
+    "story-device-098": {
+      "version": "0.5.8",
+      "build": "70",
+      "product": "6d5d33e196e4a0dc6936f0da56066d3a7ce890e6",
+      "plan_sha256": "2b98ca7e00ad9ea42ff287ed7e9a31e67445572b17f222c0d0b935431b5dc2d7",
+      "runner": "macos-15-intel",
+      "job_minutes": 45
+    },
+    "story-device-099": {
+      "version": "0.5.9",
+      "build": "71",
+      "product": "960a06bbf24d4344f4c37e3f72bac2eab5da6b49",
+      "plan_sha256": "c1ac69273f2e7329477b901b4e732d61de245d584242d3e14bc40720d0ba2d00"
+    },
+    "story-device-100": {
+      "version": "0.5.10",
+      "build": "72",
+      "product": "55bf982ae339e013c2c6546d68fd907e2e585cdb",
+      "plan_sha256": "886320b3cfbd8f65843ec519ac7eba5318781763bc420ba678fa0bb30df458e5"
+    },
+    "story-device-101": {
+      "version": "0.5.10",
+      "build": "72",
+      "product": "85d013cc16bce8ec72797d837e22e3724ab95ee7",
+      "plan_sha256": "79559f69232407d795454ca4d1832bce63e9eb495523821bc297abb01dfb68cb"
+    },
+    "story-device-102": {
+      "version": "0.5.11",
+      "build": "73",
+      "product": "0f1c852a96056bd57f86fa914000d213e66965ba",
+      "plan_sha256": "ea31897cca877368d6fc7a0116752a7556d04ae4463836696cfee13d5c045e24"
+    },
+    "story-device-103": {
+      "version": "0.5.11",
+      "build": "73",
+      "product": "d219747abe1e6a982a1cd6496bf1fcbc6cc94499",
+      "plan_sha256": "ea31897cca877368d6fc7a0116752a7556d04ae4463836696cfee13d5c045e24"
+    },
+    "story-device-104": {
+      "version": "0.5.11",
+      "build": "73",
+      "product": "3a7cf3f278e5d687977a8ff6fb3479377006ef07",
+      "plan_sha256": "ea31897cca877368d6fc7a0116752a7556d04ae4463836696cfee13d5c045e24"
+    },
+    "story-device-105": {
+      "version": "0.5.11",
+      "build": "73",
+      "product": "b91e00d8163f4136ef7987179288c5b3b7fa1f3a",
+      "plan_sha256": "1d58edcb55863474d25f9d9b9980062557a114ce544fafb1b0cc058a3ef713bd"
+    },
+    "story-device-106": {
+      "version": "0.5.12",
+      "build": "74",
+      "product": "d3061d7f5d743dfdc61063a8892dceab23046722",
+      "plan_sha256": "7b13b09c86c9a90312cc036e93371a139ae836cb2c646c160375a3b8922fce4e"
+    },
+    "story-device-107": {
+      "version": "0.5.12",
+      "build": "74",
+      "product": "27d32a0f8e1670a67a76a577683c0bf94e69d885",
+      "plan_sha256": "7b13b09c86c9a90312cc036e93371a139ae836cb2c646c160375a3b8922fce4e"
+    },
+    "story-device-108": {
+      "version": "0.5.12",
+      "build": "74",
+      "product": "0605f5c716d521f4119aa6dc7b37b3c2f04930cf",
+      "plan_sha256": "155413cf163f415ba33ef86331f43950323b1a61971777ae683243b4a31fc913",
+      "runner": "macos-15-intel",
+      "job_minutes": 45
+    },
+    "story-device-109": {
+      "version": "0.5.12",
+      "build": "74",
+      "product": "b11022f90943d6c2a6f2a37c979d13a51fa6ab91",
+      "plan_sha256": "47697f82c2d6b08552ccde00129eaa9c7ec0a51fc62b2c008708249f708172df"
+    },
+    "story-device-110": {
+      "version": "0.5.13",
+      "build": "75",
+      "product": "7e163eebee6ba60294da3dbdd6e728ecfa2af166",
+      "plan_sha256": "a07107d62c7f3bb0ab624b5287ffffb9e27c85f3513b1f0f80b3db97a364e8fc"
+    },
+    "story-device-111": {
+      "version": "0.5.13",
+      "build": "75",
+      "product": "da2f1e6d264d72a57d2ec1e90b302501a5d336f2",
+      "plan_sha256": "a07107d62c7f3bb0ab624b5287ffffb9e27c85f3513b1f0f80b3db97a364e8fc"
+    },
+    "story-device-112": {
+      "version": "0.5.13",
+      "build": "75",
+      "product": "170cd206a501c4e584f7fe1663e4081a39526a90",
+      "plan_sha256": "a07107d62c7f3bb0ab624b5287ffffb9e27c85f3513b1f0f80b3db97a364e8fc"
+    },
+    "story-device-113": {
+      "version": "0.5.13",
+      "build": "75",
+      "product": "e219f5e5edb80fe9809d2d3cc3562881840bb6f8",
+      "plan_sha256": "0cfdb9523a1ff288fb51216bd99acd2a9a1e1a5ba899c2a1d46e17282512fb31"
+    },
+    "story-device-114": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "5e447807fac37d46a20c1671d443d566a45b2340",
+      "plan_sha256": "3733ae9f85747bb29502a1726fdeccaee305d059aa62565844f69e85d7620a3a"
+    },
+    "story-device-115": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "1f6ab2c1138c886c4a5e36c08675c5afb39056ff",
+      "plan_sha256": "3733ae9f85747bb29502a1726fdeccaee305d059aa62565844f69e85d7620a3a"
+    },
+    "story-device-116": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "b4697d1e04e9a36b96c9d19fa15dbe31f1e76297",
+      "plan_sha256": "3733ae9f85747bb29502a1726fdeccaee305d059aa62565844f69e85d7620a3a"
+    },
+    "story-device-117": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "bcd229603cf54ac2bf70fe4ac4ceac938b94043f",
+      "plan_sha256": "180ae591c2fa3a8cb6bd4cf33aa229b3edf2e608190b388233deea22e752305d"
+    },
+    "story-device-118": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "943a7b9bc858add81a1d71f0821ec05e472d7324",
+      "plan_sha256": "d645add627227865e8bc6497127c4d80b1c96dfed3828e8644c17931104e877f"
+    },
+    "story-device-119": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "4b9cf3226044ebe7407fde2410e6dd494d084de2",
+      "plan_sha256": "0ddc4712a41fb43c122139594688b75c1221384d6cc72ddf8d79942658618c92"
+    },
+    "story-device-120": {
+      "version": "0.5.14",
+      "build": "76",
+      "product": "2cfcf5264af73292c14de389d9c3e9f02225adaa",
+      "plan_sha256": "0ddc4712a41fb43c122139594688b75c1221384d6cc72ddf8d79942658618c92"
+    },
+    "story-device-121": {
+      "version": "0.5.15",
+      "build": "77",
+      "product": "1d0d07f84c73f82c5782f6baf3afd608d9705408",
+      "plan_sha256": "980b55d636ff41e7ab4c0ecf12e7559c94c86d26c6052479111e4662b7305fa5"
+    },
+    "story-device-122": {
+      "version": "0.5.15",
+      "build": "77",
+      "product": "390488d9e9bc93093f1287c459b37d803e233f0f",
+      "plan_sha256": "980b55d636ff41e7ab4c0ecf12e7559c94c86d26c6052479111e4662b7305fa5"
+    },
+    "story-device-123": {
+      "version": "0.5.15",
+      "build": "77",
+      "product": "55651682d2da2a8b7d2950721c6d0d609e0e11a1",
+      "plan_sha256": "980b55d636ff41e7ab4c0ecf12e7559c94c86d26c6052479111e4662b7305fa5"
+    },
+    "story-device-124": {
+      "version": "0.5.15",
+      "build": "77",
+      "product": "46ba4d0d40fbe0a973dff3011949a92c62dead22",
+      "plan_sha256": "980b55d636ff41e7ab4c0ecf12e7559c94c86d26c6052479111e4662b7305fa5"
+    },
+    "story-device-125": {
+      "version": "0.5.15",
+      "build": "77",
+      "product": "63f15b3b75f6f25882f47efe2b828241f73edc9d",
+      "plan_sha256": "980b55d636ff41e7ab4c0ecf12e7559c94c86d26c6052479111e4662b7305fa5"
+    },
+    "story-device-126": {
+      "version": "0.5.16",
+      "build": "78",
+      "product": "3b12fb0676e86614585b0839248fe87b9be8e819",
+      "plan_sha256": "383884536a99d1e70c782f4a4972da71ce613bcd6b0557da1a3cdcde901e6104"
+    },
+    "story-device-127": {
+      "version": "0.5.17",
+      "build": "79",
+      "product": "6fe2a96d725549b4efb472d3f36f08a310802ab0",
+      "plan_sha256": "ac5af61d5a54d102ccbe1f3d5e5b46c768d76fc9497fdd2faf7cfa3513f2f937"
+    },
+    "story-device-128": {
+      "version": "0.5.17",
+      "build": "79",
+      "product": "6391118918ae8add84cc0107d7fa33044d3843e8",
+      "plan_sha256": "ac5af61d5a54d102ccbe1f3d5e5b46c768d76fc9497fdd2faf7cfa3513f2f937"
+    },
+    "story-device-129": {
+      "version": "0.5.17",
+      "build": "79",
+      "product": "5c25e6f203663af94f8e7ed2617e4a097ce6eeb6",
+      "plan_sha256": "ac5af61d5a54d102ccbe1f3d5e5b46c768d76fc9497fdd2faf7cfa3513f2f937"
+    },
+    "story-device-130": {
+      "version": "0.5.17",
+      "build": "79",
+      "product": "be946780efe62c87b36fd65edc48e730a17ce2b5",
+      "plan_sha256": "ac5af61d5a54d102ccbe1f3d5e5b46c768d76fc9497fdd2faf7cfa3513f2f937"
+    },
+    "story-device-131": {
+      "version": "0.5.17",
+      "build": "79",
+      "product": "13d5d79dd6d81b02e1cf14bf447fd40499c8f711",
+      "plan_sha256": "ac5af61d5a54d102ccbe1f3d5e5b46c768d76fc9497fdd2faf7cfa3513f2f937"
+    },
+    "story-device-132": {
+      "version": "0.5.18",
+      "build": "80",
+      "product": "ef0462d48c8815ba75325df3bf64b87646d03c85",
+      "plan_sha256": "7e2d576985af6a6a16abdc813f424b056452b3c73657cf894bccced8896bd381"
+    },
+    "story-device-133": {
+      "version": "0.5.19",
+      "build": "81",
+      "product": "8c63c432733449c43e722152c3e15e3cf31fc528",
+      "plan_sha256": "98dc5a4b9b37cbc2346fa3038f4a0beadca0a62cc7ca05989ad6ab740066b7f7"
+    },
+    "story-device-134": {
+      "version": "0.5.20",
+      "build": "82",
+      "product": "89610a6169c210d097174931e01bccb403d23475",
+      "plan_sha256": "9c93644a0c7795c69c2e5c28c71aa30bdef8a722b37c85c95b320e41b39b524e"
+    },
+    "story-device-135": {
+      "version": "0.5.20",
+      "build": "82",
+      "product": "1616f8cb5a28f48f678b5d269c181154400d4625",
+      "plan_sha256": "9c93644a0c7795c69c2e5c28c71aa30bdef8a722b37c85c95b320e41b39b524e"
+    },
+    "story-device-136": {
+      "version": "0.5.20",
+      "build": "82",
+      "product": "63b64bb5ca09fb69efb2320af9240c84ff91dffb",
+      "plan_sha256": "9c93644a0c7795c69c2e5c28c71aa30bdef8a722b37c85c95b320e41b39b524e"
+    },
+    "story-device-137": {
+      "version": "0.5.21",
+      "build": "83",
+      "product": "926cbdc7302fc47243061fe938f559250492e340",
+      "plan_sha256": "875140190dee44c40e14a3bc77c603d0b09008aecfd9d857cbb2141cdd73d850"
+    },
+    "story-device-138": {
+      "version": "0.5.22",
+      "build": "84",
+      "product": "2b08443230554202eaab1cef4da145bbd70f1a95",
+      "plan_sha256": "875140190dee44c40e14a3bc77c603d0b09008aecfd9d857cbb2141cdd73d850"
+    },
+    "story-device-139": {
+      "version": "1.0.0",
+      "build": "85",
+      "product": "7dbf42aefa08bb517f4e6edaf32b7e6c863f07a8",
+      "plan_sha256": "a76c75672b6e452be419b3abe5eb53ec01be1e14034346c9e2f4ca5f6a3601a6"
+    }
+  }
+}
